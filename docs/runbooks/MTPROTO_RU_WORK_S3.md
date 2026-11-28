@@ -14,13 +14,17 @@ S3 поднимает отдельный Work endpoint по `railway.personal-s3
 | `GATE_PERSONAL_S3_STAGE_DATABASE_URL`, `…_WORKSPACE`, `…_OWNER`, `…_BINDING_ID`, `…_EXPECTED_PROVIDER_OWNER` | Привязка Work и воркера к одной подготовленной RU-установке. Требуется приватная база S2 на ревизии `0127_s3_operation_permit` и активная запись собственного аккаунта с совпадающим Telegram ID. |
 | `GATE_PERSONAL_S3_STAGE_RESOURCE`, `…_ISSUER`, `…_JWKS_URL`, `…_CLIENT_ID` | Отдельный адрес MCP и проверяемый OAuth-клиент. Подписанные owner, client, workspace и RU account должны соответствовать установке. |
 | `GATE_PERSONAL_S3_STAGE_MASTER_KEY` | Отдельный секрет, одинаковый у S3 MCP и оператора воркера. Из него выводятся ключи журнала, гранта и ссылок на адресата. |
-| `GATE_PERSONAL_S3_STAGE_GRANT_ID`, `…_GRANT_EXPIRES_AT`, `…_APPROVAL_REF` | Привязка к точному допуску на собственное «Избранное». Грант создаёт только оператор, веб-запуск не создаёт его. |
+| `GATE_PERSONAL_S3_STAGE_GRANT_ID`, `…_GRANT_EXPIRES_AT`, `…_APPROVAL_REF` | Необязательный до допуска, но затем неделимый набор привязки к одной операции в собственном «Избранном». Все три значения либо отсутствуют, либо заданы вместе. Грант создаёт только оператор, веб-запуск не создаёт его. |
 | `GATE_PERSONAL_S3_STAGE_SOURCE_REVISION` | Полный 40-символьный SHA разрешённой staging-ревизии. Он должен буквально совпасть с `RAILWAY_GIT_COMMIT_SHA`; несовпадение останавливает веб-процесс и операторские команды до доступа к БД или сессии. |
 
 `python -m app.personal_telegram.s3_stage validate` проверяет параметры
 без сети. `preflight` дополнительно читает ревизию БД и точную привязку.
 Он не применяет миграции и не открывает том или Telegram. Для живой
 приёмки сначала требуется допуск на точный стенд, ревизию и миграцию.
+До допуска endpoint работает в режиме `approval_ready=false`: защищённые
+`readiness`, `status` и `result` доступны для подключения OAuth, но
+`provision`, `prepare`, `execute`, `cancel` и `run-one` завершаются
+с `s3_exact_approval_required`. Неполный набор из трёх настроек не запускается.
 
 После согласованного оператором `provision` Work получает короткоживущую
 ссылку на собственный RU, затем `prepare` и `execute` сохраняют выбранную

@@ -10,7 +10,7 @@ import os
 import re
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -30,7 +30,13 @@ from app.personal_telegram.cloud_worker import (
     TelegramApplication,
     TelethonRuntimeClient,
 )
-from app.personal_telegram.command_scope import CommandRuntimeError, PeerIdentity, utc_now
+from app.personal_telegram.command_scope import (
+    CommandDelegation,
+    CommandRuntimeError,
+    PeerIdentity,
+    oauth_client_namespace,
+    utc_now,
+)
 from app.personal_telegram.command_store import (
     RuntimeBindingRow,
     RuntimeOperationRow,
@@ -51,6 +57,8 @@ class S3StageSettings(StageSettings):
     model_config = SettingsConfigDict(
         env_prefix="GATE_PERSONAL_S3_STAGE_", hide_input_in_errors=True
     )
+    allow_unarmed: ClassVar[bool] = True
+    approval_error: ClassVar[str] = "s3_exact_approval_required"
 
     enabled: bool = False
     expected_provider_owner: int = Field(gt=0, lt=2**63)
@@ -73,6 +81,11 @@ class S3StageSettings(StageSettings):
             require_s2_database(self.database_url.get_secret_value())
         except CommandRuntimeError:
             raise ValueError("S3 requires the isolated RU staging database") from None
+        if (
+            self.approval_ref is not None
+            and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", self.approval_ref) is None
+        ):
+            raise ValueError("S3 approval reference is invalid")
         return self
 
     def key(self, purpose: str) -> bytes:
@@ -98,16 +111,55 @@ def load_s3_stage() -> S3StageSettings:
 class S3StageJournal(StageJournal):
     def __init__(self, sessions: async_sessionmaker[AsyncSession], config: S3StageSettings) -> None:
         config.require_enabled()
+        grant = None
+        if config.approval_ready:
+            grant_id, expires_at, _ = config.approval_bundle()
+            grant = CommandDelegation(
+                grant_id,
+                config.scope(),
+                oauth_client_namespace(config.issuer, config.client_id),
+                frozenset({"send_text"}),
+                frozenset({PeerIdentity("self", config.expected_provider_owner).key}),
+                expires_at,
+            )
         super().__init__(
-            sessions, config, peer=PeerIdentity("self", config.expected_provider_owner)
+            sessions,
+            config,
+            peer=PeerIdentity("self", config.expected_provider_owner),
+            grant=grant,
+            allow_unarmed=True,
         )
         self.approval_ref = config.approval_ref
         self.source_revision = config.source_revision
+        self.approval_ready = config.approval_ready
 
     async def readiness(self, *, principal: Principal) -> dict[str, Any]:
         result = await super().readiness(principal=principal)
         result["blockers"][0] = "s3_separate_operator_worker_required"
+        result["approval_ready"] = self.approval_ready
+        if not self.approval_ready:
+            result["blockers"] = [
+                blocker for blocker in result["blockers"] if blocker != "exact_approval_required"
+            ]
+            result["blockers"].append("s3_exact_approval_required")
         return result
+
+    def require_approval(self) -> CommandDelegation:
+        if not self.approval_ready or self.grant is None or self.approval_ref is None:
+            raise CommandRuntimeError("s3_exact_approval_required")
+        return self.grant
+
+    async def prepare(self, **kwargs: Any) -> dict[str, Any]:
+        self.require_approval()
+        return await super().prepare(**kwargs)
+
+    async def execute(self, **kwargs: Any) -> dict[str, Any]:
+        self.require_approval()
+        return await super().execute(**kwargs)
+
+    async def cancel(self, **kwargs: Any) -> dict[str, Any]:
+        self.require_approval()
+        return await super().cancel(**kwargs)
 
     async def check_binding(self) -> None:
         async with self.store.sessions() as session:
@@ -139,13 +191,14 @@ class S3StageJournal(StageJournal):
                 raise CommandRuntimeError("s3_account_pin_mismatch")
 
     async def check_queued(self, approval: SavedMessagesApproval) -> datetime:
+        grant = self.require_approval()
         now = utc_now()
         if (
             approval.approval_ref != self.approval_ref
             or approval.source_revision != self.source_revision
         ):
             raise CommandRuntimeError("s3_permit_scope_mismatch")
-        if not now < approval.expires_at <= self.grant.expires_at:
+        if not now < approval.expires_at <= grant.expires_at:
             raise CommandRuntimeError("s3_approval_window_invalid")
         async with self.store.sessions.begin() as session:
             row = await session.get(RuntimeOperationRow, approval.operation_id)
@@ -153,9 +206,9 @@ class S3StageJournal(StageJournal):
                 row is None
                 or row.binding_id != self.scope.binding_id
                 or row.owner_subject != self.scope.owner_subject
-                or row.client_namespace != self.grant.client_namespace
+                or row.client_namespace != grant.client_namespace
                 or row.delegation_id != approval.delegation_id
-                or row.delegation_id != self.grant.delegation_id
+                or row.delegation_id != grant.delegation_id
                 or row.capability != "send_text"
                 or row.peer_key != self.peer.key
                 or row.state != "queued"
@@ -202,8 +255,11 @@ async def run_stage(
             "account": "RU",
             "state": "configuration_valid",
             "source_revision": config.source_revision,
+            "approval_ready": config.approval_ready,
             "provider_calls": 0,
         }
+    if action in {"provision", "run-one"}:
+        config.approval_bundle()
     if action == "run-one":
         if approval is None:
             raise CommandRuntimeError("s3_exact_operation_required")
@@ -218,16 +274,20 @@ async def run_stage(
                 "account": "RU",
                 "state": "journal_ready",
                 "source_revision": config.source_revision,
+                "approval_ready": config.approval_ready,
                 "provider_calls": 0,
             }
         if action == "provision":
+            grant = journal.require_approval()
+            assert journal.approval_ref is not None
             await journal.grants.install_approved_grant(
-                journal.grant, approval_ref=config.approval_ref, now=utc_now()
+                grant, approval_ref=journal.approval_ref, now=utc_now()
             )
             return {
                 "account": "RU",
                 "state": "grant_prepared",
                 "source_revision": config.source_revision,
+                "approval_ready": True,
                 "provider_calls": 0,
             }
         if approval is None:
@@ -291,9 +351,10 @@ def main() -> None:
                 or args.source_revision is None
             ):
                 raise CommandRuntimeError("s3_exact_operation_required")
+            grant_id, _, _ = config.approval_bundle()
             approval = SavedMessagesApproval(
                 UUID(hex=args.operation_ref.removeprefix("operation_")),
-                config.grant_id,
+                grant_id,
                 args.text_sha256,
                 datetime.fromisoformat(args.expires_at),
                 args.approval_ref,

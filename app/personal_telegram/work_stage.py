@@ -6,7 +6,7 @@ import asyncio
 import base64
 import hmac
 import re
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -43,6 +43,8 @@ FIXTURE_PEER = PeerIdentity("self", 1)
 
 class StageSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="GATE_PERSONAL_STAGE_", hide_input_in_errors=True)
+    allow_unarmed: ClassVar[bool] = False
+    approval_error: ClassVar[str] = "stage_exact_approval_required"
 
     environment: Literal["staging", "test"] = Field(validation_alias="GATE_ENV")
     database_url: SecretStr
@@ -54,9 +56,9 @@ class StageSettings(BaseSettings):
     workspace: str
     owner: str
     binding_id: UUID
-    grant_id: UUID
-    grant_expires_at: AwareDatetime
-    approval_ref: str
+    grant_id: UUID | None = None
+    grant_expires_at: AwareDatetime | None = None
+    approval_ref: str | None = None
     file_host: str = ""
     s2_status_url: str = ""
     s2_status_token: SecretStr = SecretStr("")
@@ -71,6 +73,13 @@ class StageSettings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_stage(self) -> StageSettings:
+        approval = (self.grant_id, self.grant_expires_at, self.approval_ref)
+        if any(value is not None for value in approval) != all(
+            value is not None for value in approval
+        ):
+            raise ValueError("Approval settings must be all present or all absent")
+        if not self.allow_unarmed and not self.approval_ready:
+            raise ValueError("Approval settings are required")
         if not self.database_url.get_secret_value().startswith("postgresql+asyncpg://"):
             raise ValueError("A separate PostgreSQL stage DSN is required")
         for url in (self.resource, self.issuer, self.jwks_url):
@@ -115,6 +124,22 @@ class StageSettings(BaseSettings):
         oauth_client_namespace(self.issuer, self.client_id)
         return self
 
+    @property
+    def approval_ready(self) -> bool:
+        return (
+            self.grant_id is not None
+            and self.grant_expires_at is not None
+            and self.approval_ref is not None
+        )
+
+    def approval_bundle(self) -> tuple[UUID, AwareDatetime, str]:
+        if not self.approval_ready:
+            raise CommandRuntimeError(self.approval_error)
+        assert self.grant_id is not None
+        assert self.grant_expires_at is not None
+        assert self.approval_ref is not None
+        return self.grant_id, self.grant_expires_at, self.approval_ref
+
     def scope(self) -> RuCommandScope:
         return RuCommandScope(
             self.workspace, TELEGRAM_MARK_RU_ACCOUNT_ID, self.binding_id, self.owner
@@ -149,8 +174,11 @@ class StageJournal(PersonalCommandService):
         config: StageSettings,
         *,
         peer: PeerIdentity = FIXTURE_PEER,
+        grant: CommandDelegation | None = None,
+        allow_unarmed: bool = False,
     ) -> None:
         scope = config.scope()
+        client_namespace = oauth_client_namespace(config.issuer, config.client_id)
         grants = SqlGrantRegistry(
             sessions, scope=scope, policy_key=config.key("grant"), key_version="s1-v1"
         )
@@ -163,19 +191,24 @@ class StageJournal(PersonalCommandService):
         )
         super().__init__(store, grants, peer_reference_key=config.key("peer"))
         self.peer = peer
-        self.grant = CommandDelegation(
-            config.grant_id,
-            scope,
-            oauth_client_namespace(config.issuer, config.client_id),
-            frozenset({"send_text"}),
-            frozenset({peer.key}),
-            config.grant_expires_at,
+        self.client_namespace = client_namespace
+        self.grant = (
+            grant
+            if grant is not None or allow_unarmed
+            else CommandDelegation(
+                config.approval_bundle()[0],
+                scope,
+                client_namespace,
+                frozenset({"send_text"}),
+                frozenset({peer.key}),
+                config.approval_bundle()[1],
+            )
         )
         self.s2_status_url = config.s2_status_url
         self.s2_status_token = config.s2_status_token.get_secret_value()
 
     def for_client(self, principal: Principal) -> StageJournal:
-        if personal_client_namespace(principal) != self.grant.client_namespace:
+        if personal_client_namespace(principal) != self.client_namespace:
             raise CommandRuntimeError("client_scope_denied")
         return self
 
@@ -189,6 +222,9 @@ class StageJournal(PersonalCommandService):
         if self.s2_status_url:
             result["s2_status"] = await read_s2_status(self.s2_status_url, self.s2_status_token)
         if "gate:personal:send_text" in principal.scopes:
+            if self.grant is None:
+                result["blockers"].append("exact_approval_required")
+                return result
             try:
                 peer = await self.issue_peer_reference(
                     principal=principal, delegation=self.grant, peer=self.peer, now=utc_now()
@@ -306,8 +342,10 @@ async def provision(config: StageSettings) -> None:
                 .on_conflict_do_nothing()
             )
             await journal.require_synthetic_binding(session)
+        assert journal.grant is not None
+        _, _, approval_ref = config.approval_bundle()
         await journal.grants.install_approved_grant(
-            journal.grant, approval_ref=config.approval_ref, now=utc_now()
+            journal.grant, approval_ref=approval_ref, now=utc_now()
         )
 
 

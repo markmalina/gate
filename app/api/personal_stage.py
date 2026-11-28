@@ -168,8 +168,10 @@ def create_app(config: StageSettings | None = None) -> FastAPI:
         ready_schema["required"].append("s2_status")
         ready_schema["properties"]["s2_status"] = S2_STATUS_SCHEMA
     if s3:
+        ready_schema["required"].append("approval_ready")
+        ready_schema["properties"]["approval_ready"] = {"type": "boolean"}
         ready["description"] = (
-            "Report the S3 journal status and, with an active grant, "
+            "Report the S3 journal and exact-approval status and, with an active grant, "
             "the short-lived reference to the owner's RU Saved Messages in staging."
         )
     else:

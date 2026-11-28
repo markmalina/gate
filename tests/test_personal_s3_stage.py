@@ -20,14 +20,18 @@ from app.infrastructure.database import DatabaseRuntime
 from app.personal_telegram import s3_stage
 from app.personal_telegram.cloud_session import StoredCloudSession
 from app.personal_telegram.command_scope import CommandRuntimeError
-from app.personal_telegram.command_store import PersonalRuntimeBase, RuntimeBindingRow
+from app.personal_telegram.command_store import (
+    PersonalRuntimeBase,
+    RuntimeBindingRow,
+    RuntimeOperationRow,
+)
 from app.personal_telegram.runtime_cli import RuntimeSettings
 from app.personal_telegram.s2_session_vault import SESSION_REF
 from app.personal_telegram.s3_stage import S3_MIGRATION, S3StageJournal, S3StageSettings
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
 from cryptography.fernet import Fernet
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import test_mcp_oauth
@@ -63,6 +67,15 @@ def config():
         expected_provider_owner=42,
         source_revision="a" * 40,
     )
+
+
+@pytest.fixture
+def unarmed_config(config):
+    values = config.model_dump()
+    values["GATE_ENV"] = values.pop("environment")
+    for name in ("grant_id", "grant_expires_at", "approval_ref"):
+        values.pop(name)
+    return S3StageSettings.model_validate(values)
 
 
 def stage_env(config, **values):
@@ -144,6 +157,36 @@ def test_default_off_and_explicit_stage_manifest(monkeypatch):
     assert "httpx" in Path("Dockerfile.personal-s2").read_text()
 
 
+def test_unarmed_stage_loads_from_environment_without_approval(config, monkeypatch):
+    values = {
+        "GATE_ENV": "staging",
+        "GATE_PERSONAL_S3_STAGE_ENABLED": "true",
+        "GATE_PERSONAL_S3_STAGE_DATABASE_URL": config.database_url.get_secret_value(),
+        "GATE_PERSONAL_S3_STAGE_MASTER_KEY": config.master_key.get_secret_value(),
+        "GATE_PERSONAL_S3_STAGE_RESOURCE": config.resource,
+        "GATE_PERSONAL_S3_STAGE_ISSUER": config.issuer,
+        "GATE_PERSONAL_S3_STAGE_JWKS_URL": config.jwks_url,
+        "GATE_PERSONAL_S3_STAGE_CLIENT_ID": config.client_id,
+        "GATE_PERSONAL_S3_STAGE_WORKSPACE": config.workspace,
+        "GATE_PERSONAL_S3_STAGE_OWNER": config.owner,
+        "GATE_PERSONAL_S3_STAGE_BINDING_ID": str(config.binding_id),
+        "GATE_PERSONAL_S3_STAGE_EXPECTED_PROVIDER_OWNER": str(config.expected_provider_owner),
+        "GATE_PERSONAL_S3_STAGE_SOURCE_REVISION": config.source_revision,
+        "RAILWAY_GIT_COMMIT_SHA": config.source_revision,
+    }
+    for name in (
+        "GATE_PERSONAL_S3_STAGE_GRANT_ID",
+        "GATE_PERSONAL_S3_STAGE_GRANT_EXPIRES_AT",
+        "GATE_PERSONAL_S3_STAGE_APPROVAL_REF",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    loaded = s3_stage.load_s3_stage()
+    assert loaded.approval_ready is False
+    assert loaded.source_revision == config.source_revision
+
+
 @pytest.mark.parametrize(
     "override",
     [
@@ -172,6 +215,7 @@ async def test_validation_and_missing_worker_approval_do_not_open_database(confi
         "account": "RU",
         "state": "configuration_valid",
         "source_revision": config.source_revision,
+        "approval_ready": True,
         "provider_calls": 0,
     }
     with pytest.raises(CommandRuntimeError, match="s3_exact_operation_required"):
@@ -219,6 +263,7 @@ async def test_prepared_account_and_exact_migration_are_required(config, staging
         "account": "RU",
         "state": "journal_ready",
         "source_revision": config.source_revision,
+        "approval_ready": True,
         "provider_calls": 0,
     }
     async with staging_db.begin() as session:
@@ -232,6 +277,101 @@ async def test_prepared_account_and_exact_migration_are_required(config, staging
         await session.execute(text("UPDATE accounts SET telegram_user_id=77"))
     with pytest.raises(CommandRuntimeError, match="s3_account_pin_mismatch"):
         await journal.check_binding()
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["grant_id", "grant_expires_at", "approval_ref"],
+)
+def test_approval_bundle_is_all_present_or_all_absent(config, missing):
+    values = config.model_dump()
+    values["GATE_ENV"] = values.pop("environment")
+    values.pop(missing)
+    with pytest.raises(ValidationError, match="all present or all absent"):
+        S3StageSettings.model_validate(values)
+
+
+@pytest.mark.anyio
+async def test_unarmed_oauth_bootstrap_is_read_only_and_never_opens_worker(
+    unarmed_config, staging_db, stage_signing_key, monkeypatch
+):
+    token = _token(stage_signing_key)
+    vault_reads = []
+
+    def forbidden_vault(_environment):
+        vault_reads.append(True)
+        pytest.fail("Unarmed bootstrap opened the session vault")
+
+    monkeypatch.setattr(s3_stage, "open_runtime_s2_session", forbidden_vault)
+    environment = stage_env(unarmed_config, GATE_PERSONAL_RUNTIME_ENABLED="true")
+    assert await s3_stage.run_stage("validate", unarmed_config, environment) == {
+        "account": "RU",
+        "state": "configuration_valid",
+        "source_revision": unarmed_config.source_revision,
+        "approval_ready": False,
+        "provider_calls": 0,
+    }
+    assert await s3_stage.run_stage("preflight", unarmed_config, environment) == {
+        "account": "RU",
+        "state": "journal_ready",
+        "source_revision": unarmed_config.source_revision,
+        "approval_ready": False,
+        "provider_calls": 0,
+    }
+    app = personal_stage.create_app(unarmed_config)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://gate.example"
+        ) as client,
+    ):
+        readiness = (await call(client, "readiness", {}, token))["structuredContent"]
+        assert readiness["approval_ready"] is False
+        assert readiness["journal_ready"] is True
+        assert readiness["blockers"] == [
+            "s3_separate_operator_worker_required",
+            "s3_exact_approval_required",
+        ]
+        assert "test_target" not in readiness
+        async with staging_db() as session:
+            before = await session.scalar(select(func.count()).select_from(RuntimeOperationRow))
+        attempts = (
+            await call(
+                client,
+                "prepare",
+                {
+                    "grant_ref": "grant_" + "1" * 32,
+                    "peer_ref": "peer_unarmed_bootstrap",
+                    "request_key": "unarmed",
+                    "text": "must not persist",
+                },
+                token,
+            ),
+            await call(
+                client,
+                "execute",
+                {"operation_ref": "operation_" + "2" * 32},
+                token,
+            ),
+            await call(
+                client,
+                "cancel",
+                {"operation_ref": "operation_" + "2" * 32},
+                token,
+            ),
+        )
+        assert all(
+            item["isError"] and item["structuredContent"]["error"] == "s3_exact_approval_required"
+            for item in attempts
+        )
+        async with staging_db() as session:
+            after = await session.scalar(select(func.count()).select_from(RuntimeOperationRow))
+        assert before == after == 0
+
+    for action in ("provision", "run-one"):
+        with pytest.raises(CommandRuntimeError, match="s3_exact_approval_required"):
+            await s3_stage.run_stage(action, unarmed_config, environment)
+    assert vault_reads == []
 
 
 @pytest.mark.anyio
