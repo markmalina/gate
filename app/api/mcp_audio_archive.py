@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import mimetypes
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.audio_processing_history import (
+    audio_processing_history,
     call_processing_history,
     watch_processing_history,
 )
@@ -31,6 +33,7 @@ from app.models.domain import (
 from app.models.watch_voice import (
     WatchEarlyCard,
     WatchVoiceNote,
+    WatchWorkText,
 )
 
 JsonObject = dict[str, Any]
@@ -69,33 +72,20 @@ async def _watch_voice_tool_result(
     if note_id is not None:
         query = query.where(WatchVoiceNote.id == note_id)
     row = await session.scalar(query.order_by(WatchVoiceNote.received_at.desc()).limit(1))
+    if note_id is not None and prefix == "watch-voice" and (
+        row is None or row.transcription_state == "rejected"
+    ):
+        manual = await _watch_work_readback(request_id, session, settings, note_id, row)
+        if manual is not None:
+            return manual
     if row is None:
         return _tool_error_result(
             request_id=request_id,
             code="watch_voice_archive_empty",
             message="No watch voice archive exists in this owner scope",
         )
-    context = {
-        "task_id": row.id,
-        "task_ref": row.id[:8],
-        "status": "watch_voice_" + row.transcription_state,
-        "reply_required": False,
-        "account": {"id": row.id, "alias": "watch_voice", "label": "WATCH VOICE"},
-        "conversation": {"id": row.id, "chat_id": "watch-voice", "business_connection_id": None},
-        "counterparty": {
-            "platform": "watch_voice_dropbox",
-            "platform_user_id": None,
-            "display_name": None,
-            "username": None,
-            "label": None,
-        },
-        "messages": [],
-        "count": 0,
-        "limit": 1,
-        "next_cursor": None,
-        "has_more": False,
-        "processing_history": watch_processing_history(row),
-    }
+    context = _watch_context(row.id, "watch_voice_" + row.transcription_state,
+                             watch_processing_history(row))
     if prefix == "watch-voice-file":
         if hashlib.sha256(row.data).hexdigest() != row.sha256 or len(row.data) != row.size_bytes:
             return _tool_error_result(
@@ -172,6 +162,79 @@ async def _watch_voice_tool_result(
         result={
             "content": [{"type": "text", "text": json.dumps(receipt, ensure_ascii=False)}],
             "structuredContent": context,
+            "isError": False,
+        },
+    )
+
+
+def _watch_context(event_id: str, state: str, history: JsonObject) -> JsonObject:
+    return {
+        "task_id": event_id,
+        "task_ref": event_id[:8],
+        "status": state,
+        "reply_required": False,
+        "account": {"id": event_id, "alias": "watch_voice", "label": "WATCH VOICE"},
+        "conversation": {"id": event_id, "chat_id": "watch-voice", "business_connection_id": None},
+        "counterparty": {
+            "platform": "watch_voice_dropbox",
+            "platform_user_id": None,
+            "display_name": None,
+            "username": None,
+            "label": None,
+        },
+        "messages": [],
+        "count": 0,
+        "limit": 1,
+        "next_cursor": None,
+        "has_more": False,
+        "processing_history": history,
+    }
+
+
+async def _watch_work_readback(
+    request_id: Any, session: AsyncSession, settings: Settings, event_id: str,
+    archive: WatchVoiceNote | None,
+) -> JsonObject | None:
+    match = (await session.execute(
+        select(WatchWorkText, WatchEarlyCard)
+        .join(WatchEarlyCard, WatchEarlyCard.id == WatchWorkText.event_id)
+        .where(
+            WatchWorkText.event_id == event_id,
+            WatchEarlyCard.workspace_key == settings.gate_workspace_id,
+            WatchEarlyCard.account_id == settings.dropbox_call_account_id,
+            WatchEarlyCard.state == "saved",
+        )
+    )).one_or_none()
+    if match is None:
+        return None
+    saved, card = match
+    if hashlib.sha256(saved.transcript.encode("utf-8")).hexdigest() != saved.transcript_sha256:
+        return _tool_error_result(
+            request_id=request_id, code="watch_voice_work_integrity_failed",
+            message="Saved Watch Work transcript integrity failed",
+        )
+    history = audio_processing_history(SimpleNamespace(
+        received_at=card.detected_at, text_saved_at=saved.saved_at,
+    ))
+    receipt = {
+        "event_id": event_id,
+        "source_file_id": card.file_id,
+        "revision": card.revision,
+        "transcript_origin": "work",
+        "transcription_state": "transcribed",
+        "automatic_transcription_state": archive.transcription_state if archive else None,
+        "archive_available": archive is not None,
+        "transcript": saved.transcript,
+        "transcript_sha256": saved.transcript_sha256,
+        "text_saved_at": history["text_saved_at"],
+        "issue_url": card.issue_url,
+        "processing_history": history,
+    }
+    return _jsonrpc_result(
+        request_id=request_id,
+        result={
+            "content": [{"type": "text", "text": json.dumps(receipt, ensure_ascii=False)}],
+            "structuredContent": _watch_context(event_id, "watch_voice_transcribed", history),
             "isError": False,
         },
     )

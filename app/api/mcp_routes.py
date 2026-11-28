@@ -37,6 +37,12 @@ from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.mcp_status import build_status_snapshot, format_status_text
+from app.api.mcp_watch_voice_work import (
+    SCOPE as WATCH_WORK_SCOPE,
+    TOOL_NAME as WATCH_WORK_TOOL_NAME,
+    submit_work_transcript,
+    work_submit_tool,
+)
 from app.api.mcp_media import PREPARE_INPUT_SCHEMA, PREVIEW_INPUT_SCHEMA, media_tool_result
 from app.api.health_routes import _get_worker_health_registry
 from app.api.routes import get_telegram_client
@@ -164,6 +170,7 @@ MCP_TOOL_SCOPES = {
     "gate_get_status": "gate:status:read",
     "gate_list_unanswered": "gate:inbox:read",
     "gate_get_reply_context": "gate:inbox:read",
+    WATCH_WORK_TOOL_NAME: WATCH_WORK_SCOPE,
     OWNER_REPLY_READINESS_TOOL_NAME: OWNER_REPLY_READINESS_SCOPE,
     "gate_save_reply_draft": "gate:drafts:write",
     "gate_prepare_reply_document": "gate:drafts:write",
@@ -258,6 +265,7 @@ async def mcp_endpoint(
                     _gate_status_tool(settings),
                     _gate_list_unanswered_tool(settings),
                     _gate_get_reply_context_tool(settings),
+                    *work_submit_tool(settings),
                     _gate_owner_reply_readiness_tool(settings),
                     _gate_save_reply_draft_tool(settings),
                     _gate_prepare_reply_document_tool(settings),
@@ -414,6 +422,11 @@ async def mcp_endpoint(
                 principal=principal,
                 session=session,
                 settings=settings,
+            )
+        if tool_name == WATCH_WORK_TOOL_NAME:
+            return await submit_work_transcript(
+                request_id=request_id, arguments=arguments, principal=principal,
+                session=session, settings=settings,
             )
         if tool_name == "gate_save_reply_draft":
             return await _save_reply_draft_tool_result(

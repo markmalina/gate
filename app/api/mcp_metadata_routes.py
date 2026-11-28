@@ -10,6 +10,7 @@ from app.api.communication_feed_mcp import (
     router as communication_feed_router,
 )
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
+from app.api.mcp_watch_voice_work import TOOL_NAME as WATCH_WORK_TOOL_NAME, work_submit_available
 from app.core.config import Settings, get_settings
 
 MCP_TOOL_OUTPUT_SCHEMAS["gate_get_reply_context"] = FEED_REPLY_CONTEXT_OUTPUT_SCHEMA
@@ -109,6 +110,7 @@ async def mcp_metadata(
                 "gate_beta_export_space_checkpoint",
             ],
             "write": [
+                *([WATCH_WORK_TOOL_NAME] if work_submit_available(settings) else []),
                 "gate_save_reply_draft",
                 "gate_prepare_reply_document",
                 "gate_prepare_reply_media",
@@ -153,6 +155,7 @@ def _mcp_metadata(*, settings: Settings) -> JsonObject:
         ],
         "write_tools_enabled": True,
         "write_tools": [
+            *([WATCH_WORK_TOOL_NAME] if work_submit_available(settings) else []),
             "gate_save_reply_draft",
             "gate_prepare_reply_document",
             "gate_prepare_reply_media",

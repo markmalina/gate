@@ -30,6 +30,7 @@ from app.models.watch_voice import (
     WatchVoiceNote,
     WatchVoicePostPaymentClaim,
     WatchVoiceRecoveryClaim,
+    WatchWorkText,
 )
 from app.worker import watch_voice as worker
 from sqlalchemy import select
@@ -52,6 +53,7 @@ async def seed(factory, world, *, hard_limit=3_000_000):
             BillingUsageEventModel.__table__,
             BillingLedgerEntryModel.__table__,
             WatchEarlyCard.__table__,
+            WatchWorkText.__table__,
             WatchVoiceDrainRun.__table__,
             WatchVoiceRecoveryClaim.__table__,
             WatchVoicePostPaymentClaim.__table__,

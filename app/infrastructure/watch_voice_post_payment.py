@@ -26,6 +26,7 @@ from app.models.watch_voice import (
     WatchVoiceNote,
     WatchVoicePostPaymentClaim,
     WatchVoiceRecoveryClaim,
+    WatchWorkText,
 )
 from app.worker import watch_voice as worker
 
@@ -61,6 +62,8 @@ async def continue_note(
                 or not 0 < note.duration_seconds <= worker.MAX_DURATION
             ):
                 raise WatchVoiceError("watch_voice_post_payment_source_mismatch")
+            if await session.get(WatchWorkText, note.id) is not None:
+                raise WatchVoiceError("watch_voice_work_already_saved")
             existing = await session.get(WatchVoicePostPaymentClaim, note.id)
             if existing is not None:
                 if note.model != "gpt-4o-transcribe":
