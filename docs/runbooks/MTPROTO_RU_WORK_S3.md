@@ -17,6 +17,37 @@ S3 поднимает отдельный Work endpoint по `railway.personal-s3
 | `GATE_PERSONAL_S3_STAGE_GRANT_ID`, `…_GRANT_EXPIRES_AT`, `…_APPROVAL_REF` | Необязательный до допуска, но затем неделимый набор привязки к одной операции в собственном «Избранном». Все три значения либо отсутствуют, либо заданы вместе. Грант создаёт только оператор, веб-запуск не создаёт его. |
 | `GATE_PERSONAL_S3_STAGE_SOURCE_REVISION` | Полный 40-символьный SHA разрешённой staging-ревизии. Он должен буквально совпасть с `RAILWAY_GIT_COMMIT_SHA`; несовпадение останавливает веб-процесс и операторские команды до доступа к БД или сессии. |
 
+### Подготовка схемы до настройки OAuth
+
+В отдельном Railway-сервисе `gate-ru-s3` проекта `gate-mtproto-s2`, окружение
+`staging`, закрепить исходный коммит, выставить `GATE_ENV=staging` и задать
+`GATE_PERSONAL_S3_STAGE_SOURCE_REVISION`. `GATE_PERSONAL_S3_STAGE_DATABASE_URL`
+задаётся внутренней Railway-ссылкой на приватную RU БД. Для первой проверки
+достаточно этих настроек и штатных переменных Railway. OAuth, grant и том не
+нужны. Команду можно запустить как временный Railway pre-deploy step:
+
+```sh
+python -m app.personal_telegram.s3_schema inspect
+```
+
+Сверить точный SHA и `schema_head` в защищённом журнале. Если наблюдается
+`0125_personal_runtime_check` или `0126_personal_standalone_fence`, в пределах
+согласованного окна временно включить `GATE_PERSONAL_S3_STAGE_MIGRATION_ENABLED`
+со значением `true` и указать **наблюдавшуюся** исходную версию. Пример для 0125:
+
+```sh
+python -m app.personal_telegram.s3_schema upgrade --expected-head 0125_personal_runtime_check
+```
+
+Подтверждение — `schema_upgraded` либо `already_current` с
+`schema_head=0127_s3_operation_permit` и `provider_calls=0`. Миграция проверяет
+PostgreSQL 17, блокировку S2/S3, точный SHA и приватную БД. Удалить временную
+команду и флаг после сверки. При расхождении или ошибке подтвердить схему
+через `inspect` и остановить дальнейшую раскатку. Не запускать прежний S2
+bootstrap для миграции S3.
+
+### OAuth и одноразовая отправка
+
 `python -m app.personal_telegram.s3_stage validate` проверяет параметры
 без сети. `preflight` дополнительно читает ревизию БД и точную привязку.
 Он не применяет миграции и не открывает том или Telegram. Для живой

@@ -247,25 +247,30 @@ async def prepare_s2_schema(engine: AsyncEngine, dsn: str) -> None:
             raise CommandRuntimeError("s2_runtime_postgres_version_mismatch")
         await connection.exec_driver_sql(f"SELECT pg_advisory_lock({S2_SCHEMA_LOCK})")
         try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "alembic",
-                "upgrade",
-                S2_MIGRATION,
-                env={"DATABASE_URL": dsn},
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            try:
-                if await process.wait() != 0:
-                    raise CommandRuntimeError("s2_runtime_schema_upgrade_failed")
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
+            if not await upgrade_private_schema(dsn, S2_MIGRATION):
+                raise CommandRuntimeError("s2_runtime_schema_upgrade_failed")
         finally:
             await connection.exec_driver_sql(f"SELECT pg_advisory_unlock({S2_SCHEMA_LOCK})")
+
+
+async def upgrade_private_schema(dsn: str, revision: str) -> bool:
+    """Run Alembic with no inherited provider configuration or raw log output."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "alembic",
+        "upgrade",
+        revision,
+        env={"DATABASE_URL": dsn},
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        return await process.wait() == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
 
 
 async def run(
