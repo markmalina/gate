@@ -608,6 +608,12 @@ class Settings(BaseSettings):
         max_length=64,
         validation_alias="GATE_WATCH_VOICE_ACTIONS_WORKFLOW_SHA256",
     )
+    gate_watch_voice_work_mcp_enabled: bool = Field(
+        default=False, validation_alias="GATE_WATCH_VOICE_WORK_MCP_ENABLED"
+    )
+    gate_watch_voice_work_owner_subject: SecretStr = Field(
+        default=SecretStr(""), repr=False, validation_alias="GATE_WATCH_VOICE_WORK_OWNER_SUBJECT"
+    )
     gate_watch_voice_enabled: bool = Field(
         default=False, validation_alias="GATE_WATCH_VOICE_ENABLED"
     )

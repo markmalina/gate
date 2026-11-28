@@ -92,6 +92,17 @@ class WatchEarlyCard(Base):
     mark_pending_digest: Mapped[str | None] = mapped_column(String(64))
 
 
+class WatchWorkText(Base):
+    __tablename__ = "watch_work_texts"
+
+    event_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("watch_early_cards.id"), primary_key=True
+    )
+    transcript: Mapped[str] = mapped_column(Text)
+    transcript_sha256: Mapped[str] = mapped_column(String(64))
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class WatchEarlyRejection(Base):
     __tablename__ = "watch_early_rejections"
 

@@ -20,6 +20,7 @@ from app.models.watch_voice import (
     WatchVoiceNote,
     WatchVoicePostPaymentClaim,
     WatchVoiceRecoveryClaim,
+    WatchWorkText,
 )
 from app.worker import watch_voice as worker
 
@@ -80,6 +81,8 @@ async def recover_note(
                 or not 0 < note.duration_seconds <= worker.MAX_DURATION
             ):
                 raise WatchVoiceError("watch_voice_recovery_source_mismatch")
+            if await session.get(WatchWorkText, note.id) is not None:
+                raise WatchVoiceError("watch_voice_work_already_saved")
             existing = await session.get(WatchVoiceRecoveryClaim, note.id)
             if await session.get(WatchVoicePostPaymentClaim, note.id) is not None:
                 # An old binding cannot publish or alter the successor's current state.

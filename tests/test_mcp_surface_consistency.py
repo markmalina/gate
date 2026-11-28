@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 import pytest
-from app.api import mcp_metadata_routes, mcp_routes
+from app.api import mcp_metadata_routes, mcp_routes, mcp_watch_voice_work
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.core.config import Settings
 from jsonschema import Draft202012Validator
+from pydantic import SecretStr
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +205,10 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
     ]
     assert len(expected_legacy_core) == 18
     assert mcp_routes.MCP_LEGACY_STATUS_TOOL_NAMES == expected_legacy_core
-    assert mcp_routes.MCP_TOOL_SCOPES == expected_scopes
+    # The opt-in Watch tool is callable by name but is absent from the default catalog.
+    assert mcp_routes.MCP_TOOL_SCOPES == expected_scopes | {
+        "gate_watch_voice_submit": "gate:agents:manage",
+    }
     assert set(MCP_TOOL_OUTPUT_SCHEMAS) == set(expected_names)
 
     descriptors_by_name = {tool["name"]: tool for tool in advertised_tools}
@@ -221,7 +225,7 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
         assert descriptor["_meta"]["securitySchemes"] == security
 
     endpoint_tree = ast.parse(textwrap.dedent(inspect.getsource(mcp_routes.mcp_endpoint)))
-    assert _handled_tool_names(endpoint_tree) == set(expected_names)
+    assert _handled_tool_names(endpoint_tree) == set(expected_names) | {"gate_watch_voice_submit"}
     assert _status_uses_legacy_core_tool_names(endpoint_tree)
 
     metadata = mcp_metadata_routes._mcp_metadata(settings=settings)
@@ -237,6 +241,44 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
     )
 
 
+@pytest.mark.anyio
+async def test_watch_submit_is_an_opt_in_oauth_write_tool() -> None:
+    settings = Settings(
+        _env_file=None,
+        GATE_MCP_ENABLED=True,
+        MCP_AUTH_MODE="oauth",
+        MCP_AUTHORIZATION_SERVER="https://auth.gate.example",
+        MCP_PUBLIC_RESOURCE_URL="https://gate.example/mcp",
+        MCP_OAUTH_JWKS_URL="https://auth.gate.example/.well-known/jwks.json",
+    ).model_copy(update={
+        "gate_watch_voice_work_mcp_enabled": True,
+        "gate_watch_voice_data_gate_approved": True,
+        "gate_watch_voice_workspace_key": "mark-personal",
+        "gate_workspace_id": "mark-personal",
+        "dropbox_call_account_id": "owner-dropbox",
+        "gate_watch_voice_work_owner_subject": SecretStr("owner-oauth"),
+    })
+    response = await mcp_routes.mcp_endpoint(
+        payload={"jsonrpc": "2.0", "id": "tools", "method": "tools/list"},
+        authorization=None,
+        settings=settings,
+        session=None,  # type: ignore[arg-type]
+        telegram=None,  # type: ignore[arg-type]
+    )
+    name = "gate_watch_voice_submit"
+    advertised = [tool for tool in response["result"]["tools"] if tool["name"] == name]
+    assert advertised == mcp_watch_voice_work.work_submit_tool(settings)
+    (descriptor,) = advertised
+    assert descriptor["securitySchemes"] == [{"type": "oauth2", "scopes": ["gate:agents:manage"]}]
+    assert descriptor["annotations"]["readOnlyHint"] is False
+    Draft202012Validator.check_schema(descriptor["inputSchema"])
+    Draft202012Validator.check_schema(descriptor["outputSchema"])
+
+    metadata = mcp_metadata_routes._mcp_metadata(settings=settings)
+    assert name in metadata["write_tools"]
+    assert name not in metadata["read_only_tools"] and name not in metadata["send_tools"]
+
+
 def _handled_tool_names(endpoint_tree: ast.AST) -> set[str]:
     handled: set[str] = set()
     for node in ast.walk(endpoint_tree):
@@ -249,16 +291,21 @@ def _handled_tool_names(endpoint_tree: ast.AST) -> set[str]:
             or len(comparison.ops) != 1
             or not isinstance(comparison.ops[0], ast.Eq)
             or len(comparison.comparators) != 1
-            or not isinstance(comparison.comparators[0], ast.Constant)
-            or not isinstance(comparison.comparators[0].value, str)
         ):
+            continue
+        comparator = comparison.comparators[0]
+        if isinstance(comparator, ast.Constant) and isinstance(comparator.value, str):
+            name = comparator.value
+        elif isinstance(comparator, ast.Name) and comparator.id == "WATCH_WORK_TOOL_NAME":
+            name = mcp_routes.WATCH_WORK_TOOL_NAME
+        else:
             continue
         assert any(
             isinstance(descendant, ast.Return)
             for statement in node.body
             for descendant in ast.walk(statement)
         )
-        handled.add(comparison.comparators[0].value)
+        handled.add(name)
     return handled
 
 
