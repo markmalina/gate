@@ -41,7 +41,12 @@ from app.core.mcp_oauth import McpOAuthError, _decode_access_token, authenticate
 from app.core.mcp_security import Principal
 from app.infrastructure.database import database_runtime_lifespan
 from app.personal_telegram.command_scope import CommandRuntimeError
-from app.personal_telegram.s3_stage import S3StageJournal, S3StageSettings, load_s3_stage
+from app.personal_telegram.s3_stage import (
+    S3_MIGRATION,
+    S3StageJournal,
+    S3StageSettings,
+    load_s3_stage,
+)
 from app.personal_telegram.work_stage import StageJournal, StageSettings
 
 S2_STATUS_SCHEMA: dict[str, Any] = {
@@ -84,6 +89,26 @@ S2_STATUS_SCHEMA: dict[str, Any] = {
 }
 
 logger = logging.getLogger("uvicorn.error")
+
+S3_HEALTH_SCHEMA = "gate.personal-s3-health/v1"
+
+
+def _s3_health_payload(
+    stage: S3StageSettings, *, journal_online: bool
+) -> dict[str, Any]:
+    """Return a content-free receipt; never expose the protected binding."""
+
+    return {
+        "schema": S3_HEALTH_SCHEMA,
+        "service": "gate-personal-s3",
+        "source_revision": stage.source_revision,
+        "schema_head": S3_MIGRATION if journal_online else None,
+        "journal_online": journal_online,
+        "runtime_connected": False,
+        "error_code": None if journal_online else "s3_journal_unavailable",
+        "provider_calls": 0,
+        "external_effects": 0,
+    }
 
 
 async def _record_command_result(
@@ -189,9 +214,17 @@ def create_app(config: StageSettings | None = None) -> FastAPI:
                 if isinstance(stage, S3StageSettings)
                 else StageJournal(db.session_factory, stage)
             )
-            await journal.check_binding()
             app.state.journal = journal
             app.state.personal_command_service_factory = journal.for_client
+            if s3:
+                # Keep the content-free health endpoint available on a broken
+                # binding. S3 mutation methods independently recheck it.
+                try:
+                    await journal.check_binding()
+                except (SQLAlchemyError, OSError, TimeoutError, CommandRuntimeError):
+                    pass
+            else:
+                await journal.check_binding()
             yield
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -202,8 +235,19 @@ def create_app(config: StageSettings | None = None) -> FastAPI:
             async with asyncio.timeout(3):
                 await app.state.journal.check_binding()
         except (SQLAlchemyError, OSError, TimeoutError, CommandRuntimeError):
+            if isinstance(stage, S3StageSettings):
+                return JSONResponse(
+                    _s3_health_payload(stage, journal_online=False),
+                    status_code=503,
+                    headers={"Cache-Control": "no-store"},
+                )
             return JSONResponse(
                 {"journal_online": False, "runtime_connected": False}, status_code=503
+            )
+        if isinstance(stage, S3StageSettings):
+            return JSONResponse(
+                _s3_health_payload(stage, journal_online=True),
+                headers={"Cache-Control": "no-store"},
             )
         return JSONResponse({"journal_online": True, "runtime_connected": False})
 

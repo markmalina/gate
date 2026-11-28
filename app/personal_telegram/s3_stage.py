@@ -150,14 +150,17 @@ class S3StageJournal(StageJournal):
         return self.grant
 
     async def prepare(self, **kwargs: Any) -> dict[str, Any]:
+        await self.check_binding()
         self.require_approval()
         return await super().prepare(**kwargs)
 
     async def execute(self, **kwargs: Any) -> dict[str, Any]:
+        await self.check_binding()
         self.require_approval()
         return await super().execute(**kwargs)
 
     async def cancel(self, **kwargs: Any) -> dict[str, Any]:
+        await self.check_binding()
         self.require_approval()
         return await super().cancel(**kwargs)
 

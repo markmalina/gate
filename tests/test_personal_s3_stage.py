@@ -325,6 +325,31 @@ async def test_unarmed_oauth_bootstrap_is_read_only_and_never_opens_worker(
             transport=httpx.ASGITransport(app=app), base_url="https://gate.example"
         ) as client,
     ):
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.headers["cache-control"] == "no-store"
+        assert health.json() == {
+            "schema": "gate.personal-s3-health/v1",
+            "service": "gate-personal-s3",
+            "source_revision": unarmed_config.source_revision,
+            "schema_head": S3_MIGRATION,
+            "journal_online": True,
+            "runtime_connected": False,
+            "error_code": None,
+            "provider_calls": 0,
+            "external_effects": 0,
+        }
+        protected = {
+            unarmed_config.workspace,
+            unarmed_config.owner,
+            str(unarmed_config.binding_id),
+            str(unarmed_config.expected_provider_owner),
+            unarmed_config.database_url.get_secret_value(),
+            unarmed_config.master_key.get_secret_value(),
+            unarmed_config.issuer,
+            unarmed_config.client_id,
+        }
+        assert not any(value in health.text for value in protected)
         readiness = (await call(client, "readiness", {}, token))["structuredContent"]
         assert readiness["approval_ready"] is False
         assert readiness["journal_ready"] is True
@@ -372,6 +397,58 @@ async def test_unarmed_oauth_bootstrap_is_read_only_and_never_opens_worker(
         with pytest.raises(CommandRuntimeError, match="s3_exact_approval_required"):
             await s3_stage.run_stage(action, unarmed_config, environment)
     assert vault_reads == []
+
+
+@pytest.mark.anyio
+async def test_s3_health_failure_is_redacted_and_fails_closed(
+    unarmed_config, staging_db, stage_signing_key
+):
+    async with staging_db.begin() as session:
+        await session.execute(text("UPDATE alembic_version SET version_num='unexpected'"))
+    app = personal_stage.create_app(unarmed_config)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://gate.example"
+        ) as client,
+    ):
+        health = await client.get("/health")
+        token = _token(stage_signing_key)
+        readiness = await call(client, "readiness", {}, token)
+        mutation = await call(
+            client,
+            "prepare",
+            {
+                "grant_ref": "grant_" + "1" * 32,
+                "peer_ref": "peer_invalid_binding",
+                "request_key": "invalid-binding",
+                "text": "must not persist",
+            },
+            token,
+        )
+
+    assert health.status_code == 503
+    assert health.headers["cache-control"] == "no-store"
+    assert health.json() == {
+        "schema": "gate.personal-s3-health/v1",
+        "service": "gate-personal-s3",
+        "source_revision": unarmed_config.source_revision,
+        "schema_head": None,
+        "journal_online": False,
+        "runtime_connected": False,
+        "error_code": "s3_journal_unavailable",
+        "provider_calls": 0,
+        "external_effects": 0,
+    }
+    assert "unexpected" not in health.text
+    assert unarmed_config.database_url.get_secret_value() not in health.text
+    assert unarmed_config.master_key.get_secret_value() not in health.text
+    assert readiness["isError"]
+    assert readiness["structuredContent"]["error"] == "s3_stage_schema_mismatch"
+    assert mutation["isError"]
+    assert mutation["structuredContent"]["error"] == "s3_stage_schema_mismatch"
+    async with staging_db() as session:
+        assert await session.scalar(select(func.count()).select_from(RuntimeOperationRow)) == 0
 
 
 @pytest.mark.anyio
@@ -423,7 +500,10 @@ async def test_one_queued_work_operation_reaches_the_shared_worker_and_receipt(
             transport=httpx.ASGITransport(app=app), base_url="https://gate.example"
         ) as client,
     ):
-        assert (await client.get("/health")).status_code == 200
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["source_revision"] == config.source_revision
+        assert health.json()["schema_head"] == S3_MIGRATION
         assert (await client.get(FIXTURE_PATH)).status_code == 404
         assert (await rpc(client, "initialize"))["result"]["serverInfo"][
             "name"

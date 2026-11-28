@@ -147,6 +147,9 @@ async def test_work_journal_after_lost_response_and_process_restart(stage, stage
             transport=httpx.ASGITransport(app=app), base_url=RESOURCE.removesuffix("/mcp")
         ) as client,
     ):
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.json() == {"journal_online": True, "runtime_connected": False}
         assert (await rpc(client, "initialize"))["result"]["serverInfo"][
             "name"
         ] == "gate-personal-s1"
