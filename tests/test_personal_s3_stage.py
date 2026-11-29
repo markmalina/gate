@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
@@ -31,12 +32,20 @@ from app.personal_telegram.runtime_cli import RuntimeSettings
 from app.personal_telegram.s2_session_vault import SESSION_REF
 from app.personal_telegram.s3_stage import S3_MIGRATION, S3StageJournal, S3StageSettings
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
+from app.personal_telegram.saved_messages_read import (
+    READ_TOOL,
+    SAVED_READ_SCOPE,
+    SEARCH_TOOL,
+    SavedSearch,
+    read_saved_messages,
+)
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from telethon.tl import functions, types
 
 import test_mcp_oauth
 from test_personal_command_mcp import ISSUER, RESOURCE, _token, harness
@@ -621,11 +630,21 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
     token = _token(signing_key, **owner_claims)
     bad_client = _token(signing_key, azp="different-client", **owner_claims)
     read_only = _token(signing_key, scope="gate:personal:jobs:read", **owner_claims)
+    saved_reader = _token(signing_key, scope=SAVED_READ_SCOPE, **owner_claims)
+    wrong_client_reader = _token(
+        signing_key, scope=SAVED_READ_SCOPE, azp="different-client", **owner_claims
+    )
     denied_subject = config.owner if oauth_owner_subject else "other-subject"
     bad_owner = _token(signing_key, aud=product.MCP_RESOURCE, sub=denied_subject)
     provider_calls = []
     timestamp = datetime.now(UTC)
     fence = RecordingSavedMessagesFence()
+
+    def own_message(message_id, text):
+        return types.Message(
+            id=message_id, peer_id=types.PeerUser(42), saved_peer_id=types.PeerUser(42),
+            date=timestamp, message=text, out=False,
+        )
 
     class Client:
         connected = False
@@ -659,6 +678,24 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             provider_calls.append(("read", message_id))
             return timestamp
 
+        async def read_saved(self, query, *, owner_id):
+            async def invoke(request):
+                assert isinstance(request.peer, types.InputPeerSelf)
+                if isinstance(request, functions.messages.SearchRequest):
+                    provider_calls.append(("search", request.q))
+                    messages = {
+                        "Hello World": [own_message(321, "Hello World")],
+                        "Hello": [own_message(322, "Hello again"), own_message(321, "Hello World")],
+                    }.get(request.q, [])
+                else:
+                    assert isinstance(request, functions.messages.GetHistoryRequest)
+                    assert (request.offset_id, request.add_offset, request.limit) == (321, -2, 3)
+                    provider_calls.append(("history", request.offset_id))
+                    messages = [own_message(322, "Hello again"), own_message(321, "Hello World")]
+                return SimpleNamespace(messages=messages)
+
+            return await read_saved_messages(invoke, owner_id=owner_id, query=query)
+
     monkeypatch.setattr(product_bridge, "require_s2_mount", lambda _: None)
     monkeypatch.setattr(product_bridge, "ProductSettings", lambda: worker_settings)
     monkeypatch.setattr(
@@ -670,6 +707,7 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         lambda _: StoredCloudSession(123, 42, SESSION_REF, "synthetic"),
     )
     monkeypatch.setattr(s3_stage, "TelethonRuntimeClient", Client)
+    monkeypatch.setattr(product_bridge, "TelethonRuntimeClient", Client)
     monkeypatch.setattr(s3_stage, "SqlPersonalTelegramSendFence", lambda *a, **kw: fence)
     environment = stage_env(
         config,
@@ -694,7 +732,7 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
 
     monkeypatch.setattr(product.httpx, "AsyncClient", relay_client)
 
-    async def work_tool(name, auth=token):
+    async def work_tool(name, auth=token, arguments=None):
         async with client_class(
             transport=gateway_transport, base_url=product.MCP_RESOURCE.removesuffix("/mcp")
         ) as client:
@@ -705,7 +743,7 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
-                    "params": {"name": name, "arguments": {}},
+                    "params": {"name": name, "arguments": arguments or {}},
                 },
             )
             return response.json()["result"]["structuredContent"]
@@ -730,9 +768,18 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             assert {
                 product.SEND_TOOL,
                 product.RESULT_TOOL,
+                SEARCH_TOOL,
+                READ_TOOL,
                 "gate_send_approved_reply",
             } <= tools.keys()
             assert "gate_personal_command_execute" not in tools
+            assert tools[SEARCH_TOOL]["annotations"]["readOnlyHint"] is True
+            assert tools[SEARCH_TOOL]["securitySchemes"] == [
+                {"type": "oauth2", "scopes": [SAVED_READ_SCOPE]}
+            ]
+            metadata = (await client.get("/.well-known/oauth-protected-resource/mcp")).json()
+            assert metadata["scopes_supported"].count(SAVED_READ_SCOPE) == 1
+            assert {SEARCH_TOOL, READ_TOOL} <= set(metadata["mcp"]["read_only_tools"])
         async with client_class(transport=worker_transport) as client:
             direct = await client.post(product.BRIDGE_URL, json={"tool": product.SEND_TOOL})
             assert direct.status_code == 403
@@ -742,6 +789,15 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         assert (await work_tool(product.RESULT_TOOL, bad_owner))["error"] == "ru_scope_denied"
         assert (await work_tool(product.SEND_TOOL, bad_owner))["error"] == "ru_scope_denied"
         assert (await work_tool(product.RESULT_TOOL, read_only))["error"] == "command_not_found"
+        query = {"query": "Hello World"}
+        assert (await work_tool(SEARCH_TOOL, read_only, query))["error"] == "insufficient_scope"
+        assert (await work_tool(SEARCH_TOOL, wrong_client_reader, query))["error"] == (
+            "client_scope_denied"
+        )
+        assert (await work_tool(SEARCH_TOOL, saved_reader, {**query, "peer": "BY"}))["error"] == (
+            "invalid_arguments"
+        )
+        assert (await work_tool(product.SEND_TOOL, saved_reader))["error"] == "insufficient_scope"
         assert provider_calls == []
         queued = await work_tool(product.SEND_TOOL)
         assert queued["state"] == "queued" and queued["sent"] is False
@@ -766,9 +822,65 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         assert replay["telegram_message_id"] == 321 and replay["replay"]
         assert provider_calls == [("send", "Hello World"), ("read", 321)]
         assert len(fence.reservations) == 1
+        async with asyncio.timeout(5):
+            while (await work_tool(product.RESULT_TOOL, read_only))["runtime_connected"]:
+                await asyncio.sleep(0.02)
+        store = worker_app.state.personal_product.journal.store
+        lease = await store.acquire_owner(now=datetime.now(UTC), ttl=timedelta(seconds=30))
+        try:
+            denied = await work_tool(SEARCH_TOOL, saved_reader, query)
+            assert denied["error"] == "session_owner_unavailable"
+            assert provider_calls == [("send", "Hello World"), ("read", 321)]
+        finally:
+            await store.release_disconnected_owner(lease)
+        first = await work_tool(SEARCH_TOOL, saved_reader, query)
+        Draft202012Validator(tools[SEARCH_TOOL]["outputSchema"]).validate(first)
+        assert first["account"] == "RU" and first["dialog"] == "saved_messages"
+        assert first["anchor_id"] is None
+        assert [message["telegram_message_id"] for message in first["messages"]] == [321]
+        assert datetime.fromisoformat(first["messages"][0]["telegram_sent_at"]) == timestamp
+        assert first["messages"][0]["text"] == "Hello World"
+
+        multiple = await work_tool(SEARCH_TOOL, saved_reader, {"query": "Hello"})
+        assert [message["telegram_message_id"] for message in multiple["messages"]] == [322, 321]
+        empty = await work_tool(SEARCH_TOOL, saved_reader, {"query": "absent"})
+        assert empty["messages"] == []
+        read = await work_tool(READ_TOOL, saved_reader, {"message_id": 321, "radius": 1})
+        Draft202012Validator(tools[READ_TOOL]["outputSchema"]).validate(read)
+        assert read["anchor_id"] == 321
+        assert [message["telegram_message_id"] for message in read["messages"]] == [322, 321]
+        assert provider_calls == [
+            ("send", "Hello World"), ("read", 321), ("search", "Hello World"),
+            ("search", "Hello"), ("search", "absent"), ("history", 321),
+        ]
     async with staging_db() as session:
         operation = (await session.scalars(select(RuntimeOperationRow))).one()
         assert operation.permit_source_revision == config.source_revision
+
+
+@pytest.mark.anyio
+async def test_saved_search_withholds_forwarded_payload_and_rejects_foreign_dialog():
+    timestamp = datetime.now(UTC)
+    query = SavedSearch(query="Hello")
+    peer = types.PeerUser(42)
+    copy = types.Message(
+        id=1, peer_id=peer, saved_peer_id=types.PeerUser(17),
+        date=timestamp, message="other author's text",
+    )
+
+    async def forwarded(_):
+        return SimpleNamespace(messages=[copy])
+
+    result = await read_saved_messages(forwarded, owner_id=42, query=query)
+    assert result.messages[0].kind == "saved_copy"
+    assert result.messages[0].text is None
+
+    async def wrong_dialog(_):
+        copy.peer_id = types.PeerUser(17)
+        return SimpleNamespace(messages=[copy])
+
+    with pytest.raises(CommandRuntimeError, match="saved_messages_response_invalid"):
+        await read_saved_messages(wrong_dialog, owner_id=42, query=query)
 
 
 

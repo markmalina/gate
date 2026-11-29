@@ -14,6 +14,8 @@ from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import LeaseToken, SqlCommandStore
 from app.personal_telegram.local_runtime import _confirmed_message_id
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesDispatcher
+from app.personal_telegram.saved_messages_read import SavedRead, SavedReadResult, SavedSearch
+from app.personal_telegram.saved_messages_read import read_saved_messages as query_saved_messages
 from app.personal_telegram.session_persistence import SessionCipher, open_encrypted_session
 
 
@@ -25,6 +27,9 @@ class RuntimeClient(Protocol):
     async def verify_saved_message(
         self, message_id: int, *, owner_id: int, text: str
     ) -> datetime: ...
+    async def read_saved(
+        self, query: SavedSearch | SavedRead, *, owner_id: int
+    ) -> SavedReadResult: ...
     async def disconnect(self) -> None: ...
     def is_connected(self) -> bool: ...
 
@@ -125,6 +130,11 @@ class TelethonRuntimeClient:
             raise CommandRuntimeError("saved_message_readback_mismatch")
         return message_date
 
+    async def read_saved(
+        self, query: SavedSearch | SavedRead, *, owner_id: int
+    ) -> SavedReadResult:
+        return await query_saved_messages(self._client, owner_id=owner_id, query=query)
+
     async def disconnect(self) -> None:
         await self._client.disconnect()
 
@@ -188,18 +198,7 @@ class RuCloudWorker:
 
             async def startup() -> None:
                 nonlocal client
-                session = await open_encrypted_session(
-                    scope=self.store.scope,
-                    generation=self.session_generation,
-                    cipher=self.cipher,
-                    repository=self.store,
-                )
-                await self.store.renew_owner(
-                    token,
-                    now=self.clock(),
-                    ttl=self.ttl,
-                    health="connecting",
-                )
+                session = await self._open_session(token)
                 if self.saved_messages is not None and (
                     stop.is_set() or self.clock() >= self.saved_messages.approval.expires_at
                 ):
@@ -253,6 +252,39 @@ class RuCloudWorker:
             if not cleanup:
                 result = WorkerExit("blocked", "session_disconnect_unconfirmed")
         return result
+
+    async def read_once(self, query: SavedSearch | SavedRead) -> SavedReadResult:
+        if not self.enabled or self.saved_messages is not None:
+            raise CommandRuntimeError("saved_messages_read_disabled")
+        token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
+        client: RuntimeClient | None = None
+        try:
+            async with asyncio.timeout(self.startup_timeout):
+                client = self.client_factory(await self._open_session(token))
+                await self._connect_verified(client)
+                await self.store.renew_owner(
+                    token, now=self.clock(), ttl=self.ttl, health="ready", verified=True
+                )
+                result = await client.read_saved(query, owner_id=self.expected_owner)
+                await self.store.renew_owner(token, now=self.clock(), ttl=self.ttl, health="ready")
+                return result
+        except CommandRuntimeError:
+            raise
+        except Exception:
+            raise CommandRuntimeError("saved_messages_read_unavailable") from None
+        finally:
+            if not await self._disconnect_and_release(client, token):
+                raise CommandRuntimeError("session_disconnect_unconfirmed")
+
+    async def _open_session(self, token: LeaseToken) -> Any:
+        session = await open_encrypted_session(
+            scope=self.store.scope,
+            generation=self.session_generation,
+            cipher=self.cipher,
+            repository=self.store,
+        )
+        await self.store.renew_owner(token, now=self.clock(), ttl=self.ttl, health="connecting")
+        return session
 
     async def _connect_verified(self, client: RuntimeClient) -> None:
         await client.connect()

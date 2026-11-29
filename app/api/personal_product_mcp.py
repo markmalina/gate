@@ -1,4 +1,4 @@
-"""Owner-facing Gate M tools for the one approved Saved Messages operation."""
+"""Owner-facing Gate M tools for the enrolled RU Saved Messages dialog."""
 
 from __future__ import annotations
 
@@ -7,15 +7,26 @@ from datetime import datetime
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from app.api.mcp_results import tool_error_result, tool_result
 from app.api.personal_command_mcp import ERROR_SCHEMA, OPERATION_SCHEMA, personal_oauth_error
 from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.saved_messages_read import (
+    READ_INPUTS,
+    READ_TOOL,
+    SAVED_READ_SCOPE,
+    SEARCH_TOOL,
+    SavedReadResult,
+)
 
 BRIDGE_PATH = "/gate-m/personal/hello-world"
-BRIDGE_URL = f"https://gate-ru-enrollment-staging.up.railway.app{BRIDGE_PATH}"
+SAVED_BRIDGE_PATH = "/gate-m/personal/saved-messages"
+BRIDGE_ORIGIN = "https://gate-ru-enrollment-staging.up.railway.app"
+BRIDGE_URL = f"{BRIDGE_ORIGIN}{BRIDGE_PATH}"
 BRIDGE_HEADER = "X-Gate-Personal-Bridge"
 MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
 SEND_TOOL = "gate_personal_send_hello_world"
@@ -27,6 +38,19 @@ PRODUCT_OPERATION_SCHEMA = {
 PRODUCT_SCOPES = {
     SEND_TOOL: "gate:personal:send_text",
     RESULT_TOOL: "gate:personal:jobs:read",
+    SEARCH_TOOL: SAVED_READ_SCOPE,
+    READ_TOOL: SAVED_READ_SCOPE,
+}
+READ_TOOL_DESCRIPTIONS = {
+    SEARCH_TOOL: (
+        "Search for text in your own Telegram RU Saved Messages. "
+        "Returns up to 20 matches with Telegram IDs and times, newest first."
+    ),
+    READ_TOOL: (
+        "Read a Telegram message by ID in your own RU Saved Messages. "
+        "Set radius (0 to 3) to include up to that many messages on each side. "
+        "Saved copies include ID and time."
+    ),
 }
 
 
@@ -47,7 +71,7 @@ def product_available(settings: Settings) -> bool:
 def product_tools(settings: Settings) -> list[dict[str, Any]]:
     if not product_available(settings):
         return []
-    return [
+    tools = [
         {
             "name": name,
             "description": (
@@ -60,7 +84,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "outputSchema": {"oneOf": [PRODUCT_OPERATION_SCHEMA, ERROR_SCHEMA]},
-            "securitySchemes": [{"type": "oauth2", "scopes": [scope]}],
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_SCOPES[name]]}],
             "annotations": {
                 "readOnlyHint": name == RESULT_TOOL,
                 "destructiveHint": False,
@@ -68,8 +92,29 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "openWorldHint": False,
             },
         }
-        for name, scope in PRODUCT_SCOPES.items()
+        for name in (SEND_TOOL, RESULT_TOOL)
     ]
+    read_schema = SavedReadResult.model_json_schema()
+    definitions = read_schema.pop("$defs")
+    for name, model in READ_INPUTS.items():
+        tools.append({
+            "name": name,
+            "description": READ_TOOL_DESCRIPTIONS[name],
+            "inputSchema": model.model_json_schema(),
+            "outputSchema": {
+                "type": "object",
+                "$defs": definitions,
+                "oneOf": [read_schema, ERROR_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [SAVED_READ_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+        })
+    return tools
 
 
 def _failure(request_id: Any, code: str) -> dict[str, Any]:
@@ -86,7 +131,12 @@ async def product_call(
 ) -> dict[str, Any]:
     if not product_available(settings):
         return _failure(request_id, "personal_product_disabled")
-    if arguments != {}:
+    model = READ_INPUTS.get(name)
+    try:
+        query = model.model_validate(arguments) if model is not None else None
+    except ValidationError:
+        return _failure(request_id, "invalid_arguments")
+    if query is None and arguments != {}:
         return _failure(request_id, "invalid_arguments")
     scope = PRODUCT_SCOPES[name]
     try:
@@ -102,14 +152,22 @@ async def product_call(
     ):
         return _failure(request_id, "ru_scope_denied")
     try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=False, trust_env=False) as client:
+        url = BRIDGE_URL
+        body: dict[str, Any] = {"tool": name}
+        if query is not None:
+            url = BRIDGE_ORIGIN + SAVED_BRIDGE_PATH
+            body["arguments"] = query.model_dump()
+        timeout = 15 if query is not None else 12
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, trust_env=False
+        ) as client:
             response = await client.post(
-                BRIDGE_URL,
+                url,
                 headers={
                     "Authorization": authorization,
                     BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
                 },
-                json={"tool": name},
+                json=body,
             )
             response.raise_for_status()
             payload = response.json()
@@ -122,6 +180,15 @@ async def product_call(
         if not isinstance(code, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code) is None:
             code = "personal_worker_unavailable"
         return _failure(request_id, code)
+    if query is not None:
+        try:
+            result = SavedReadResult.model_validate(payload)
+            result.validate_for(query)
+        except (ValidationError, CommandRuntimeError):
+            return _failure(request_id, "saved_messages_response_invalid")
+        return tool_result(
+            result.model_dump(mode="json"), f"RU Saved Messages: {len(result.messages)}", request_id
+        )
     operation_ref = payload.get("operation_ref")
     if (
         not isinstance(operation_ref, str)
