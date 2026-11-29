@@ -49,6 +49,13 @@ from app.personal_telegram.s3_stage import (
     run_stage,
 )
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
+from app.personal_telegram.saved_messages_history import (
+    HISTORY_INPUTS,
+    MEDIA_TOOL,
+    SavedHistoryOutput,
+    SavedHistoryQuery,
+    SavedMediaPart,
+)
 from app.personal_telegram.saved_messages_read import (
     READ_INPUTS,
     SAVED_READ_SCOPE,
@@ -171,8 +178,29 @@ class ProductJournal(S3StageJournal):
         self.for_client(principal)
         self._principal(principal, SAVED_READ_SCOPE)
         await self.check_binding()
+        return await self._read_worker(config, environment).read_once(query)
+
+    async def read_history(
+        self,
+        principal: Principal,
+        query: SavedHistoryQuery,
+        config: ProductSettings,
+        environment: Mapping[str, str],
+        *,
+        scope: str,
+    ) -> SavedHistoryOutput:
+        self.for_client(principal)
+        self._principal(principal, scope)
+        await self.check_binding()
+        return await self._read_worker(config, environment).read_history_once(
+            query, key=config.key("saved-history")
+        )
+
+    def _read_worker(
+        self, config: ProductSettings, environment: Mapping[str, str]
+    ) -> RuCloudWorker:
         runtime, application = enrolled_runtime(self, config, environment)
-        worker = RuCloudWorker(
+        return RuCloudWorker(
             store=self.store,
             cipher=runtime.cipher(),
             session_generation=1,
@@ -182,7 +210,6 @@ class ProductJournal(S3StageJournal):
             startup_timeout=7,
             disconnect_timeout=3,
         )
-        return await worker.read_once(query)
 
 
 async def serve_queue(
@@ -335,15 +362,21 @@ async def bridge(request: Request) -> dict[str, Any]:
     if (
         not isinstance(name, str)
         or name not in PRODUCT_SCOPES
-        or saved_read != (name in READ_INPUTS)
+        or saved_read != (name in READ_INPUTS or name in HISTORY_INPUTS)
     ):
         raise HTTPException(422)
-    query = None
+    query: SavedSearch | SavedRead | SavedHistoryQuery | None = None
     if saved_read:
         if set(payload) != {"tool", "arguments"}:
             raise HTTPException(422)
         try:
-            query = READ_INPUTS[name].model_validate(payload["arguments"])
+            arguments = payload["arguments"]
+            if name == MEDIA_TOOL and isinstance(arguments, dict) and "offset" in arguments:
+                query = SavedMediaPart.model_validate(arguments)
+            elif name in HISTORY_INPUTS:
+                query = HISTORY_INPUTS[name].model_validate(arguments)
+            else:
+                query = READ_INPUTS[name].model_validate(arguments)
         except ValidationError:
             raise HTTPException(422) from None
     elif set(payload) != {"tool"}:
@@ -360,9 +393,14 @@ async def bridge(request: Request) -> dict[str, Any]:
                     raise CommandRuntimeError("ru_scope_denied")
                 # Use the existing vault and journal identity after admitting the signed subject.
                 principal = replace(principal, subject=journal.scope.owner_subject)
-            if query is not None:
+            if isinstance(query, (SavedSearch, SavedRead)):
                 saved = await journal.read_saved(principal, query, config, state.environment)
                 return saved.model_dump(mode="json")
+            if query is not None:
+                history = await journal.read_history(
+                    principal, query, config, state.environment, scope=PRODUCT_SCOPES[name]
+                )
+                return history.model_dump(mode="json")
             result = await journal.request(principal, send=name == SEND_TOOL)
             if name == SEND_TOOL:
                 wake.set()

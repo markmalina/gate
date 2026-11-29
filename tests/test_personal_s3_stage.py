@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import tomllib
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -32,6 +33,15 @@ from app.personal_telegram.runtime_cli import RuntimeSettings
 from app.personal_telegram.s2_session_vault import SESSION_REF
 from app.personal_telegram.s3_stage import S3_MIGRATION, S3StageJournal, S3StageSettings
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
+from app.personal_telegram.saved_messages_history import (
+    GET_TOOL,
+    LIST_TOOL,
+    MEDIA_BLOCK,
+    MEDIA_TOOL,
+    SAVED_CONTENT_SCOPE,
+    SAVED_MEDIA_SCOPE,
+    read_saved_history,
+)
 from app.personal_telegram.saved_messages_read import (
     READ_TOOL,
     SAVED_READ_SCOPE,
@@ -51,6 +61,7 @@ import test_mcp_oauth
 from test_personal_command_mcp import ISSUER, RESOURCE, _token, harness
 from test_personal_command_runtime import RecordingSavedMessagesFence
 from test_personal_work_stage import call, rpc
+from test_saved_messages_history import SyntheticHistory, document, entry
 
 stage_signing_key = test_mcp_oauth.signing_key
 gate_m_harness = harness
@@ -631,6 +642,8 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
     bad_client = _token(signing_key, azp="different-client", **owner_claims)
     read_only = _token(signing_key, scope="gate:personal:jobs:read", **owner_claims)
     saved_reader = _token(signing_key, scope=SAVED_READ_SCOPE, **owner_claims)
+    history_reader = _token(signing_key, scope=SAVED_CONTENT_SCOPE, **owner_claims)
+    media_reader = _token(signing_key, scope=SAVED_MEDIA_SCOPE, **owner_claims)
     wrong_client_reader = _token(
         signing_key, scope=SAVED_READ_SCOPE, azp="different-client", **owner_claims
     )
@@ -639,6 +652,11 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
     provider_calls = []
     timestamp = datetime.now(UTC)
     fence = RecordingSavedMessagesFence()
+    original_media = b"synthetic original video"
+    media_history = SyntheticHistory([
+        entry(321, "forwarded caption", copied=True, media=document(data=original_media)),
+        entry(320, "older text"),
+    ], original_media)
 
     def own_message(message_id, text):
         return types.Message(
@@ -696,6 +714,12 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
 
             return await read_saved_messages(invoke, owner_id=owner_id, query=query)
 
+        async def read_history(self, query, *, owner_id, key):
+            return await read_saved_history(
+                media_history.invoke, media_history.download, owner_id=owner_id, key=key,
+                query=query,
+            )
+
     monkeypatch.setattr(product_bridge, "require_s2_mount", lambda _: None)
     monkeypatch.setattr(product_bridge, "ProductSettings", lambda: worker_settings)
     monkeypatch.setattr(
@@ -732,7 +756,7 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
 
     monkeypatch.setattr(product.httpx, "AsyncClient", relay_client)
 
-    async def work_tool(name, auth=token, arguments=None):
+    async def work_tool(name, auth=token, arguments=None, *, full=False):
         async with client_class(
             transport=gateway_transport, base_url=product.MCP_RESOURCE.removesuffix("/mcp")
         ) as client:
@@ -746,7 +770,8 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
                     "params": {"name": name, "arguments": arguments or {}},
                 },
             )
-            return response.json()["result"]["structuredContent"]
+            result = response.json()["result"]
+            return result if full else result["structuredContent"]
 
     async def wait_for_receipt(field, expected):
         async with asyncio.timeout(5):
@@ -853,6 +878,77 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             ("send", "Hello World"), ("read", 321), ("search", "Hello World"),
             ("search", "Hello"), ("search", "absent"), ("history", 321),
         ]
+
+        assert {LIST_TOOL, GET_TOOL, MEDIA_TOOL} <= tools.keys()
+        assert {SAVED_CONTENT_SCOPE, SAVED_MEDIA_SCOPE} <= set(metadata["scopes_supported"])
+        assert (await work_tool(LIST_TOOL, saved_reader))["error"] == "insufficient_scope"
+        wrong_owner = _token(
+            signing_key, aud=product.MCP_RESOURCE, sub=denied_subject, scope=SAVED_CONTENT_SCOPE
+        )
+        assert (await work_tool(LIST_TOOL, wrong_owner))["error"] == "ru_scope_denied"
+        wrong_client = _token(
+            signing_key, azp="different-client", scope=SAVED_CONTENT_SCOPE, **owner_claims
+        )
+        assert (await work_tool(LIST_TOOL, wrong_client))["error"] == "client_scope_denied"
+        assert media_history.history_requests == []
+        page = await work_tool(LIST_TOOL, history_reader, {"limit": 1})
+        Draft202012Validator(tools[LIST_TOOL]["outputSchema"]).validate(page)
+        assert [item["text"] for item in page["messages"]] == ["forwarded caption"]
+        older = await work_tool(LIST_TOOL, history_reader, {"cursor": page["next_cursor"]})
+        assert [item["text"] for item in older["messages"]] == ["older text"]
+        assert older["next_cursor"] is None
+        selected = await work_tool(GET_TOOL, history_reader, {"message_id": 321})
+        Draft202012Validator(tools[GET_TOOL]["outputSchema"]).validate(selected)
+        assert media_history.downloads == []
+        media_args = {
+            "message_id": 321,
+            "attachment_ref": selected["messages"][0]["attachment"]["attachment_ref"],
+        }
+        denied = await work_tool(MEDIA_TOOL, history_reader, media_args)
+        assert denied["error"] == "insufficient_scope"
+        opened = await work_tool(MEDIA_TOOL, media_reader, media_args, full=True)
+        Draft202012Validator(tools[MEDIA_TOOL]["outputSchema"]).validate(
+            opened["structuredContent"]
+        )
+        resource = opened["content"][-1]["resource"]
+        assert base64.b64decode(resource["blob"]) == original_media
+        assert resource["mimeType"] == "video/mp4"
+        async with client_class(transport=gateway_transport) as client:
+            unauthenticated = await client.get(resource["uri"])
+            assert unauthenticated.status_code == 401
+            headers = {"Authorization": "Bearer " + media_reader}
+            invalid = await client.get(resource["uri"], headers={**headers, "Range": "bytes=99-"})
+            assert invalid.status_code == 416
+            download = await client.get(resource["uri"], headers={**headers, "Range": "bytes=1-5"})
+            assert download.status_code == 206
+            assert download.headers["cache-control"] == "private, no-store"
+            assert download.content == original_media[1:6]
+
+            large = bytes(range(256)) * (MEDIA_BLOCK // 256) + b"tail"
+            media_history.messages[321].media = document(data=large)
+            media_history.data = large
+            selected = await work_tool(GET_TOOL, history_reader, {"message_id": 321})
+            media_args["attachment_ref"] = selected["messages"][0]["attachment"]["attachment_ref"]
+            opened = await work_tool(MEDIA_TOOL, media_reader, media_args, full=True)
+            link = opened["content"][-1]
+            assert link["type"] == "resource_link" and link["size"] == len(large)
+            download = await client.get(link["uri"], headers=headers)
+            assert download.status_code == 200
+            assert download.content == large
+            assert media_history.downloads[-2:] == [(0, MEDIA_BLOCK), (MEDIA_BLOCK, 4)]
+
+            audio = b"synthetic voice note"
+            media_history.messages[321].message = ""
+            media_history.messages[321].media = document(data=audio, voice=True, mime="audio/ogg")
+            media_history.data = audio
+            voice = await work_tool(GET_TOOL, history_reader, {"message_id": 321})
+            voice_item = voice["messages"][0]
+            assert voice_item["text"] is None and voice_item["attachment"]["kind"] == "voice"
+            media_args["attachment_ref"] = voice_item["attachment"]["attachment_ref"]
+            opened = await work_tool(MEDIA_TOOL, media_reader, media_args, full=True)
+            audio_block = opened["content"][-1]
+            assert audio_block["type"] == "audio" and audio_block["mimeType"] == "audio/ogg"
+            assert base64.b64decode(audio_block["data"]) == audio
     async with staging_db() as session:
         operation = (await session.scalars(select(RuntimeOperationRow))).one()
         assert operation.permit_source_revision == config.source_revision
