@@ -1,5 +1,6 @@
 """Input contracts for the fixed owner RU dialog with RX."""
 
+import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -14,6 +15,15 @@ RX_EXECUTE = "gate_personal_rx_execute"
 RX_RESULT = "gate_personal_rx_result"
 MAX_UPLOAD = 18 * 1024 * 1024
 MAX_MEDIA = 100 * 1024 * 1024
+_WORK_FILE_HOST = re.compile(
+    r"(?:[a-z0-9][a-z0-9-]*\.)+"
+    r"(?:blob\.core\.windows\.net|oaiusercontent\.com|s3(?:\.[a-z0-9-]+)?\.amazonaws\.com)"
+)
+
+
+def valid_work_file_host(host: str) -> bool:
+    return len(host) <= 253 and _WORK_FILE_HOST.fullmatch(host) is not None
+
 
 MessageId = Annotated[int, Field(gt=0, lt=2**31)]
 Kind = Literal[
