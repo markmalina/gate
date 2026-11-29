@@ -34,7 +34,12 @@ from app.infrastructure.database import database_runtime_lifespan
 from app.personal_telegram.cloud_worker import RuCloudWorker, WorkerExit
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_service import _result
-from app.personal_telegram.command_store import RuntimeBindingRow, RuntimeOperationRow, _utc
+from app.personal_telegram.command_store import (
+    RuntimeBindingRow,
+    RuntimeOperationRow,
+    _operation_permit,
+    _utc,
+)
 from app.personal_telegram.s2_session_vault import require_s2_mount
 from app.personal_telegram.s3_stage import S3StageJournal, S3StageSettings, run_stage
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
@@ -162,13 +167,17 @@ async def serve_queue(
                 operation.state == "queued"
                 or operation.error_code == "saved_message_readback_pending"
             ):
+                readback_only = operation.error_code == "saved_message_readback_pending"
+                permit = _operation_permit(operation) if readback_only else None
+                if readback_only and permit is None:
+                    raise CommandRuntimeError("saved_message_readback_scope_denied")
                 approval = SavedMessagesApproval(
                     operation.id,
                     grant.delegation_id,
                     hashlib.sha256(MESSAGE.encode()).hexdigest(),
-                    grant.expires_at,
+                    permit.expires_at if permit is not None else grant.expires_at,
                     journal.approval_ref,
-                    config.source_revision,
+                    permit.source_revision if permit is not None else config.source_revision,
                 )
 
                 async def managed_worker(worker: RuCloudWorker, seconds: float) -> WorkerExit:
@@ -195,6 +204,7 @@ async def serve_queue(
                         config,
                         environment,
                         approval=approval,
+                        readback_only=readback_only,
                         worker_runner=managed_worker,
                     )
                 if result["state"] in {"failed", "blocked"}:

@@ -884,17 +884,21 @@ async def test_telethon_saved_messages_has_no_address_parameter(monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("actual_id", "peer", "outgoing", "actual_text"),
+    ("actual_id", "peer", "outgoing", "actual_text", "saved_peer", "sender", "forwarded", "ok"),
     [
-        (123, 42, True, "Hello World"),
-        (124, 42, True, "Hello World"),
-        (123, 43, True, "Hello World"),
-        (123, 42, False, "Hello World"),
-        (123, 42, True, "Other"),
+        (123, 42, True, "Hello World", None, None, False, True),
+        (123, 42, False, "Hello World", 42, None, False, True),
+        (124, 42, True, "Hello World", None, None, False, False),
+        (123, 43, True, "Hello World", None, None, False, False),
+        (123, 42, False, "Hello World", None, None, False, False),
+        (123, 42, False, "Hello World", 43, None, False, False),
+        (123, 42, False, "Hello World", 42, 43, False, False),
+        (123, 42, False, "Hello World", 42, None, True, False),
+        (123, 42, True, "Other", None, None, False, False),
     ],
 )
 async def test_saved_message_readback_checks_exact_id_self_direction_and_text(
-    monkeypatch, actual_id, peer, outgoing, actual_text
+    monkeypatch, actual_id, peer, outgoing, actual_text, saved_peer, sender, forwarded, ok
 ):
     from telethon import functions, types
     from telethon.sessions import StringSession
@@ -912,6 +916,9 @@ async def test_saved_message_readback_checks_exact_id_self_direction_and_text(
                     date=NOW,
                     message=actual_text,
                     out=outgoing,
+                    saved_peer_id=types.PeerUser(saved_peer) if saved_peer is not None else None,
+                    from_id=types.PeerUser(sender) if sender is not None else None,
+                    fwd_from=types.MessageFwdHeader(date=NOW) if forwarded else None,
                 )
             ],
             chats=[],
@@ -920,7 +927,7 @@ async def test_saved_message_readback_checks_exact_id_self_direction_and_text(
         )
 
     monkeypatch.setattr(client, "_client", fake_rpc)
-    if (actual_id, peer, outgoing, actual_text) == (123, 42, True, "Hello World"):
+    if ok:
         assert await client.verify_saved_message(123, owner_id=42, text="Hello World") == NOW
     else:
         with pytest.raises(CommandRuntimeError, match="saved_message_readback_mismatch"):

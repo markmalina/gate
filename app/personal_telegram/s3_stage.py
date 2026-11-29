@@ -41,6 +41,7 @@ from app.personal_telegram.command_scope import (
 from app.personal_telegram.command_store import (
     RuntimeBindingRow,
     RuntimeOperationRow,
+    _operation_permit,
     _utc,
 )
 from app.personal_telegram.runtime_cli import RuntimeSettings, require_s2_database, run_worker
@@ -194,12 +195,14 @@ class S3StageJournal(StageJournal):
             if account is None:
                 raise CommandRuntimeError("s3_account_pin_mismatch")
 
-    async def check_queued(self, approval: SavedMessagesApproval) -> datetime:
+    async def check_queued(
+        self, approval: SavedMessagesApproval, *, readback_only: bool = False
+    ) -> datetime:
         grant = self.require_approval()
         now = utc_now()
         if (
             approval.approval_ref != self.approval_ref
-            or approval.source_revision != self.source_revision
+            or (not readback_only and approval.source_revision != self.source_revision)
         ):
             raise CommandRuntimeError("s3_permit_scope_mismatch")
         if not now < approval.expires_at <= grant.expires_at:
@@ -216,7 +219,7 @@ class S3StageJournal(StageJournal):
                 or row.capability != "send_text"
                 or row.peer_key != self.peer.key
                 or not (
-                    row.state == "queued"
+                    (not readback_only and row.state == "queued")
                     or (
                         row.state == "unknown"
                         and row.error_code == "saved_message_readback_pending"
@@ -243,6 +246,10 @@ class S3StageJournal(StageJournal):
                 now=now,
                 approval_ref=approval.approval_ref,
             )
+            if readback_only:
+                if row.attempt_id is None or _operation_permit(row) != approval.permit():
+                    raise CommandRuntimeError("saved_message_readback_scope_denied")
+                return min(approval.expires_at, _utc(row.expires_at))
         permit_deadline = await self.store.install_permit(
             approval.operation_id,
             permit=approval.permit(),
@@ -257,6 +264,7 @@ async def run_stage(
     environment: Mapping[str, str],
     *,
     approval: SavedMessagesApproval | None = None,
+    readback_only: bool = False,
     worker_runner: Callable[[RuCloudWorker, float], Awaitable[WorkerExit]] = run_worker,
 ) -> dict[str, Any]:
     config.require_enabled()
@@ -303,7 +311,7 @@ async def run_stage(
             }
         if approval is None:
             raise CommandRuntimeError("s3_exact_operation_required")
-        deadline = await journal.check_queued(approval)
+        deadline = await journal.check_queued(approval, readback_only=readback_only)
         vault = open_runtime_s2_session(environment)
         runtime = RuntimeSettings(expected_provider_owner=vault.owner_user_id)  # type: ignore[call-arg]
         if (
@@ -328,7 +336,9 @@ async def run_stage(
             enabled=True,
             startup_timeout=min(10, seconds),
             saved_messages=SavedMessagesDispatcher(
-                approval, SqlPersonalTelegramSendFence(db.session_factory, enabled=True)
+                approval,
+                SqlPersonalTelegramSendFence(db.session_factory, enabled=True),
+                readback_only=readback_only,
             ),
         )
         outcome = await worker_runner(worker, seconds)
