@@ -41,7 +41,7 @@ class WorkFileOriginError(CommandRuntimeError):
         self.host = host
 
 
-def check_work_file_origin(download_url: str, admitted_host: str) -> None:
+def check_work_file_origin(download_url: str, admitted_hosts: tuple[str, ...]) -> None:
     try:
         url = urlsplit(download_url)
     except ValueError:
@@ -57,8 +57,8 @@ def check_work_file_origin(download_url: str, admitted_host: str) -> None:
         or not valid_work_file_host(host)
     ):
         raise CommandRuntimeError("rx_untrusted_work_file")
-    if host != (admitted_host or _DEFAULT_WORK_FILE_HOST):
-        code = "rx_untrusted_work_file" if admitted_host else "rx_work_file_host_unconfigured"
+    if host not in (admitted_hosts or (_DEFAULT_WORK_FILE_HOST,)):
+        code = "rx_untrusted_work_file" if admitted_hosts else "rx_work_file_host_unconfigured"
         raise WorkFileOriginError(code, host)
 
 
@@ -86,11 +86,11 @@ class RxTokens:
             raise CommandRuntimeError("rx_reference_invalid_or_expired") from None
 
 
-async def download_work_files(query: RxSend, admitted_host: str) -> list[Upload]:
+async def download_work_files(query: RxSend, admitted_hosts: tuple[str, ...]) -> list[Upload]:
     if not query.files:
         return []
     for item in query.files:
-        check_work_file_origin(item.download_url, admitted_host)
+        check_work_file_origin(item.download_url, admitted_hosts)
     files = []
     total = 0
     async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as http:

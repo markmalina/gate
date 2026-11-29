@@ -156,17 +156,23 @@ def test_owner_tool_schema_and_utf16_contract():
 
 
 def test_work_file_origin_pins_the_hostname_and_redacts_the_signed_url():
-    check_work_file_origin("https://files.oaiusercontent.com/file?sig=sample", "")
+    check_work_file_origin("https://files.oaiusercontent.com/file?sig=sample", ())
     alternate = "https://storage.blob.core.windows.net/private/file?sig=sample"
     with pytest.raises(WorkFileOriginError, match="rx_work_file_host_unconfigured") as error:
-        check_work_file_origin(alternate, "")
+        check_work_file_origin(alternate, ())
     assert error.value.host == "storage.blob.core.windows.net"
     assert "sig" not in str(error.value)
-    check_work_file_origin(alternate, error.value.host)
+    check_work_file_origin(alternate, (error.value.host,))
+    allowed = ("region-one.oaiusercontent.com", "region-two.oaiusercontent.com")
+    for host in allowed:
+        check_work_file_origin(f"https://{host}/file?sig=sample", allowed)
+    with pytest.raises(WorkFileOriginError, match="rx_untrusted_work_file") as unknown:
+        check_work_file_origin("https://region-three.oaiusercontent.com/file?sig=sample", allowed)
+    assert unknown.value.host == "region-three.oaiusercontent.com"
     with pytest.raises(CommandRuntimeError, match="rx_untrusted_work_file"):
-        check_work_file_origin("https://files.oaiusercontent.com@other.example/f?sig=sample", "")
+        check_work_file_origin("https://files.oaiusercontent.com@other.example/f?sig=sample", ())
     with pytest.raises(CommandRuntimeError, match="rx_untrusted_work_file"):
-        check_work_file_origin("https://files.oaiusercontent.com/file", "")
+        check_work_file_origin("https://files.oaiusercontent.com/file", ())
 
 
 def test_all_structured_formats_serialize_on_the_pinned_mtproto_layer():

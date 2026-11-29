@@ -104,7 +104,7 @@ class RxBridge:
             else:
                 if existing["state"] != "rejected" or existing["error"] != "rx_rate_limited":
                     return existing
-        files = await download_work_files(query, self.config.rx_file_host)
+        files = await download_work_files(query, self.config.rx_file_hosts)
         if tool == RX_PREPARE:
             button = None
             if query.payload.kind == "button":

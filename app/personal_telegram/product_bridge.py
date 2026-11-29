@@ -98,6 +98,12 @@ class ProductSettings(S3StageSettings):
     rx_operator_url: str = ""
     rx_operator_token: SecretStr = SecretStr("")
 
+    @property
+    def rx_file_hosts(self) -> tuple[str, ...]:
+        if not self.rx_file_host:
+            return ()
+        return tuple(host.strip() for host in self.rx_file_host.split(","))
+
     @model_validator(mode="after")
     def validate_product(self) -> ProductSettings:
         if (
@@ -107,8 +113,8 @@ class ProductSettings(S3StageSettings):
             or not self.approval_ready
         ):
             raise ValueError("An exact Gate M product binding and approval are required")
-        if self.rx_file_host and not valid_work_file_host(self.rx_file_host):
-            raise ValueError("An exact file host is required for RX")
+        if not all(valid_work_file_host(host) for host in self.rx_file_hosts):
+            raise ValueError("RX file hosts must be exact, supported hostnames")
         token = self.rx_operator_token.get_secret_value()
         if self.rx_operator_url or token:
             url = urlsplit(self.rx_operator_url)
