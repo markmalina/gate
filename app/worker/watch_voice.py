@@ -40,7 +40,12 @@ from app.infrastructure.watch_voice_github import (
     marker,
     transcript_parts,
 )
-from app.models.watch_voice import WatchVoiceCursor, WatchVoiceNote, next_mark_publish_version
+from app.models.watch_voice import (
+    WATCH_VOICE_SOURCE_LIMIT_BYTES,
+    WatchVoiceCursor,
+    WatchVoiceNote,
+    next_mark_publish_version,
+)
 from app.worker.dropbox_calls import (
     _audio_media_type,
     _download_revision,
@@ -50,7 +55,8 @@ from app.worker.dropbox_calls import (
 )
 
 PATH = "/Alpha/Voice"
-SOURCE_LIMIT = 25 * 1024 * 1024
+SOURCE_LIMIT = WATCH_VOICE_SOURCE_LIMIT_BYTES
+RECOVERY_SOURCE_LIMIT = 25 * 1024 * 1024
 MAX_DURATION = 60 * 60
 logger = logging.getLogger(__name__)
 
@@ -182,6 +188,7 @@ async def store_entry(
         revision=revision,
         expected_size=entry["size"],
         fallback_name=entry["name"],
+        max_bytes=SOURCE_LIMIT,
     )
     duration = await _probe_duration_seconds(data)
     now = datetime.now(UTC)
@@ -349,6 +356,7 @@ async def transcribe_claimed_note(
 
     service = TelegramVoiceTranscriptionService(
         downloader=StoredVoice(note),
+        download_limit_bytes=RECOVERY_SOURCE_LIMIT if recovery else SOURCE_LIMIT,
         normalizer=RecoveryVoiceNormalizer() if recovery else TelegramVoiceNormalizer(),
         budget=SqlBillingBudgetService(factory),
         speech_to_text=OpenAITranscriptionClient(

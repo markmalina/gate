@@ -978,6 +978,7 @@ async def _download_revision(
     revision: str,
     expected_size: int,
     fallback_name: str,
+    max_bytes: int = DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES,
 ) -> tuple[bytes, str]:
     try:
         data = bytearray()
@@ -994,15 +995,11 @@ async def _download_revision(
             media_type = response.headers.get("content-type", "").split(";", 1)[0]
             async for chunk in response.aiter_bytes():
                 data.extend(chunk)
-                if len(data) > DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES:
+                if len(data) > max_bytes:
                     raise DropboxCallWorkerError("dropbox_call_download_limit_exceeded")
     except httpx.HTTPError:
         raise DropboxCallWorkerError("dropbox_call_download_transport_failed") from None
-    if (
-        not data
-        or len(data) != expected_size
-        or len(data) > DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES
-    ):
+    if not data or len(data) != expected_size:
         raise DropboxCallWorkerError("dropbox_call_download_size_mismatch")
     if not media_type.startswith("audio/"):
         media_type = _audio_media_type(fallback_name)
