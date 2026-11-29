@@ -76,7 +76,7 @@ class ProductSettings(S3StageSettings):
 class ProductJournal(S3StageJournal):
     async def find_operation(self) -> RuntimeOperationRow | None:
         async with self.store.sessions() as session:
-            return await session.scalar(
+            operation = await session.scalar(
                 select(RuntimeOperationRow).where(
                     RuntimeOperationRow.binding_id == self.scope.binding_id,
                     RuntimeOperationRow.owner_subject == self.scope.owner_subject,
@@ -86,6 +86,7 @@ class ProductJournal(S3StageJournal):
                     RuntimeOperationRow.peer_key == self.peer.key,
                 )
             )
+            return operation if isinstance(operation, RuntimeOperationRow) else None
 
     async def request(self, principal: Principal, *, send: bool) -> dict[str, Any]:
         self.for_client(principal)
