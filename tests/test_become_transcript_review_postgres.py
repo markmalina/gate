@@ -3201,7 +3201,7 @@ async def test_active_grant_guard_and_clean_migration_round_trip_are_repeatable(
         env=migration_env,
     ).stdout.strip().splitlines()
     assert len(heads) == 1
-    assert heads[0].startswith("0124_watch_work_transcripts ")
+    assert heads[0].startswith("0128_gate_personal_readback ")
 
 
 
