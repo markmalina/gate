@@ -1,0 +1,292 @@
+"""Authenticated product ingress and queue processing on the existing RU vault service."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import logging
+import re
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from typing import Any, ClassVar
+
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from pydantic import SecretStr, ValidationError, model_validator
+from pydantic_settings import SettingsConfigDict
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.api.mcp_results import read_mcp_payload
+from app.api.personal_product_mcp import (
+    BRIDGE_HEADER,
+    BRIDGE_PATH,
+    MCP_RESOURCE,
+    PRODUCT_SCOPES,
+    SEND_TOOL,
+    valid_bridge_token,
+)
+from app.application.personal_telegram_transport import PersonalTelegramTransportError
+from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
+from app.core.mcp_security import Principal
+from app.infrastructure.database import database_runtime_lifespan
+from app.personal_telegram.cloud_worker import RuCloudWorker, WorkerExit
+from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
+from app.personal_telegram.command_service import _result
+from app.personal_telegram.command_store import RuntimeBindingRow, RuntimeOperationRow, _utc
+from app.personal_telegram.s2_session_vault import require_s2_mount
+from app.personal_telegram.s3_stage import S3StageJournal, S3StageSettings, run_stage
+from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
+
+router = APIRouter()
+LOG = logging.getLogger(__name__)
+REQUEST_KEY = "gate696-hello-world"
+MESSAGE = "Hello World"
+COMPETING_MODES = (
+    "GATE_S2_BOOTSTRAP_COMMAND_STORE",
+    "GATE_S2_RUNTIME_CANARY",
+    "GATE_S2_WORK_STATUS_ACCEPTANCE",
+    "GATE_S2_VERIFY_SAVED_SESSION",
+)
+
+
+class ProductSettings(S3StageSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="GATE_PERSONAL_PRODUCT_", hide_input_in_errors=True
+    )
+    allow_production_resource: ClassVar[bool] = True
+    bridge_token: SecretStr
+
+    @model_validator(mode="after")
+    def validate_product(self) -> ProductSettings:
+        if (
+            self.resource != MCP_RESOURCE
+            or self.workspace != "mark-personal"
+            or not valid_bridge_token(self.bridge_token.get_secret_value())
+            or not self.approval_ready
+        ):
+            raise ValueError("An exact Gate M product binding and approval are required")
+        return self
+
+    def key(self, purpose: str) -> bytes:
+        return super().key("gate-m-product/v1/" + purpose)
+
+
+class ProductJournal(S3StageJournal):
+    async def find_operation(self) -> RuntimeOperationRow | None:
+        async with self.store.sessions() as session:
+            operation = await session.scalar(
+                select(RuntimeOperationRow).where(
+                    RuntimeOperationRow.binding_id == self.scope.binding_id,
+                    RuntimeOperationRow.owner_subject == self.scope.owner_subject,
+                    RuntimeOperationRow.client_namespace == self.client_namespace,
+                    RuntimeOperationRow.request_key == REQUEST_KEY,
+                    RuntimeOperationRow.capability == "send_text",
+                    RuntimeOperationRow.peer_key == self.peer.key,
+                )
+            )
+            return operation if isinstance(operation, RuntimeOperationRow) else None
+
+    async def request(self, principal: Principal, *, send: bool) -> dict[str, Any]:
+        self.for_client(principal)
+        scope = PRODUCT_SCOPES[SEND_TOOL] if send else "gate:personal:jobs:read"
+        self._principal(principal, scope)
+        await self.check_binding()
+        operation = await self.find_operation()
+        if operation is not None:
+            operation_ref = "operation_" + operation.id.hex
+            if send and operation.state == "prepared":
+                return await self.execute(principal=principal, operation_ref=operation_ref)
+            # The caller already passed the send or read scope above. A replay
+            # of the send tool needs no separate read scope for its own receipt.
+            if send:
+                result = await self.store.status(
+                    operation.id, principal=principal, required_scope=scope
+                )
+                result_payload = _result(result)
+                result_payload["replay"] = True
+                return result_payload
+            return await self.result(principal=principal, operation_ref=operation_ref)
+        if not send:
+            raise CommandRuntimeError("command_not_found")
+        grant = self.require_approval()
+        assert self.approval_ref is not None
+        now = utc_now()
+        await self.grants.install_approved_grant(grant, approval_ref=self.approval_ref, now=now)
+        peer_ref = await self.issue_peer_reference(
+            principal=principal, delegation=grant, peer=self.peer, now=now
+        )
+        prepared = await self.prepare(
+            principal=principal,
+            grant_ref="grant_" + grant.delegation_id.hex,
+            peer_ref=peer_ref,
+            request_key=REQUEST_KEY,
+            text=MESSAGE,
+        )
+        return await self.execute(principal=principal, operation_ref=prepared["operation_ref"])
+
+    async def connected(self) -> bool:
+        async with self.store.sessions() as session:
+            binding = await session.get(RuntimeBindingRow, self.scope.binding_id)
+            if binding is None:
+                return False
+            expires = binding.lease_expires_at
+            return bool(
+                binding.health_state == "ready"
+                and binding.lease_owner is not None
+                and binding.last_verified_generation == binding.lease_generation
+                and expires is not None
+                and _utc(expires) > utc_now()
+            )
+
+
+async def serve_queue(
+    journal: ProductJournal,
+    config: ProductSettings,
+    environment: Mapping[str, str],
+    stop: asyncio.Event,
+    wake: asyncio.Event,
+) -> None:
+    grant = journal.require_approval()
+    assert journal.approval_ref is not None
+    while not stop.is_set() and utc_now() < grant.expires_at:
+        wake.clear()
+        try:
+            async with asyncio.timeout(8):
+                operation = await journal.find_operation()
+            if operation is not None and (
+                operation.state == "queued"
+                or operation.error_code == "saved_message_readback_pending"
+            ):
+                approval = SavedMessagesApproval(
+                    operation.id,
+                    grant.delegation_id,
+                    hashlib.sha256(MESSAGE.encode()).hexdigest(),
+                    grant.expires_at,
+                    journal.approval_ref,
+                    config.source_revision,
+                )
+
+                async def managed_worker(worker: RuCloudWorker, seconds: float) -> WorkerExit:
+                    attempt_stop = asyncio.Event()
+
+                    async def follow_shutdown() -> None:
+                        await stop.wait()
+                        attempt_stop.set()
+
+                    watcher = asyncio.create_task(follow_shutdown())
+                    timer = asyncio.get_running_loop().call_later(seconds, attempt_stop.set)
+                    try:
+                        async with asyncio.timeout(seconds + 30):
+                            return await worker.run_until(attempt_stop)
+                    finally:
+                        timer.cancel()
+                        watcher.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await watcher
+
+                async with asyncio.timeout(360):
+                    result = await run_stage(
+                        "run-one",
+                        config,
+                        environment,
+                        approval=approval,
+                        worker_runner=managed_worker,
+                    )
+                if result["state"] in {"failed", "blocked"}:
+                    LOG.warning("Gate M RU worker unavailable")
+            if operation is not None and (
+                operation.state in {"succeeded", "rejected", "expired", "cancelled"}
+                or (
+                    operation.state == "unknown"
+                    and operation.error_code != "saved_message_readback_pending"
+                )
+            ):
+                return
+        except (
+            CommandRuntimeError,
+            PersonalTelegramTransportError,
+            SQLAlchemyError,
+            ValidationError,
+            TimeoutError,
+            OSError,
+        ):
+            LOG.warning("Gate M RU queue temporarily unavailable")
+        try:
+            async with asyncio.timeout(3):
+                await wake.wait()
+        except TimeoutError:
+            pass
+
+
+@dataclass(frozen=True, slots=True)
+class ProductRuntime:
+    journal: ProductJournal
+    config: ProductSettings
+    wake: asyncio.Event
+
+
+@asynccontextmanager
+async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> AsyncIterator[None]:
+    if environment.get("GATE_PERSONAL_PRODUCT_ENABLED") != "true":
+        yield
+        return
+    if any(environment.get(key, "").lower() not in {"", "false"} for key in COMPETING_MODES):
+        raise CommandRuntimeError("personal_product_competing_runtime")
+    require_s2_mount(environment)
+    config = ProductSettings()  # type: ignore[call-arg]
+    config.require_source(environment)
+    async with database_runtime_lifespan(config.database_url.get_secret_value()) as database:
+        journal = ProductJournal(database.session_factory, config)
+        async with asyncio.timeout(15):
+            await journal.check_binding()
+        stop = asyncio.Event()
+        wake = asyncio.Event()
+        app.state.personal_product = ProductRuntime(journal, config, wake)
+        task = asyncio.create_task(serve_queue(journal, config, environment, stop, wake))
+        try:
+            yield
+        finally:
+            stop.set()
+            wake.set()
+            try:
+                async with asyncio.timeout(30):
+                    await task
+            except TimeoutError:
+                LOG.warning("Gate M RU worker shutdown timed out")
+
+
+@router.post(BRIDGE_PATH, include_in_schema=False)
+async def bridge(request: Request) -> dict[str, Any]:
+    state = getattr(request.app.state, "personal_product", None)
+    if not isinstance(state, ProductRuntime):
+        raise HTTPException(404)
+    journal, config, wake = state.journal, state.config, state.wake
+    provided = request.headers.get(BRIDGE_HEADER, "")
+    expected = config.bridge_token.get_secret_value()
+    if not valid_bridge_token(provided) or not hmac.compare_digest(provided, expected):
+        raise HTTPException(403)
+    payload = await read_mcp_payload(request, limit=512)
+    name = payload.get("tool")
+    if set(payload) != {"tool"} or not isinstance(name, str) or name not in PRODUCT_SCOPES:
+        raise HTTPException(422)
+    try:
+        async with asyncio.timeout(10):
+            principal = await authenticate_mcp_oauth(
+                authorization=request.headers.get("Authorization"),
+                settings=config.oauth_settings(),
+                required_scope=PRODUCT_SCOPES[name],
+            )
+            result = await journal.request(principal, send=name == SEND_TOOL)
+            if name == SEND_TOOL:
+                wake.set()
+            result["runtime_connected"] = await journal.connected()
+            return result
+    except McpOAuthError:
+        return {"error": "ru_scope_denied"}
+    except CommandRuntimeError as exc:
+        code = str(exc)
+        return {"error": code if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code) else "ru_scope_denied"}
+    except (OSError, SQLAlchemyError, TimeoutError):
+        return {"error": "personal_worker_unavailable"}

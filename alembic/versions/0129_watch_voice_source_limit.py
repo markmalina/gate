@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0125_watch_voice_source_limit"
-down_revision = "0124_watch_work_transcripts"
+revision = "0129_watch_voice_source_limit"
+down_revision = "0128_gate_personal_readback"
 branch_labels = None
 depends_on = None
 
