@@ -2,7 +2,7 @@ name: Gate-local Ops-derived deploy (NEW_UNRELEASED)
 description: Deploy only Gate current main through its independent owner command
 inputs:
   target:
-    description: Only gate is allowed
+    description: The exact target admitted by the trusted caller workflow
     required: true
   executor-source-sha:
     description: Exact checked-out Gate workflow source SHA (not the upstream Ops SHA)
