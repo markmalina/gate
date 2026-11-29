@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     gate_personal_command_tools_enabled: bool = Field(
         default=False, validation_alias="GATE_PERSONAL_COMMAND_TOOLS_ENABLED"
     )
+    gate_personal_product_bridge_token: SecretStr = Field(
+        default=SecretStr(""), validation_alias="GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN"
+    )
     mcp_auth_mode: str = Field(default="temporary_bearer", validation_alias="MCP_AUTH_MODE")
     mcp_authorization_server: str = Field(default="", validation_alias="MCP_AUTHORIZATION_SERVER")
     mcp_public_resource_url: str = Field(default="", validation_alias="MCP_PUBLIC_RESOURCE_URL")

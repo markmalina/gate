@@ -587,10 +587,16 @@ class SqlCommandStore:
                 row.state = "queued"
             return _status(row)
 
-    async def status(self, operation_id: UUID, *, principal: Principal) -> OperationStatus:
+    async def status(
+        self,
+        operation_id: UUID,
+        *,
+        principal: Principal,
+        required_scope: str = "gate:personal:jobs:read",
+    ) -> OperationStatus:
         async with self.sessions.begin() as session:
             row = await self._operation(session, operation_id)
-            self._operation_principal(row, principal, "gate:personal:jobs:read")
+            self._operation_principal(row, principal, required_scope)
             return _status(row)
 
     async def cancel(
@@ -864,6 +870,14 @@ class SqlCommandStore:
             binding = await self._binding(session)
             self._require_owner(binding, token, now)
             row = await self._operation(session, operation_id)
+            if (
+                row.state == "succeeded"
+                and row.receipt_ref == receipt_ref
+                and row.telegram_sent_at is not None
+                and _utc(row.telegram_sent_at) == message_date
+                and _operation_permit(row) == permit
+            ):
+                return _status(row, replay=True)
             if (
                 row.state != "unknown"
                 or row.error_code != "saved_message_readback_pending"

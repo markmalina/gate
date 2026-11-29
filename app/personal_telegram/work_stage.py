@@ -44,6 +44,7 @@ FIXTURE_PEER = PeerIdentity("self", 1)
 class StageSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="GATE_PERSONAL_STAGE_", hide_input_in_errors=True)
     allow_unarmed: ClassVar[bool] = False
+    allow_production_resource: ClassVar[bool] = False
     approval_error: ClassVar[str] = "stage_exact_approval_required"
 
     environment: Literal["staging", "test"] = Field(validation_alias="GATE_ENV")
@@ -95,7 +96,10 @@ class StageSettings(BaseSettings):
                 raise ValueError("Configure explicit HTTPS staging OAuth endpoints")
         if (
             urlsplit(self.resource).path != "/mcp"
-            or urlsplit(self.resource).hostname == "gate-production-bab1.up.railway.app"
+            or (
+                not self.allow_production_resource
+                and urlsplit(self.resource).hostname == "gate-production-bab1.up.railway.app"
+            )
         ):
             raise ValueError("Stage resource must have path /mcp")
         if self.file_host and not (

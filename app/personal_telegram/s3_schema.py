@@ -21,6 +21,7 @@ from app.personal_telegram.runtime_cli import (
     require_s2_database,
     upgrade_private_schema,
 )
+from app.personal_telegram.s2_session_vault import PROJECT_ID, SERVICE_ID
 from app.personal_telegram.s3_stage import S3_MIGRATION
 
 SUPPORTED_BASES = frozenset(
@@ -69,20 +70,30 @@ async def run_schema(
         environment.get("GATE_ENV") != "staging"
         or environment.get("RAILWAY_PROJECT_NAME") != "gate-mtproto-s2"
         or environment.get("RAILWAY_ENVIRONMENT_NAME") != "staging"
-        or environment.get("RAILWAY_SERVICE_NAME") != "gate-ru-s3"
     ):
         raise CommandRuntimeError("s3_schema_wrong_railway_service")
-    source = environment.get("GATE_PERSONAL_S3_STAGE_SOURCE_REVISION", "")
+    service = environment.get("RAILWAY_SERVICE_NAME")
+    if service == "gate-ru-s3":
+        prefix = "GATE_PERSONAL_S3_STAGE_"
+    elif (
+        service == "gate-ru-enrollment"
+        and environment.get("RAILWAY_PROJECT_ID") == PROJECT_ID
+        and environment.get("RAILWAY_SERVICE_ID") == SERVICE_ID
+    ):
+        prefix = "GATE_PERSONAL_PRODUCT_"
+    else:
+        raise CommandRuntimeError("s3_schema_wrong_railway_service")
+    source = environment.get(prefix + "SOURCE_REVISION", "")
     if not re.fullmatch(r"[a-f0-9]{40}", source) or source != environment.get(
         "RAILWAY_GIT_COMMIT_SHA"
     ):
         raise CommandRuntimeError("s3_source_revision_mismatch")
     if action == "upgrade" and (
-        environment.get("GATE_PERSONAL_S3_STAGE_MIGRATION_ENABLED") != "true"
+        environment.get(prefix + "MIGRATION_ENABLED") != "true"
         or expected_head not in SUPPORTED_BASES
     ):
         raise CommandRuntimeError("s3_schema_upgrade_not_enabled")
-    dsn = environment.get("GATE_PERSONAL_S3_STAGE_DATABASE_URL", "")
+    dsn = environment.get(prefix + "DATABASE_URL", "")
     require_s2_database(dsn)
     async with (
         asyncio.timeout(95),

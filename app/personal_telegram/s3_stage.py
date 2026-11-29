@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, ClassVar, Literal
 from urllib.parse import urlsplit
@@ -29,6 +29,7 @@ from app.personal_telegram.cloud_worker import (
     RuCloudWorker,
     TelegramApplication,
     TelethonRuntimeClient,
+    WorkerExit,
 )
 from app.personal_telegram.command_scope import (
     CommandDelegation,
@@ -256,6 +257,7 @@ async def run_stage(
     environment: Mapping[str, str],
     *,
     approval: SavedMessagesApproval | None = None,
+    worker_runner: Callable[[RuCloudWorker, float], Awaitable[WorkerExit]] = run_worker,
 ) -> dict[str, Any]:
     config.require_enabled()
     config.require_source(environment)
@@ -329,7 +331,7 @@ async def run_stage(
                 approval, SqlPersonalTelegramSendFence(db.session_factory, enabled=True)
             ),
         )
-        outcome = await run_worker(worker, seconds)
+        outcome = await worker_runner(worker, seconds)
         return {
             "account": "RU",
             "state": outcome.state,

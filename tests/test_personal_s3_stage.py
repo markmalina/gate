@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import tomllib
 from contextlib import asynccontextmanager
@@ -12,12 +13,13 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from app.api import personal_stage
+from app.api import personal_product_mcp, personal_stage
 from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
 from app.api.personal_stage_file import FIXTURE_PATH
 from app.application.personal_telegram_transport import ProviderOutcome, ProviderSendReceipt
+from app.core.config import get_settings
 from app.infrastructure.database import DatabaseRuntime
-from app.personal_telegram import s3_stage
+from app.personal_telegram import product_bridge, s3_stage
 from app.personal_telegram.cloud_session import StoredCloudSession
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.command_store import (
@@ -30,16 +32,19 @@ from app.personal_telegram.s2_session_vault import SESSION_REF
 from app.personal_telegram.s3_stage import S3_MIGRATION, S3StageJournal, S3StageSettings
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
 from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import test_mcp_oauth
-from test_personal_command_mcp import ISSUER, RESOURCE, _token
+from test_personal_command_mcp import ISSUER, RESOURCE, _token, harness
 from test_personal_command_runtime import RecordingSavedMessagesFence
 from test_personal_work_stage import call, rpc
 
 stage_signing_key = test_mcp_oauth.signing_key
+gate_m_harness = harness
 
 
 @pytest.fixture
@@ -581,3 +586,153 @@ async def test_one_queued_work_operation_reaches_the_shared_worker_and_receipt(
         with pytest.raises(CommandRuntimeError, match="s3_approved_operation_not_queued"):
             await s3_stage.run_stage("run-one", config, environment, approval=approval)
         assert len(sent) == len(vault_reads) == 1
+
+
+@pytest.mark.anyio
+async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_work(
+    config, staging_db, gate_m_harness, monkeypatch
+):
+    gate, signing_key, _, original = gate_m_harness
+    product = personal_product_mcp
+    values = config.model_dump()
+    values["GATE_ENV"] = values.pop("environment")
+    values.update(resource=product.MCP_RESOURCE, bridge_token="b" * 43)
+    worker_settings = product_bridge.ProductSettings.model_validate(values)
+    settings = original.model_copy(
+        update={
+            "gate_env": "production",
+            "mcp_public_resource_url": product.MCP_RESOURCE,
+            "gate_personal_command_tools_enabled": False,
+            "gate_personal_product_bridge_token": worker_settings.bridge_token,
+        }
+    )
+    gate.dependency_overrides[get_settings] = lambda: settings
+    token = _token(signing_key, aud=product.MCP_RESOURCE)
+    bad_client = _token(signing_key, aud=product.MCP_RESOURCE, azp="different-client")
+    read_only = _token(signing_key, aud=product.MCP_RESOURCE, scope="gate:personal:jobs:read")
+    provider_calls = []
+    timestamp = datetime.now(UTC)
+    fence = RecordingSavedMessagesFence()
+
+    class Client:
+        connected = False
+
+        def __init__(self, _session, _application):
+            pass
+
+        async def connect(self):
+            self.connected = True
+
+        async def is_user_authorized(self):
+            return True
+
+        async def owner_id(self):
+            return 42
+
+        def is_connected(self):
+            return self.connected
+
+        async def disconnect(self):
+            self.connected = False
+
+        async def send_saved_message(self, message, random_id):
+            provider_calls.append(("send", message))
+            return ProviderSendReceipt(ProviderOutcome.SENT, "telegram_321", True)
+
+        async def verify_saved_message(self, message_id, *, owner_id, text):
+            assert (message_id, owner_id, text) == (321, 42, "Hello World")
+            provider_calls.append(("read", message_id))
+            return timestamp
+
+    monkeypatch.setattr(product_bridge, "require_s2_mount", lambda _: None)
+    monkeypatch.setattr(product_bridge, "ProductSettings", lambda: worker_settings)
+    monkeypatch.setattr(
+        product_bridge, "database_runtime_lifespan", s3_stage.database_runtime_lifespan
+    )
+    monkeypatch.setattr(
+        s3_stage,
+        "open_runtime_s2_session",
+        lambda _: StoredCloudSession(123, 42, SESSION_REF, "synthetic"),
+    )
+    monkeypatch.setattr(s3_stage, "TelethonRuntimeClient", Client)
+    monkeypatch.setattr(s3_stage, "SqlPersonalTelegramSendFence", lambda *a, **kw: fence)
+    environment = stage_env(
+        config,
+        GATE_PERSONAL_PRODUCT_ENABLED="true",
+        GATE_PERSONAL_RUNTIME_ENABLED="true",
+    )
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with product_bridge.product_lifespan(app, environment):
+            yield
+
+    worker_app = FastAPI(lifespan=lifespan)
+    worker_app.include_router(product_bridge.router)
+    client_class = httpx.AsyncClient
+    worker_transport = httpx.ASGITransport(app=worker_app)
+    gateway_transport = httpx.ASGITransport(app=gate)
+
+    def relay_client(**params):
+        assert not params["follow_redirects"] and not params["trust_env"]
+        return client_class(transport=worker_transport, **params)
+
+    monkeypatch.setattr(product.httpx, "AsyncClient", relay_client)
+
+    async def work_tool(name, auth=token):
+        async with client_class(
+            transport=gateway_transport, base_url=product.MCP_RESOURCE.removesuffix("/mcp")
+        ) as client:
+            response = await client.post(
+                "/mcp",
+                headers={"Authorization": "Bearer " + auth},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": {}},
+                },
+            )
+            return response.json()["result"]["structuredContent"]
+
+    async with worker_app.router.lifespan_context(worker_app):
+        async with client_class(
+            transport=gateway_transport, base_url=product.MCP_RESOURCE.removesuffix("/mcp")
+        ) as client:
+            listing = await client.post(
+                "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            )
+            tools = {tool["name"]: tool for tool in listing.json()["result"]["tools"]}
+            assert {
+                product.SEND_TOOL,
+                product.RESULT_TOOL,
+                "gate_send_approved_reply",
+            } <= tools.keys()
+            assert "gate_personal_command_execute" not in tools
+        async with client_class(transport=worker_transport) as client:
+            direct = await client.post(product.BRIDGE_URL, json={"tool": product.SEND_TOOL})
+            assert direct.status_code == 403
+
+        assert (await work_tool(product.SEND_TOOL, bad_client))["error"] == "client_scope_denied"
+        assert (await work_tool(product.SEND_TOOL, read_only))["error"] == "insufficient_scope"
+        assert (await work_tool(product.RESULT_TOOL, read_only))["error"] == "command_not_found"
+        assert provider_calls == []
+        queued = await work_tool(product.SEND_TOOL)
+        assert queued["state"] == "queued" and queued["sent"] is False
+
+        async with asyncio.timeout(5):
+            while True:
+                receipt = await work_tool(product.RESULT_TOOL, read_only)
+                if receipt["sent"]:
+                    break
+                await asyncio.sleep(0.02)
+        Draft202012Validator(tools[product.RESULT_TOOL]["outputSchema"]).validate(receipt)
+        assert receipt["operation_ref"] == queued["operation_ref"]
+        assert receipt["telegram_message_id"] == 321
+        assert receipt["telegram_sent_at"] == timestamp.isoformat()
+        replay = await work_tool(product.SEND_TOOL)
+        assert replay["telegram_message_id"] == 321 and replay["replay"]
+        assert provider_calls == [("send", "Hello World"), ("read", 321)]
+        assert len(fence.reservations) == 1
+    async with staging_db() as session:
+        assert await session.scalar(select(func.count()).select_from(RuntimeOperationRow)) == 1

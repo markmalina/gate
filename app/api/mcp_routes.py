@@ -37,6 +37,7 @@ from app.api.mcp_results import jsonrpc_result as _jsonrpc_result
 from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
+from app.api.personal_product_mcp import PRODUCT_SCOPES, product_call, product_tools
 from app.api.personal_command_mcp import (
     PERSONAL_COMMAND_SCOPES,
     personal_command_call,
@@ -272,7 +273,7 @@ async def mcp_endpoint(
                     _gate_alpha_verify_review_replay_tool(settings),
                     _gate_beta_export_space_checkpoint_tool(settings),
                     _gate_beta_get_provider_probe_tool(settings),
-                ] + personal_command_tools(settings)
+                ] + personal_command_tools(settings) + product_tools(settings)
             },
         )
     if method == "tools/call":
@@ -281,6 +282,8 @@ async def mcp_endpoint(
             return _jsonrpc_error(request_id=request_id, code=-32602, message="Invalid params")
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
+        if isinstance(tool_name, str) and tool_name in PRODUCT_SCOPES:
+            return await product_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PERSONAL_COMMAND_SCOPES:
             return await personal_command_call(
                 request=request,

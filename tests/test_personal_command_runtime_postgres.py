@@ -175,6 +175,10 @@ async def test_postgres_saved_messages_commits_both_reservations_before_single_s
         sent.append((message, random_id))
         return ProviderSendReceipt(ProviderOutcome.SENT, "telegram_123", True)
 
+    async def verify(message_id, *, owner_id, text):
+        assert (message_id, owner_id, text) == (123, 42, "synthetic")
+        return NOW
+
     stop = asyncio.Event()
     results = await asyncio.gather(
         *(
@@ -183,6 +187,7 @@ async def test_postgres_saved_messages_commits_both_reservations_before_single_s
                 token,
                 verified_owner_id=42,
                 send=send,
+                verify=verify,
                 stop=stop,
                 clock=lambda: NOW,
             )
@@ -190,9 +195,15 @@ async def test_postgres_saved_messages_commits_both_reservations_before_single_s
         )
     )
     assert len(sent) == 1 and sent[0][0] == "synthetic"
-    assert sum(item is None for item in results) == 1
-    accepted = next(item for item in results if item is not None)
-    assert accepted.state == "succeeded" and accepted.receipt_ref == "telegram_123"
+    receipts = [item for item in results if item is not None]
+    assert receipts
+    assert all(
+        item.state == "succeeded"
+        and item.receipt_ref == "telegram_123"
+        and item.telegram_sent_at == NOW
+        for item in receipts
+    )
+    accepted = receipts[0]
     async with pg_runtime.sessions() as session:
         fence = (await session.scalars(select(PersonalTelegramSendFence))).one()
         assert fence.status == "sent" and fence.provider_receipt_ref == accepted.receipt_ref

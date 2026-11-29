@@ -43,6 +43,8 @@ from app.application.personal_telegram_transport import PersonalTelegramTranspor
 from app.personal_telegram.cloud_session import SCHEMA
 from app.personal_telegram.cloud_worker import TelegramApplication
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.product_bridge import product_lifespan
+from app.personal_telegram.product_bridge import router as product_router
 from app.personal_telegram.runtime_cli import run as runtime_run
 from app.personal_telegram.s2_lifecycle_canary import (
     run_s2_lifecycle_canary,
@@ -476,7 +478,8 @@ async def read_s2_work_status(environment: dict[str, str]) -> dict[str, object]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    config = Config.read()
+    product_enabled = os.getenv("GATE_PERSONAL_PRODUCT_ENABLED") == "true"
+    config = None if product_enabled else Config.read()
     app.state.enrollment = Enrollment(config) if config else None
     if os.getenv("GATE_S2_BOOTSTRAP_COMMAND_STORE", "").lower() == "true":
         if config is None:
@@ -522,7 +525,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if config is not None and run_id:
         probe = asyncio.create_task(verify_saved_session(config, run_id))
     try:
-        yield
+        async with product_lifespan(app, os.environ):
+            yield
     finally:
         current = app.state.enrollment
         if current and current.task and not current.task.done():
@@ -542,6 +546,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(product_router)
 
 
 def enrollment(request: Request) -> Enrollment | None:
