@@ -33,6 +33,20 @@ export const TARGETS = Object.freeze({
   }),
 });
 
+export const RU_RELEASE = Object.freeze({
+  target: "gate-ru",
+  environment: "staging",
+  projectId: "4d14a47e-0f3c-47cf-9eb9-893fae7e2044",
+  environmentId: "2a0553a2-7d97-4297-a783-58e154b76730",
+  serviceId: "0a53bcba-9be8-459d-bca9-14c55c4b1b96",
+  repository: "markmalina/gate",
+  workflowFile: "ru-worker-release.yml",
+});
+
+function releaseTarget(value) {
+  return value === RU_RELEASE.target ? RU_RELEASE : TARGETS[exactTarget(value)];
+}
+
 export class FastDeployError extends Error {
   constructor(code, stage, uncertain = false, details = {}) {
     super(code);
@@ -75,20 +89,23 @@ export function selectedTargets(value) {
 }
 
 export function validateRuntime(environment) {
+  const target = releaseTarget(environment.AGENT_OPS_DEPLOY_TARGET);
+  const ru = target === RU_RELEASE;
+  const workflowFile = ru ? RU_RELEASE.workflowFile : "ops-deploy.yml";
   const expected = {
     AGENT_OPS_CALLER_REPOSITORY: "markmalina/gate",
     AGENT_OPS_REF: "refs/heads/main",
-    AGENT_OPS_WORKFLOW_REF: "markmalina/gate/.github/workflows/ops-deploy.yml@refs/heads/main",
+    AGENT_OPS_WORKFLOW_REF: `markmalina/gate/.github/workflows/${workflowFile}@refs/heads/main`,
     AGENT_OPS_RUN_ATTEMPT: "1",
-    AGENT_OPS_ACTOR: "markmalina",
-    AGENT_OPS_ACTOR_ID: "23397294",
+    ...(ru ? {} : { AGENT_OPS_ACTOR: "markmalina", AGENT_OPS_ACTOR_ID: "23397294" }),
     AGENT_OPS_EXECUTOR_REPOSITORY: "markmalina/gate",
     AGENT_OPS_CALLER_REPOSITORY_ID: "1293746267",
   };
   for (const [name, value] of Object.entries(expected)) {
     if (environment[name] !== value) fail("E_TRUSTED_TRIGGER", "trusted-trigger");
   }
-  if (!new Set(["issue_comment", "workflow_dispatch"]).has(environment.AGENT_OPS_EVENT_NAME)) {
+  if (ru ? environment.AGENT_OPS_EVENT_NAME !== "workflow_run"
+    : !new Set(["issue_comment", "workflow_dispatch"]).has(environment.AGENT_OPS_EVENT_NAME)) {
     fail("E_TRUSTED_TRIGGER", "trusted-trigger");
   }
   if (!SHA_RE.test(environment.AGENT_OPS_EXECUTOR_SOURCE_SHA ?? "")) fail("E_EXECUTOR_SHA", "trusted-trigger");
@@ -98,9 +115,12 @@ export function validateRuntime(environment) {
   }
   if (!NUMERIC_RE.test(environment.AGENT_OPS_RUN_ID ?? "")) fail("E_TRANSACTION", "trusted-trigger");
   if (!SHA_RE.test(environment.AGENT_OPS_EXPECTED_SOURCE_SHA ?? "")) fail("E_SOURCE_SHA", "trusted-trigger");
+  if (ru && environment.AGENT_OPS_EXPECTED_SOURCE_SHA !== environment.AGENT_OPS_EXECUTOR_SOURCE_SHA) {
+    fail("E_SOURCE_DRIFT", "trusted-trigger");
+  }
   return {
     expectedSourceSha: environment.AGENT_OPS_EXPECTED_SOURCE_SHA,
-    target: exactTarget(environment.AGENT_OPS_DEPLOY_TARGET),
+    target: environment.AGENT_OPS_DEPLOY_TARGET,
     actor: environment.AGENT_OPS_ACTOR,
     actorId: environment.AGENT_OPS_ACTOR_ID,
     runId: environment.AGENT_OPS_RUN_ID,
@@ -183,7 +203,12 @@ async function providerEnvelope(response, stage, uncertain, details) {
   }
 }
 
-export function makeRailway({ token, fetchFn = fetch, sleep = (ms) => new Promise((done) => setTimeout(done, ms)) }) {
+export function makeRailway({
+  token, fetchFn = fetch, sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
+  target = "gate",
+}) {
+  const service = releaseTarget(target);
+  const railway = service === RU_RELEASE ? RU_RELEASE : RAILWAY;
   const endpoint = "https://backboard.railway.com/graphql/v2";
   let authenticated = false;
   async function gql(query, variables, stage, timeoutMs = API_TIMEOUT_MS) {
@@ -228,26 +253,27 @@ export function makeRailway({ token, fetchFn = fetch, sleep = (ms) => new Promis
       const data = await gql(`query FastDeployAuth($projectId: String!) {
         projectToken { id project { id } environment { id } }
         project(id: $projectId) { id services { edges { node { id } } } }
-      }`, { projectId: RAILWAY.projectId }, "authenticate");
+      }`, { projectId: railway.projectId }, "authenticate");
       const ids = data.project?.services?.edges?.map(({ node }) => node?.id) ?? [];
-      if (!UUID_RE.test(data.projectToken?.id ?? "") || data.projectToken?.project?.id !== RAILWAY.projectId ||
-          data.projectToken?.environment?.id !== RAILWAY.environmentId || data.project?.id !== RAILWAY.projectId ||
-          !Object.values(TARGETS).every((item) => ids.includes(item.serviceId))) {
+      if (!UUID_RE.test(data.projectToken?.id ?? "") || data.projectToken?.project?.id !== railway.projectId ||
+          data.projectToken?.environment?.id !== railway.environmentId || data.project?.id !== railway.projectId ||
+          !ids.includes(service.serviceId)) {
         fail("E_AUTH", "authenticate");
       }
       authenticated = true;
     },
     async deploy(serviceId, sha) {
-      if (!authenticated || !Object.values(TARGETS).some((item) => item.serviceId === serviceId) || !SHA_RE.test(sha)) {
+      if (!authenticated || service.serviceId !== serviceId || !SHA_RE.test(sha)) {
         fail("E_TARGET", "deploy");
       }
       const data = await gql(`mutation FastDeploy($serviceId: String!, $environmentId: String!, $commitSha: String!) {
         serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId, commitSha: $commitSha)
-      }`, { serviceId, environmentId: RAILWAY.environmentId, commitSha: sha }, "deploy", DEPLOY_TIMEOUT_MS);
+      }`, { serviceId, environmentId: railway.environmentId, commitSha: sha }, "deploy", DEPLOY_TIMEOUT_MS);
       if (!UUID_RE.test(data.serviceInstanceDeployV2 ?? "")) fail("E_PROVIDER_SHAPE", "deploy", true);
       return data.serviceInstanceDeployV2;
     },
     async wait(serviceId, deploymentId, sha) {
+      if (!authenticated || service.serviceId !== serviceId) fail("E_TARGET", "wait");
       const expires = Date.now() + DEPLOY_TIMEOUT_MS;
       for (;;) {
         if (Date.now() >= expires) fail("E_DEPLOY_TIMEOUT", "wait", true);
@@ -256,7 +282,7 @@ export function makeRailway({ token, fetchFn = fetch, sleep = (ms) => new Promis
             latestDeployment { id status meta deploymentStopped }
             activeDeployments { id status meta deploymentStopped }
           }
-        }`, { environmentId: RAILWAY.environmentId, serviceId }, "wait");
+        }`, { environmentId: railway.environmentId, serviceId }, "wait");
         const candidates = [data.serviceInstance?.latestDeployment, ...(data.serviceInstance?.activeDeployments ?? [])];
         const item = candidates.find((candidate) => candidate?.id === deploymentId);
         if (!item) {
@@ -278,7 +304,7 @@ function baseReceipt(request, now) {
   return {
     schemaVersion: "gate.local-deploy/v1",
     operation: "DEPLOY_CURRENT_MAIN",
-    environment: "production",
+    environment: request.target === RU_RELEASE.target ? RU_RELEASE.environment : "production",
     target: request.target ?? null,
     expectedSourceSha: SHA_RE.test(request.expectedSourceSha ?? "") ? request.expectedSourceSha : null,
     runId: NUMERIC_RE.test(request.runId ?? "") ? request.runId : null,
@@ -302,8 +328,9 @@ export async function fastDeploy(dependencies, request) {
   let stage = "authenticate";
   try {
     await dependencies.railway.authenticate();
-    for (const name of selectedTargets(request.target)) {
-      const target = TARGETS[name];
+    {
+      const name = request.target;
+      const target = releaseTarget(name);
       stage = `resolve-${name}`;
       const sha = await dependencies.github.resolveMain(target.repository);
       if (sha !== request.expectedSourceSha) fail("E_SOURCE_DRIFT", "github-main");
@@ -383,7 +410,7 @@ export async function main(environment = process.env, fetchFn = fetch) {
     const githubToken = sourceWorkflowToken(environment);
     receipt = await fastDeploy({
       github: makeGithub({ token: githubToken, fetchFn }),
-      railway: makeRailway({ token: environment.RAILWAY_PROJECT_TOKEN, fetchFn }),
+      railway: makeRailway({ token: environment.RAILWAY_PROJECT_TOKEN, fetchFn, target: request.target }),
     }, request);
   } catch (error) {
     request ??= {

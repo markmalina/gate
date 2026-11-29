@@ -227,6 +227,17 @@ class ProductRuntime:
     wake: asyncio.Event
 
 
+def load_product_settings(environment: Mapping[str, str]) -> ProductSettings:
+    if environment.get("GATE_PERSONAL_PRODUCT_MANAGED_RELEASE") == "true":
+        if environment.get("GATE_PERSONAL_PRODUCT_SOURCE_REVISION"):
+            raise CommandRuntimeError("personal_product_release_mode_conflict")
+        revision = environment.get("RAILWAY_GIT_COMMIT_SHA", "")
+        if not re.fullmatch(r"[a-f0-9]{40}", revision):
+            raise CommandRuntimeError("s3_source_revision_mismatch")
+        return ProductSettings(source_revision=revision)  # type: ignore[call-arg]
+    return ProductSettings()  # type: ignore[call-arg]
+
+
 @asynccontextmanager
 async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> AsyncIterator[None]:
     if environment.get("GATE_PERSONAL_PRODUCT_ENABLED") != "true":
@@ -235,7 +246,7 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
     if any(environment.get(key, "").lower() not in {"", "false"} for key in COMPETING_MODES):
         raise CommandRuntimeError("personal_product_competing_runtime")
     require_s2_mount(environment)
-    config = ProductSettings()  # type: ignore[call-arg]
+    config = load_product_settings(environment)
     config.require_source(environment)
     async with database_runtime_lifespan(config.database_url.get_secret_value()) as database:
         journal = ProductJournal(database.session_factory, config)

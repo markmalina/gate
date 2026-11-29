@@ -736,3 +736,20 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         assert len(fence.reservations) == 1
     async with staging_db() as session:
         assert await session.scalar(select(func.count()).select_from(RuntimeOperationRow)) == 1
+
+
+
+def test_product_managed_release_uses_exact_railway_commit_without_fixed_pin(monkeypatch):
+    revision = "d" * 40
+    environment = {
+        "GATE_PERSONAL_PRODUCT_MANAGED_RELEASE": "true",
+        "RAILWAY_GIT_COMMIT_SHA": revision,
+    }
+    monkeypatch.setattr(product_bridge, "ProductSettings", lambda **values: values)
+    assert product_bridge.load_product_settings(environment) == {"source_revision": revision}
+    with pytest.raises(CommandRuntimeError, match="release_mode_conflict"):
+        product_bridge.load_product_settings(
+            {**environment, "GATE_PERSONAL_PRODUCT_SOURCE_REVISION": "c" * 40}
+        )
+    with pytest.raises(CommandRuntimeError, match="source_revision_mismatch"):
+        product_bridge.load_product_settings({**environment, "RAILWAY_GIT_COMMIT_SHA": "main"})
