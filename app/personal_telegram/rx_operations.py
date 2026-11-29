@@ -8,6 +8,7 @@ import hmac
 import json
 import mimetypes
 import re
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import PurePosixPath
 from typing import Any
@@ -145,14 +146,24 @@ def digest(query: RxSend, files: list[Upload]) -> str:
     ).hexdigest()
 
 
+@dataclass(frozen=True)
+class DialogJournalScope:
+    capability: str
+    peer_key: str
+    operation_prefix: str
+    direction_limits: dict[str, int]
+
+
 class RxOperations:
     def __init__(
-        self, store: SqlCommandStore, tokens: RxTokens, signing_key: bytes, namespace: str
+        self, store: SqlCommandStore, tokens: RxTokens, signing_key: bytes, namespace: str,
+        dialog: DialogJournalScope | None = None,
     ):
         self.store = store
         self.tokens = tokens
         self.signing_key = signing_key
         self.namespace = namespace
+        self.dialog = dialog or DialogJournalScope(_CAPABILITY, _PEER_KEY, "rx_", _LIMIT)
 
     def preview(
         self, query: RxSend, files: list[Upload], button: dict[str, str] | None
@@ -168,7 +179,7 @@ class RxOperations:
             }
         )
         return {
-            "operation_id": "rx_" + operation.hex,
+            "operation_id": self.dialog.operation_prefix + operation.hex,
             "approval": token,
             "state": "prepared",
             "from": "RU" if query.direction == "ru_to_rx" else RX,
@@ -202,8 +213,8 @@ class RxOperations:
             RuntimeOperationRow.binding_id == self.store.scope.binding_id,
             RuntimeOperationRow.owner_subject == self.store.scope.owner_subject,
             RuntimeOperationRow.client_namespace == self.namespace,
-            RuntimeOperationRow.capability == _CAPABILITY,
-            RuntimeOperationRow.peer_key == _PEER_KEY,
+            RuntimeOperationRow.capability == self.dialog.capability,
+            RuntimeOperationRow.peer_key == self.dialog.peer_key,
         )
 
     def meta(self, row: RuntimeOperationRow) -> dict[str, Any]:
@@ -211,7 +222,7 @@ class RxOperations:
 
     def receipt(self, row: RuntimeOperationRow) -> dict[str, Any]:
         return {
-            "operation_id": "rx_" + row.id.hex,
+            "operation_id": self.dialog.operation_prefix + row.id.hex,
             "state": row.state,
             "error": row.error_code,
             **self.meta(row)["receipt"],
@@ -280,7 +291,7 @@ class RxOperations:
                 for row in rows
                 if self.meta(row)["direction"] == direction and row.error_code != "rx_rate_limited"
             )
-            if used + count > _LIMIT[direction]:
+            if used + count > self.dialog.direction_limits[direction]:
                 raise CommandRuntimeError("rx_acceptance_limit")
             if existing is not None:
                 existing.state = "running"
@@ -311,10 +322,10 @@ class RxOperations:
                     binding_id=binding.id,
                     owner_subject=binding.owner_subject,
                     client_namespace=self.namespace,
-                    request_key="rx_" + operation.hex,
+                    request_key=self.dialog.operation_prefix + operation.hex,
                     fingerprint=fingerprint,
-                    capability=_CAPABILITY,
-                    peer_key=_PEER_KEY,
+                    capability=self.dialog.capability,
+                    peer_key=self.dialog.peer_key,
                     payload_ciphertext=self.store._cipher.seal(
                         self.store.scope, operation, metadata
                     ),
