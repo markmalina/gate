@@ -10,4 +10,6 @@ RUN pip install -c /tmp/runtime.txt fastapi 'uvicorn[standard]' cryptography Pil
 COPY app ./app
 COPY alembic.ini ./
 COPY alembic ./alembic
+ARG RAILWAY_GIT_COMMIT_SHA
+RUN printf '%s' "${RAILWAY_GIT_COMMIT_SHA}" > /app/.gate-ru-build-sha
 CMD ["uvicorn", "app.personal_telegram.s2_enrollment_web:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

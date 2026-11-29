@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.infrastructure.database import database_runtime_lifespan
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.release_source import RU_RELEASE_BRANCH, product_release_revision
 from app.personal_telegram.runtime_cli import (
     S2_MIGRATION,
     S2_SCHEMA_LOCK,
@@ -83,7 +84,12 @@ async def run_schema(
         prefix = "GATE_PERSONAL_PRODUCT_"
     else:
         raise CommandRuntimeError("s3_schema_wrong_railway_service")
-    source = environment.get(prefix + "SOURCE_REVISION", "")
+    release_source = None
+    if service == "gate-ru-enrollment":
+        if action == "upgrade" and environment.get("RAILWAY_GIT_BRANCH") == RU_RELEASE_BRANCH:
+            raise CommandRuntimeError("s3_schema_upgrade_not_enabled")
+        release_source = product_release_revision(environment)
+    source = release_source or environment.get(prefix + "SOURCE_REVISION", "")
     if not re.fullmatch(r"[a-f0-9]{40}", source) or source != environment.get(
         "RAILWAY_GIT_COMMIT_SHA"
     ):

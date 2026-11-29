@@ -35,6 +35,7 @@ from app.personal_telegram.cloud_worker import RuCloudWorker, WorkerExit
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_service import _result
 from app.personal_telegram.command_store import RuntimeBindingRow, RuntimeOperationRow, _utc
+from app.personal_telegram.release_source import product_release_revision
 from app.personal_telegram.s2_session_vault import require_s2_mount
 from app.personal_telegram.s3_stage import S3StageJournal, S3StageSettings, run_stage
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
@@ -235,7 +236,12 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
     if any(environment.get(key, "").lower() not in {"", "false"} for key in COMPETING_MODES):
         raise CommandRuntimeError("personal_product_competing_runtime")
     require_s2_mount(environment)
-    config = ProductSettings()  # type: ignore[call-arg]
+    release_source = product_release_revision(environment)
+    config = (
+        ProductSettings(source_revision=release_source)  # type: ignore[call-arg]
+        if release_source is not None
+        else ProductSettings()  # type: ignore[call-arg]
+    )
     config.require_source(environment)
     async with database_runtime_lifespan(config.database_url.get_secret_value()) as database:
         journal = ProductJournal(database.session_factory, config)

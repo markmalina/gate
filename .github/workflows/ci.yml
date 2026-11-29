@@ -5,14 +5,14 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main]
+    branches: [main, railway/gate-ru-product]
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/railway/gate-ru-product' }}
 
 jobs:
   backend:
@@ -205,6 +205,13 @@ jobs:
         run: docker build -f Dockerfile.contact-sync -t gate-contact-sync:ci .
       - name: Assert contact sync container runs unprivileged
         run: docker run --rm --entrypoint sh gate-contact-sync:ci -c 'test "$(id -u)" -ne 0'
+      - name: Verify RU release image source
+        if: ${{ github.ref == 'refs/heads/railway/gate-ru-product' }}
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          docker build -f Dockerfile.personal-s2 --build-arg "RAILWAY_GIT_COMMIT_SHA=$SOURCE_SHA" -t gate-ru:ci .
+          test "$(docker run --rm --entrypoint cat gate-ru:ci /app/.gate-ru-build-sha)" = "$SOURCE_SHA"
 
   windows-enrollment:
     runs-on: windows-latest

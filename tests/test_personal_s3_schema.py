@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from app.personal_telegram import s3_schema
+from app.personal_telegram import release_source, s3_schema
 from app.personal_telegram.command_scope import CommandRuntimeError
 
 SOURCE = "a" * 40
@@ -31,6 +31,57 @@ def railway_env():
         "GATE_PERSONAL_S3_STAGE_DATABASE_URL": DSN,
         "GATE_PERSONAL_S3_STAGE_MIGRATION_ENABLED": "true",
     }
+
+
+@pytest.fixture
+def release_env(railway_env, monkeypatch, tmp_path):
+    built_sha = tmp_path / "build-sha"
+    built_sha.write_bytes(SOURCE.encode("ascii"))
+    monkeypatch.setattr(release_source, "BUILT_SOURCE_PATH", built_sha)
+    return railway_env | {
+        "RAILWAY_SERVICE_NAME": "gate-ru-enrollment",
+        "RAILWAY_PROJECT_ID": release_source.PROJECT_ID,
+        "RAILWAY_SERVICE_ID": release_source.SERVICE_ID,
+        "RAILWAY_ENVIRONMENT_ID": release_source.RU_ENVIRONMENT_ID,
+        "RAILWAY_GIT_BRANCH": release_source.RU_RELEASE_BRANCH,
+        "RAILWAY_GIT_REPO_OWNER": "markmalina",
+        "RAILWAY_GIT_REPO_NAME": "gate",
+        "GATE_PERSONAL_PRODUCT_DATABASE_URL": DSN,
+        "GATE_PERSONAL_PRODUCT_SOURCE_REVISION": "b" * 40,
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("RAILWAY_GIT_REPO_OWNER", "another-owner"),
+        ("RAILWAY_GIT_REPO_NAME", "another-repo"),
+        ("RAILWAY_ENVIRONMENT_ID", "another-environment"),
+        ("RAILWAY_GIT_COMMIT_SHA", "b" * 40),
+        ("RAILWAY_GIT_COMMIT_SHA", ""),
+        ("RAILWAY_GIT_BRANCH", "main"),
+    ],
+)
+async def test_release_inspect_rejects_unverified_source(monkeypatch, release_env, field, value):
+    db = Mock(side_effect=AssertionError("database opened"))
+    monkeypatch.setattr(s3_schema, "database_runtime_lifespan", db)
+    with pytest.raises(CommandRuntimeError, match="s3_source_revision_mismatch"):
+        await s3_schema.run_schema("inspect", release_env | {field: value})
+    db.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_release_cannot_upgrade_with_explicit_migration_settings(monkeypatch, release_env):
+    db = Mock(side_effect=AssertionError("database opened"))
+    monkeypatch.setattr(s3_schema, "database_runtime_lifespan", db)
+    environment = release_env | {
+        "GATE_PERSONAL_PRODUCT_MIGRATION_ENABLED": "true",
+        "GATE_PERSONAL_PRODUCT_SOURCE_REVISION": SOURCE,
+    }
+    with pytest.raises(CommandRuntimeError, match="s3_schema_upgrade_not_enabled"):
+        await s3_schema.run_schema("upgrade", environment, expected_head=BASE)
+    db.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -122,7 +173,10 @@ async def test_upgrade_verifies_head_and_preserves_shared_schema_lock(
 
 
 @pytest.mark.anyio
-async def test_inspect_needs_neither_oauth_nor_upgrade_flag(monkeypatch, railway_env):
+@pytest.mark.parametrize("environment_fixture", ["railway_env", "release_env"])
+async def test_inspect_needs_neither_oauth_nor_upgrade_flag(
+    monkeypatch, request, environment_fixture
+):
     execute = AsyncMock(
         side_effect=[
             SimpleNamespace(scalar_one=lambda: 170005),
@@ -140,11 +194,13 @@ async def test_inspect_needs_neither_oauth_nor_upgrade_flag(monkeypatch, railway
         yield SimpleNamespace(engine=SimpleNamespace(connect=connect))
 
     monkeypatch.setattr(s3_schema, "database_runtime_lifespan", database)
-    railway_env.pop("GATE_PERSONAL_S3_STAGE_MIGRATION_ENABLED")
+    environment = request.getfixturevalue(environment_fixture)
+    environment.pop("GATE_PERSONAL_S3_STAGE_MIGRATION_ENABLED")
 
-    outcome = await s3_schema.run_schema("inspect", railway_env)
+    outcome = await s3_schema.run_schema("inspect", environment)
     assert outcome["state"] == "schema_observed"
     assert outcome["schema_head"] == BASE
+    assert outcome["source_revision"] == SOURCE
     assert outcome["provider_calls"] == 0
     assert [call.args[0] for call in execute.await_args_list] == [
         "SHOW server_version_num",
