@@ -612,6 +612,19 @@ async def test_one_queued_work_operation_reaches_the_shared_worker_and_receipt(
         assert len(sent) == len(vault_reads) == 1
 
 
+def test_product_rx_work_file_hosts_accept_only_exact_origins(config, monkeypatch):
+    values = config.model_dump()
+    values["GATE_ENV"] = values.pop("environment")
+    values.update(resource=personal_product_mcp.MCP_RESOURCE, bridge_token="b" * 43)
+    first = "region-one.oaiusercontent.com"
+    second = "region-two.oaiusercontent.com"
+    monkeypatch.setenv("GATE_PERSONAL_PRODUCT_RX_FILE_HOST", f"{first}, {second}")
+    assert product_bridge.ProductSettings.model_validate(values).rx_file_hosts == (first, second)
+    monkeypatch.setenv("GATE_PERSONAL_PRODUCT_RX_FILE_HOST", f"{first},*.oaiusercontent.com")
+    with pytest.raises(ValidationError, match="RX file hosts must be exact"):
+        product_bridge.ProductSettings.model_validate(values)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("oauth_owner_subject", "restart_for_readback"),
