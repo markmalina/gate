@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -14,6 +15,12 @@ from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import LeaseToken, SqlCommandStore
 from app.personal_telegram.local_runtime import _confirmed_message_id
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesDispatcher
+from app.personal_telegram.saved_messages_history import (
+    SavedHistoryOutput,
+    SavedHistoryQuery,
+    media_chunk_size,
+    read_saved_history,
+)
 from app.personal_telegram.saved_messages_read import SavedRead, SavedReadResult, SavedSearch
 from app.personal_telegram.saved_messages_read import read_saved_messages as query_saved_messages
 from app.personal_telegram.session_persistence import SessionCipher, open_encrypted_session
@@ -30,6 +37,9 @@ class RuntimeClient(Protocol):
     async def read_saved(
         self, query: SavedSearch | SavedRead, *, owner_id: int
     ) -> SavedReadResult: ...
+    async def read_history(
+        self, query: SavedHistoryQuery, *, owner_id: int, key: bytes
+    ) -> SavedHistoryOutput: ...
     async def disconnect(self) -> None: ...
     def is_connected(self) -> bool: ...
 
@@ -134,6 +144,29 @@ class TelethonRuntimeClient:
         self, query: SavedSearch | SavedRead, *, owner_id: int
     ) -> SavedReadResult:
         return await query_saved_messages(self._client, owner_id=owner_id, query=query)
+
+    async def read_history(
+        self, query: SavedHistoryQuery, *, owner_id: int, key: bytes
+    ) -> SavedHistoryOutput:
+        return await read_saved_history(
+            self._client, self._download_saved_media, owner_id=owner_id, key=key, query=query
+        )
+
+    @asynccontextmanager
+    async def _download_saved_media(
+        self, document: Any, offset: int, length: int
+    ) -> AsyncIterator[AsyncIterator[bytes]]:
+        chunk_size = media_chunk_size()
+        chunks = self._client.iter_download(
+            document,
+            offset=offset,
+            request_size=chunk_size,
+            limit=(length + chunk_size - 1) // chunk_size,
+        )
+        try:
+            yield chunks
+        finally:
+            await chunks.close()
 
     async def disconnect(self) -> None:
         await self._client.disconnect()
@@ -254,6 +287,18 @@ class RuCloudWorker:
         return result
 
     async def read_once(self, query: SavedSearch | SavedRead) -> SavedReadResult:
+        return await self._run_read(
+            lambda client: client.read_saved(query, owner_id=self.expected_owner)
+        )
+
+    async def read_history_once(
+        self, query: SavedHistoryQuery, *, key: bytes
+    ) -> SavedHistoryOutput:
+        return await self._run_read(
+            lambda client: client.read_history(query, owner_id=self.expected_owner, key=key)
+        )
+
+    async def _run_read[T](self, operation: Callable[[RuntimeClient], Awaitable[T]]) -> T:
         if not self.enabled or self.saved_messages is not None:
             raise CommandRuntimeError("saved_messages_read_disabled")
         token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
@@ -265,7 +310,7 @@ class RuCloudWorker:
                 await self.store.renew_owner(
                     token, now=self.clock(), ttl=self.ttl, health="ready", verified=True
                 )
-                result = await client.read_saved(query, owner_id=self.expected_owner)
+                result = await operation(client)
                 await self.store.renew_owner(token, now=self.clock(), ttl=self.ttl, health="ready")
                 return result
         except CommandRuntimeError:

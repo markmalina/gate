@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import re
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
 import httpx
+from fastapi import HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from app.api.mcp_results import tool_error_result, tool_result
@@ -15,12 +19,29 @@ from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.saved_messages_history import (
+    GET_TOOL,
+    HISTORY_INPUTS,
+    HISTORY_SCOPES,
+    LIST_TOOL,
+    MEDIA_BLOCK,
+    MEDIA_TOOL,
+    SAVED_MEDIA_SCOPE,
+    SavedGet,
+    SavedHistoryResult,
+    SavedList,
+    SavedMediaPart,
+    SavedMediaRequest,
+    SavedMediaResult,
+)
 from app.personal_telegram.saved_messages_read import (
     READ_INPUTS,
     READ_TOOL,
     SAVED_READ_SCOPE,
     SEARCH_TOOL,
+    SavedRead,
     SavedReadResult,
+    SavedSearch,
 )
 
 BRIDGE_PATH = "/gate-m/personal/hello-world"
@@ -29,6 +50,8 @@ BRIDGE_ORIGIN = "https://gate-ru-enrollment-staging.up.railway.app"
 BRIDGE_URL = f"{BRIDGE_ORIGIN}{BRIDGE_PATH}"
 BRIDGE_HEADER = "X-Gate-Personal-Bridge"
 MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
+SAVED_MEDIA_PATH = "/mcp/personal/saved-media"
+PRODUCT_READ_SCOPES = list(dict.fromkeys([SAVED_READ_SCOPE, *HISTORY_SCOPES.values()]))
 SEND_TOOL = "gate_personal_send_hello_world"
 RESULT_TOOL = "gate_personal_hello_world_result"
 PRODUCT_OPERATION_SCHEMA = {
@@ -40,8 +63,25 @@ PRODUCT_SCOPES = {
     RESULT_TOOL: "gate:personal:jobs:read",
     SEARCH_TOOL: SAVED_READ_SCOPE,
     READ_TOOL: SAVED_READ_SCOPE,
+    **HISTORY_SCOPES,
 }
+PRODUCT_READ_TOOLS: dict[
+    str, type[SavedRead] | type[SavedSearch] | type[SavedList] | type[SavedGet]
+    | type[SavedMediaRequest]
+] = {**READ_INPUTS, **HISTORY_INPUTS}
 READ_TOOL_DESCRIPTIONS = {
+    LIST_TOOL: (
+        "List the newest messages in your RU Saved Messages, including forwarded text. "
+        "Use next_cursor for older messages. Media is listed without downloading."
+    ),
+    GET_TOOL: (
+        "Read one saved message by exact Telegram ID with its text, caption, "
+        "and available audio or video reference."
+    ),
+    MEDIA_TOOL: (
+        "Open the original audio or video of a saved message selected by the owner. "
+        "Use the attachment reference from the current list or message read."
+    ),
     SEARCH_TOOL: (
         "Search for text in your own Telegram RU Saved Messages. "
         "Returns up to 20 matches with Telegram IDs and times, newest first."
@@ -94,9 +134,15 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         }
         for name in (SEND_TOOL, RESULT_TOOL)
     ]
-    read_schema = SavedReadResult.model_json_schema()
-    definitions = read_schema.pop("$defs")
-    for name, model in READ_INPUTS.items():
+    for name, model in PRODUCT_READ_TOOLS.items():
+        if name in READ_INPUTS:
+            schema = SavedReadResult.model_json_schema()
+        elif name == MEDIA_TOOL:
+            schema = SavedMediaResult.model_json_schema()
+            del schema["properties"]["data"]
+        else:
+            schema = SavedHistoryResult.model_json_schema()
+        definitions = schema.pop("$defs")
         tools.append({
             "name": name,
             "description": READ_TOOL_DESCRIPTIONS[name],
@@ -104,9 +150,9 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             "outputSchema": {
                 "type": "object",
                 "$defs": definitions,
-                "oneOf": [read_schema, ERROR_SCHEMA],
+                "oneOf": [schema, ERROR_SCHEMA],
             },
-            "securitySchemes": [{"type": "oauth2", "scopes": [SAVED_READ_SCOPE]}],
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_SCOPES[name]]}],
             "annotations": {
                 "readOnlyHint": True,
                 "destructiveHint": False,
@@ -131,7 +177,7 @@ async def product_call(
 ) -> dict[str, Any]:
     if not product_available(settings):
         return _failure(request_id, "personal_product_disabled")
-    model = READ_INPUTS.get(name)
+    model = PRODUCT_READ_TOOLS.get(name)
     try:
         query = model.model_validate(arguments) if model is not None else None
     except ValidationError:
@@ -152,25 +198,7 @@ async def product_call(
     ):
         return _failure(request_id, "ru_scope_denied")
     try:
-        url = BRIDGE_URL
-        body: dict[str, Any] = {"tool": name}
-        if query is not None:
-            url = BRIDGE_ORIGIN + SAVED_BRIDGE_PATH
-            body["arguments"] = query.model_dump()
-        timeout = 15 if query is not None else 12
-        async with httpx.AsyncClient(
-            timeout=timeout, follow_redirects=False, trust_env=False
-        ) as client:
-            response = await client.post(
-                url,
-                headers={
-                    "Authorization": authorization,
-                    BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
-                },
-                json=body,
-            )
-            response.raise_for_status()
-            payload = response.json()
+        payload = await _bridge_call(settings, name, authorization, query)
     except (httpx.HTTPError, ValueError):
         return _failure(request_id, "personal_worker_unavailable")
     if not isinstance(payload, dict):
@@ -180,6 +208,11 @@ async def product_call(
         if not isinstance(code, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code) is None:
             code = "personal_worker_unavailable"
         return _failure(request_id, code)
+    if isinstance(query, (SavedList, SavedGet, SavedMediaRequest)):
+        try:
+            return _history_result(request_id, query, payload)
+        except (ValidationError, CommandRuntimeError):
+            return _failure(request_id, "saved_messages_response_invalid")
     if query is not None:
         try:
             result = SavedReadResult.model_validate(payload)
@@ -226,3 +259,193 @@ async def product_call(
         except ValueError:
             return _failure(request_id, "personal_worker_unavailable")
     return tool_result(payload, "RU Saved Messages: " + state, request_id)
+
+
+async def _bridge_call(
+    settings: Settings, name: str, authorization: str,
+    query: SavedRead | SavedSearch | SavedList | SavedGet | SavedMediaRequest | None,
+) -> Any:
+    url = BRIDGE_URL
+    body: dict[str, Any] = {"tool": name}
+    if query is not None:
+        url = BRIDGE_ORIGIN + SAVED_BRIDGE_PATH
+        body["arguments"] = query.model_dump()
+    async with httpx.AsyncClient(
+        timeout=15 if query is not None else 12, follow_redirects=False, trust_env=False
+    ) as client:
+        response = await client.post(
+            url,
+            headers={
+                "Authorization": authorization,
+                BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
+            },
+            json=body,
+        )
+        response.raise_for_status()
+        return response.json()
+
+
+def _history_result(
+    request_id: Any, query: SavedList | SavedGet | SavedMediaRequest, payload: dict[str, Any]
+) -> dict[str, Any]:
+    if not isinstance(query, SavedMediaRequest):
+        history = SavedHistoryResult.model_validate(payload)
+        history.validate_for(query)
+        return tool_result(
+            history.model_dump(mode="json"), f"RU Saved Messages: {len(history.messages)}",
+            request_id,
+        )
+    media = SavedMediaResult.model_validate(payload)
+    data = media.validate_for(query)
+    mime_type = media.attachment.mime_type
+    url = (
+        f"{MCP_RESOURCE.removesuffix('/mcp')}{SAVED_MEDIA_PATH}"
+        f"/{query.message_id}/{query.attachment_ref}"
+    )
+    response = tool_result(
+        media.model_dump(mode="json", exclude={"data"}), "Selected RU Saved Messages attachment",
+        request_id,
+    )
+    audience = {"audience": ["user"]}
+    if data is None:
+        block: dict[str, Any] = {
+            "type": "resource_link", "uri": url, "name": _media_filename(media),
+            "mimeType": mime_type, "size": media.attachment.size, "annotations": audience,
+        }
+    elif mime_type.startswith("audio/"):
+        block = {
+            "type": "audio",
+            "mimeType": mime_type,
+            "data": base64.b64encode(data).decode("ascii"),
+            "annotations": audience,
+        }
+    else:
+        block = {
+            "type": "resource",
+            "resource": {
+                "uri": url, "mimeType": mime_type, "blob": base64.b64encode(data).decode("ascii")
+            },
+            "annotations": audience,
+        }
+    response["result"]["content"].append(block)
+    return response
+
+
+def _media_filename(media: SavedMediaResult) -> str:
+    suffix = {
+        "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a",
+        "audio/wav": "wav", "audio/flac": "flac", "video/mp4": "mp4",
+        "video/webm": "webm", "video/quicktime": "mov",
+    }.get(media.attachment.mime_type, "bin")
+    return f"telegram-saved-{media.message_id}.{suffix}"
+
+
+def _media_range(value: str | None, size: int) -> tuple[int, int]:
+    if value is None:
+        return 0, size - 1
+    match = re.fullmatch(r"bytes=(\d{0,19})-(\d{0,19})", value, re.ASCII)
+    if match is not None:
+        first, last = match.groups()
+        if first:
+            start, end = int(first), min(int(last), size - 1) if last else size - 1
+            if 0 <= start <= end:
+                return start, end
+        elif last and int(last) > 0:
+            return max(size - int(last), 0), size - 1
+    raise HTTPException(416, headers={"Content-Range": f"bytes */{size}"})
+
+
+async def _media_read(
+    settings: Settings, authorization: str, query: SavedMediaRequest
+) -> tuple[SavedMediaResult, bytes | None]:
+    try:
+        payload = await _bridge_call(settings, MEDIA_TOOL, authorization, query)
+        if isinstance(payload, dict):
+            error = payload.get("error")
+            if isinstance(error, str):
+                if error in {"ru_scope_denied", "client_scope_denied", "saved_media_protected"}:
+                    raise HTTPException(403)
+                if error == "saved_media_reference_expired":
+                    raise HTTPException(410)
+                if error in {
+                    "saved_history_message_not_found", "saved_media_unavailable",
+                    "saved_media_reference_invalid",
+                }:
+                    raise HTTPException(404)
+                raise HTTPException(502)
+        result = SavedMediaResult.model_validate(payload)
+        return result, result.validate_for(query)
+    except (httpx.HTTPError, ValueError, CommandRuntimeError) as exc:
+        raise HTTPException(502) from exc
+
+
+async def download_saved_media(
+    settings: Settings, *, message_id: int, attachment_ref: str,
+    authorization: str | None, byte_range: str | None,
+) -> StreamingResponse:
+    if not product_available(settings):
+        raise HTTPException(404)
+    try:
+        principal = await authenticate_mcp_oauth(
+            authorization=authorization, settings=settings, required_scope=SAVED_MEDIA_SCOPE
+        )
+    except McpOAuthError as exc:
+        raise HTTPException(401, headers={"WWW-Authenticate": "Bearer"}) from exc
+    if (
+        not authorization
+        or principal.access_scope.workspace_id != "mark-personal"
+        or TELEGRAM_MARK_RU_ACCOUNT_ID not in principal.access_scope.account_ids
+    ):
+        raise HTTPException(403)
+    try:
+        query = SavedMediaRequest(message_id=message_id, attachment_ref=attachment_ref)
+    except ValidationError as exc:
+        raise HTTPException(404) from exc
+    media, inline = await _media_read(settings, authorization, query)
+    size = media.attachment.size
+    start, end = _media_range(byte_range, size)
+    if inline is not None:
+        first = inline[start:end + 1]
+    else:
+        part = SavedMediaPart(
+            message_id=message_id, attachment_ref=attachment_ref, offset=start,
+            length=min(MEDIA_BLOCK, end - start + 1),
+        )
+        first_media, data = await _media_read(settings, authorization, part)
+        if data is None or first_media.attachment != media.attachment:
+            raise HTTPException(502)
+        first = data
+    first_block = first
+    access = authorization
+
+    async def blocks() -> AsyncIterator[bytes]:
+        yield first_block
+        offset = start + len(first_block)
+        while offset <= end:
+            part = SavedMediaPart(
+                message_id=message_id, attachment_ref=attachment_ref, offset=offset,
+                length=min(MEDIA_BLOCK, end - offset + 1),
+            )
+            current, data = await _media_read(settings, access, part)
+            if data is None or current.attachment != media.attachment:
+                raise RuntimeError("saved media changed during download")
+            yield data
+            offset += len(data)
+
+    disposition = (
+        "attachment" if media.attachment.mime_type == "application/octet-stream" else "inline"
+    )
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": f'{disposition}; filename="{_media_filename(media)}"',
+        "Content-Length": str(end - start + 1),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
+    if byte_range is not None:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(
+        blocks(), status_code=206 if byte_range is not None else 200,
+        media_type=media.attachment.mime_type, headers=headers,
+    )

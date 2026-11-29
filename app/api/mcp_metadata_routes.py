@@ -12,9 +12,15 @@ from app.api.communication_feed_mcp import (
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.mcp_watch_voice_work import TOOL_NAME as WATCH_WORK_TOOL_NAME, work_submit_available
 from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
-from app.api.personal_product_mcp import PRODUCT_SCOPES, RESULT_TOOL, SEND_TOOL, product_available
+from app.api.personal_product_mcp import (
+    PRODUCT_READ_SCOPES,
+    PRODUCT_READ_TOOLS,
+    PRODUCT_SCOPES,
+    RESULT_TOOL,
+    SEND_TOOL,
+    product_available,
+)
 from app.core.config import Settings, get_settings
-from app.personal_telegram.saved_messages_read import READ_INPUTS, SAVED_READ_SCOPE
 
 MCP_TOOL_OUTPUT_SCHEMAS["gate_get_reply_context"] = FEED_REPLY_CONTEXT_OUTPUT_SCHEMA
 
@@ -100,11 +106,11 @@ async def mcp_metadata(
             "current_read_only_scopes": MCP_READ_ONLY_SCOPES + (
                 ["gate:personal:jobs:read"]
                 if settings.gate_personal_command_tools_enabled or product_available(settings) else []
-            ) + ([SAVED_READ_SCOPE] if product_available(settings) else []),
+            ) + (PRODUCT_READ_SCOPES if product_available(settings) else []),
         },
         "tools": {
             "read_only": [
-                *([RESULT_TOOL, *READ_INPUTS] if product_available(settings) else []),
+                *([RESULT_TOOL, *PRODUCT_READ_TOOLS] if product_available(settings) else []),
                 "gate_get_status",
                 "gate_list_unanswered",
                 "gate_get_reply_context",
@@ -151,7 +157,7 @@ def _mcp_metadata(*, settings: Settings) -> JsonObject:
         "auth_enforced": settings.gate_mcp_enabled,
         "auth_status": _auth_status(settings),
         "read_only_tools": [
-            *([RESULT_TOOL, *READ_INPUTS] if product_available(settings) else []),
+            *([RESULT_TOOL, *PRODUCT_READ_TOOLS] if product_available(settings) else []),
             "gate_get_status",
             "gate_list_unanswered",
             "gate_get_reply_context",

@@ -8,7 +8,7 @@ import httpx
 import json
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy import (
     select,
     union_all,
@@ -37,7 +37,13 @@ from app.api.mcp_results import jsonrpc_result as _jsonrpc_result
 from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
-from app.api.personal_product_mcp import PRODUCT_SCOPES, product_call, product_tools
+from app.api.personal_product_mcp import (
+    PRODUCT_SCOPES,
+    SAVED_MEDIA_PATH,
+    download_saved_media,
+    product_call,
+    product_tools,
+)
 from app.api.personal_command_mcp import (
     PERSONAL_COMMAND_SCOPES,
     personal_command_call,
@@ -205,6 +211,22 @@ _MAX_MCP_BODY_BYTES = 34 * 1024 * 1024
 
 async def _read_mcp_request(request: Request) -> JsonObject:
     return await read_mcp_payload(request, limit=_MAX_MCP_BODY_BYTES)
+
+
+@router.get(SAVED_MEDIA_PATH + "/{message_id}/{attachment_ref}", include_in_schema=False)
+async def mcp_saved_media_download(
+    message_id: int,
+    attachment_ref: str,
+    request: Request,
+    settings: Settings = settings_dependency,
+) -> Response:
+    return await download_saved_media(
+        settings,
+        message_id=message_id,
+        attachment_ref=attachment_ref,
+        authorization=request.headers.get("Authorization"),
+        byte_range=request.headers.get("Range"),
+    )
 
 
 @router.post("/mcp")
