@@ -123,3 +123,6 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["app*"]
 exclude = ["tests*", "alembic*", "docs*"]
+
+[tool.setuptools.package-data]
+"app.api" = ["saved_media_viewer.html"]
