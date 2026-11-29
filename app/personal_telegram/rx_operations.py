@@ -1,0 +1,337 @@
+"""Durable confirmation and receipts for the RX route, on the existing RU journal."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import mimetypes
+import re
+from datetime import timedelta
+from pathlib import PurePosixPath
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import select
+
+from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
+from app.personal_telegram.command_store import (
+    RuntimeBindingRow,
+    RuntimeOperationRow,
+    SqlCommandStore,
+    _utc,
+)
+from app.personal_telegram.rx_contract import MAX_UPLOAD, RX, RxSend
+from app.personal_telegram.rx_telegram import Upload
+
+_CAPABILITY = "rx_acceptance"
+_PEER_KEY = "fixed:erexobot"
+_LIMIT = {"ru_to_rx": 50, "rx_to_ru": 80}
+_TICKET_TTL = 1800
+
+
+def canonical(value: Any) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+class RxTokens:
+    def __init__(self, key: bytes, bot_id: int, client_namespace: str):
+        self.cipher = Fernet(base64.urlsafe_b64encode(key))
+        self.audience = f"{bot_id}:{client_namespace}"
+
+    def encode(self, payload: dict[str, Any]) -> str:
+        return self.cipher.encrypt(canonical([self.audience, payload])).decode()
+
+    def decode(self, token: str) -> dict[str, Any]:
+        try:
+            decoded_aud, payload = json.loads(self.cipher.decrypt(token.encode(), ttl=_TICKET_TTL))
+            if decoded_aud != self.audience or not isinstance(payload, dict):
+                raise ValueError
+            return payload
+        except (InvalidToken, TypeError, ValueError):
+            raise CommandRuntimeError("rx_reference_invalid_or_expired") from None
+
+
+async def download_work_files(query: RxSend, admitted_host: str) -> list[Upload]:
+    if not query.files:
+        return []
+    if not admitted_host:
+        raise CommandRuntimeError("rx_work_file_host_unconfigured")
+    files = []
+    total = 0
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as http:
+        for item in query.files:
+            url = urlsplit(item.download_url)
+            if (
+                url.scheme != "https"
+                or url.netloc != admitted_host
+                or not url.path
+                or url.fragment
+                or not url.query
+            ):
+                raise CommandRuntimeError("rx_untrusted_work_file")
+            data = bytearray()
+            async with http.stream("GET", item.download_url) as response:
+                if response.status_code != 200:
+                    raise CommandRuntimeError("rx_work_file_unavailable")
+                mime = (
+                    (item.mime_type or response.headers.get("Content-Type", ""))
+                    .split(";")[0]
+                    .lower()
+                )
+                if not re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", mime):
+                    mime = "application/octet-stream"
+                async for part in response.aiter_bytes(64 * 1024):
+                    total += len(part)
+                    if total > MAX_UPLOAD:
+                        raise CommandRuntimeError("rx_work_file_size_limit")
+                    data.extend(part)
+            if not data:
+                raise CommandRuntimeError("rx_work_file_empty")
+            ext = mimetypes.guess_extension(mime) or ".bin"
+            filename = PurePosixPath((item.file_name or f"work{ext}").replace("\\", "/")).name
+            if not filename or re.search(r"[\x00-\x1f\x7f]", filename):
+                raise CommandRuntimeError("rx_work_file_name_invalid")
+            files.append(Upload(filename, mime, hashlib.sha256(data).hexdigest(), bytes(data)))
+    return files
+
+
+def request_digest(query: RxSend) -> str:
+    return hashlib.sha256(
+        canonical(
+            {
+                "direction": query.direction,
+                "payload": query.payload.model_dump(mode="json"),
+                "files": [item.model_dump(exclude={"download_url"}) for item in query.files],
+            }
+        )
+    ).hexdigest()
+
+
+def digest(query: RxSend, files: list[Upload]) -> str:
+    return hashlib.sha256(
+        canonical(
+            {
+                "direction": query.direction,
+                "payload": query.payload.model_dump(mode="json"),
+                "files": [item.public() for item in files],
+            }
+        )
+    ).hexdigest()
+
+
+class RxOperations:
+    def __init__(
+        self, store: SqlCommandStore, tokens: RxTokens, signing_key: bytes, namespace: str
+    ):
+        self.store = store
+        self.tokens = tokens
+        self.signing_key = signing_key
+        self.namespace = namespace
+
+    def preview(
+        self, query: RxSend, files: list[Upload], button: dict[str, str] | None
+    ) -> dict[str, Any]:
+        operation = uuid4()
+        token = self.tokens.encode(
+            {
+                "purpose": "approval",
+                "operation": operation.hex,
+                "digest": digest(query, files),
+                "request_digest": request_digest(query),
+                "button": button,
+            }
+        )
+        return {
+            "operation_id": "rx_" + operation.hex,
+            "approval": token,
+            "state": "prepared",
+            "from": "RU" if query.direction == "ru_to_rx" else RX,
+            "to": RX if query.direction == "ru_to_rx" else "RU",
+            "payload": query.payload.model_dump(mode="json", exclude_defaults=True),
+            "files": [file.public() for file in files],
+            "button": button,
+        }
+
+    def validate(
+        self, approval: str, query: RxSend, files: list[Upload]
+    ) -> tuple[UUID, dict[str, Any]]:
+        token = self.tokens.decode(approval)
+        if token.get("purpose") != "approval" or token.get("digest") != digest(query, files):
+            raise CommandRuntimeError("rx_approval_payload_changed")
+        return UUID(hex=token["operation"]), token
+
+    def random_ids(self, operation: UUID, count: int) -> list[int]:
+        return [
+            int.from_bytes(
+                hmac.digest(self.signing_key, operation.bytes + bytes([i]), "sha256")[:8],
+                "little",
+                signed=True,
+            )
+            or 1
+            for i in range(count)
+        ]
+
+    def scope_query(self) -> Any:
+        return select(RuntimeOperationRow).where(
+            RuntimeOperationRow.binding_id == self.store.scope.binding_id,
+            RuntimeOperationRow.owner_subject == self.store.scope.owner_subject,
+            RuntimeOperationRow.client_namespace == self.namespace,
+            RuntimeOperationRow.capability == _CAPABILITY,
+            RuntimeOperationRow.peer_key == _PEER_KEY,
+        )
+
+    def meta(self, row: RuntimeOperationRow) -> dict[str, Any]:
+        return self.store._cipher.unseal(self.store.scope, row.id, row.payload_ciphertext)
+
+    def receipt(self, row: RuntimeOperationRow) -> dict[str, Any]:
+        return {
+            "operation_id": "rx_" + row.id.hex,
+            "state": row.state,
+            "error": row.error_code,
+            **self.meta(row)["receipt"],
+        }
+
+    async def get(self, operation: UUID) -> dict[str, Any]:
+        async with self.store.sessions() as db:
+            row = await db.scalar(self.scope_query().where(RuntimeOperationRow.id == operation))
+            if row is None:
+                raise CommandRuntimeError("rx_operation_not_found")
+            if row.state != "running" or _utc(row.available_at) > utc_now():
+                return self.receipt(row)
+        return await self.finish(operation, state="unknown", code="rx_delivery_unknown")
+
+    async def rich_reply_id(self, ru_message_id: int) -> int:
+        async with self.store.sessions() as db:
+            rows = (
+                await db.scalars(self.scope_query().where(RuntimeOperationRow.state == "succeeded"))
+            ).all()
+            for row in rows:
+                receipt = self.meta(row)["receipt"]
+                for ru_id, bot_id in zip(
+                    receipt["telegram_message_ids"],
+                    receipt.get("bot_api_message_ids", []),
+                    strict=False,
+                ):
+                    if ru_id == ru_message_id:
+                        return int(bot_id)
+        raise CommandRuntimeError("rx_reply_id_unmapped")
+
+    async def reserve(
+        self,
+        operation: UUID,
+        fingerprint: str,
+        direction: str,
+        count: int,
+        kind: str,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        now = utc_now()
+        async with self.store.sessions.begin() as db:
+            binding = await db.scalar(
+                select(RuntimeBindingRow)
+                .where(RuntimeBindingRow.id == self.store.scope.binding_id)
+                .with_for_update()
+            )
+            if binding is None or binding.custody_state != "prepared":
+                raise CommandRuntimeError("ru_binding_not_found")
+            rows = (await db.scalars(self.scope_query())).all()
+            existing = next((row for row in rows if row.id == operation), None)
+            if existing and (
+                existing.error_code != "rx_rate_limited" or _utc(existing.available_at) > now
+            ):
+                return self.receipt(existing)
+            if rows and min(_utc(row.created_at) for row in rows) + timedelta(days=1) <= now:
+                raise CommandRuntimeError("rx_acceptance_expired")
+            if any(row.state in {"running", "unknown"} for row in rows):
+                raise CommandRuntimeError("rx_delivery_reconciliation_required")
+            future_pauses = [
+                r for r in rows if r.error_code == "rx_rate_limited" and _utc(r.available_at) > now
+            ]
+            if future_pauses:
+                raise CommandRuntimeError("rx_rate_limited")
+            used = sum(
+                self.meta(row)["count"]
+                for row in rows
+                if self.meta(row)["direction"] == direction and row.error_code != "rx_rate_limited"
+            )
+            if used + count > _LIMIT[direction]:
+                raise CommandRuntimeError("rx_acceptance_limit")
+            if existing is not None:
+                existing.state = "running"
+                existing.error_code = None
+                existing.available_at = now + timedelta(seconds=45)
+                if context is not None:
+                    meta = self.meta(existing)
+                    meta["receipt"]["verification"] = context
+                    existing.payload_ciphertext = self.store._cipher.seal(
+                        self.store.scope,
+                        operation,
+                        meta,
+                    )
+                return None
+            metadata = {
+                "count": count,
+                "direction": direction,
+                "receipt": {
+                    "direction": direction,
+                    "kind": kind,
+                    "telegram_message_ids": [],
+                    "verification": context,
+                },
+            }
+            db.add(
+                RuntimeOperationRow(
+                    id=operation,
+                    binding_id=binding.id,
+                    owner_subject=binding.owner_subject,
+                    client_namespace=self.namespace,
+                    request_key="rx_" + operation.hex,
+                    fingerprint=fingerprint,
+                    capability=_CAPABILITY,
+                    peer_key=_PEER_KEY,
+                    payload_ciphertext=self.store._cipher.seal(
+                        self.store.scope, operation, metadata
+                    ),
+                    delegation_id=operation,
+                    expires_at=now + timedelta(days=1),
+                    created_at=now,
+                    available_at=now + timedelta(seconds=45),
+                    state="running",
+                )
+            )
+        return None
+
+    async def finish(
+        self,
+        operation: UUID,
+        *,
+        state: str,
+        code: str | None = None,
+        details: dict[str, Any] | None = None,
+        retry_after: int | None = None,
+    ) -> dict[str, Any]:
+        async with self.store.sessions.begin() as db:
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if row is None:
+                raise CommandRuntimeError("rx_operation_not_found")
+            if row.state not in {"running", "unknown"}:
+                return self.receipt(row)
+            meta = self.meta(row)
+            if details is not None:
+                meta["receipt"].update(details)
+            if retry_after is not None:
+                row.available_at = utc_now() + timedelta(seconds=retry_after)
+                meta["receipt"]["retry_at"] = _utc(row.available_at).isoformat()
+            row.state = state
+            row.error_code = code
+            row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, meta)
+            return self.receipt(row)

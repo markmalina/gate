@@ -14,6 +14,7 @@ from app.application.personal_telegram_transport import ProviderOutcome, Provide
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import LeaseToken, SqlCommandStore
 from app.personal_telegram.local_runtime import _confirmed_message_id
+from app.personal_telegram.rx_telegram import Decode, Encode, TelegramRx
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesDispatcher
 from app.personal_telegram.saved_messages_history import (
     SavedHistoryOutput,
@@ -168,6 +169,9 @@ class TelethonRuntimeClient:
         finally:
             await chunks.close()
 
+    def rx(self, *, owner_id: int, bot_id: int, encode: Encode, decode: Decode) -> TelegramRx:
+        return TelegramRx(self._client, owner_id, bot_id, encode, decode)
+
     async def disconnect(self) -> None:
         await self._client.disconnect()
 
@@ -298,7 +302,32 @@ class RuCloudWorker:
             lambda client: client.read_history(query, owner_id=self.expected_owner, key=key)
         )
 
-    async def _run_read[T](self, operation: Callable[[RuntimeClient], Awaitable[T]]) -> T:
+    async def rx_once[T](
+        self, function: Callable[[TelegramRx], Awaitable[T]], *, bot_id: int,
+        encode: Encode, decode: Decode,
+    ) -> T:
+        from telethon.errors import RPCError  # type: ignore[import-untyped]
+
+        async def call(client: RuntimeClient) -> T:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("rx_worker_unavailable")
+            telegram = client.rx(
+                owner_id=self.expected_owner, bot_id=bot_id, encode=encode, decode=decode,
+            )
+            try:
+                await telegram.resolve()
+            except RPCError as error:
+                if error.message == "USERNAME_NOT_OCCUPIED":
+                    raise CommandRuntimeError("rx_peer_mismatch") from None
+                raise
+            return await function(telegram)
+
+        return await self._run_read(call, passthrough=(RPCError,))
+
+    async def _run_read[T](
+        self, operation: Callable[[RuntimeClient], Awaitable[T]],
+        *, passthrough: tuple[type[Exception], ...] = (),
+    ) -> T:
         if not self.enabled or self.saved_messages is not None:
             raise CommandRuntimeError("saved_messages_read_disabled")
         token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
@@ -315,7 +344,9 @@ class RuCloudWorker:
                 return result
         except CommandRuntimeError:
             raise
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, passthrough):
+                raise
             raise CommandRuntimeError("saved_messages_read_unavailable") from None
         finally:
             if not await self._disconnect_and_release(client, token):

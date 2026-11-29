@@ -20,6 +20,17 @@ from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.rx_contract import (
+    RX_BRIDGE_PATH,
+    RX_CHUNK,
+    RX_EXECUTE,
+    RX_HISTORY,
+    RX_INPUTS,
+    RX_OPEN,
+    RX_PREPARE,
+    RX_RESULT,
+    RxInput,
+)
 from app.personal_telegram.saved_messages_history import (
     GET_TOOL,
     HISTORY_INPUTS,
@@ -53,6 +64,7 @@ BRIDGE_HEADER = "X-Gate-Personal-Bridge"
 MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
 SAVED_MEDIA_PATH = "/mcp/personal/saved-media"
 SAVED_MEDIA_UI_URI = "ui://gate-m/saved-media.html"
+RX_MEDIA_UI_URI = "ui://gate-m/rx-media.html"
 SAVED_MEDIA_UI_MIME = "text/html;profile=mcp-app"
 SAVED_MEDIA_CHUNK_TOOL = "gate_saved_media_view_chunk"
 PRODUCT_OWNER_SCOPE = "gate:personal:owner"
@@ -178,19 +190,76 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     })
+    tools.extend(rx_tools())
     return tools
 
 
-def saved_media_ui() -> dict[str, str]:
+def rx_tools() -> list[dict[str, Any]]:
+    descriptions = {
+        RX_HISTORY: (
+            "Read the personal RU dialog with @ErexoBot. Set message_id for an exact message, "
+            "search for matches, cursor for the next page, or after_id to check for a reply. "
+            "To check for a changed message, set message_id and edited_after (epoch seconds)."
+        ),
+        RX_OPEN: "Open or download the selected original from the RU dialog with @ErexoBot.",
+        RX_CHUNK: "Read an original-file block for the selected RX file viewer.",
+        RX_PREPARE: (
+            "Prepare a message between the owner's RU account and @ErexoBot or a visible RX "
+            "button press. Present the draft to the owner and obtain approval before executing."
+        ),
+        RX_EXECUTE: (
+            "Execute the unchanged RX draft approved by the owner. Use the approval from "
+            "prepare and the identical payload and files. Reuse the same approval on a retry."
+        ),
+        RX_RESULT: "Read the durable receipt for an RX operation. This tool does not send.",
+    }
+    tools: list[dict[str, Any]] = []
+    for name, model in RX_INPUTS.items():
+        metadata: dict[str, Any] = {}
+        if name in {RX_PREPARE, RX_EXECUTE}:
+            metadata["openai/fileParams"] = ["files"]
+        if name == RX_OPEN:
+            metadata["ui"] = {"resourceUri": RX_MEDIA_UI_URI}
+        if name == RX_CHUNK:
+            metadata["ui"] = {"visibility": ["app"]}
+        schema = model.model_json_schema()
+        if name in {RX_PREPARE, RX_EXECUTE}:
+            # Optional Apps SDK metadata fields are omitted instead of being null.
+            fields = schema["$defs"]["WorkFile"]["properties"]
+            for field in ("file_name", "mime_type"):
+                fields[field] = {"type": "string"}
+        tools.append({
+            "name": name, "description": descriptions[name],
+            "inputSchema": schema,
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": name != RX_EXECUTE, "destructiveHint": False,
+                "idempotentHint": name != RX_PREPARE,
+                "openWorldHint": name in {RX_EXECUTE, RX_PREPARE},
+            },
+            "_meta": metadata,
+        })
+    return tools
+
+
+def saved_media_ui(rx: bool = False) -> dict[str, str]:
     return {
-        "uri": SAVED_MEDIA_UI_URI,
-        "name": "RU Saved Messages media player",
+        "uri": RX_MEDIA_UI_URI if rx else SAVED_MEDIA_UI_URI,
+        "name": "RX original file" if rx else "RU Saved Messages media player",
         "mimeType": SAVED_MEDIA_UI_MIME,
     }
 
 
-def saved_media_html() -> str:
-    return Path(__file__).with_name("saved_media_viewer.html").read_text(encoding="utf-8")
+def saved_media_html(rx: bool = False) -> str:
+    html = Path(__file__).with_name("saved_media_viewer.html").read_text(encoding="utf-8")
+    if rx:
+        return (
+            html.replace(SAVED_MEDIA_CHUNK_TOOL, RX_CHUNK)
+            .replace("offset, length}", "offset}")
+            .replace("const rxMode = false", "const rxMode = true")
+            .replace("RU Saved Messages media", "RX original file")
+        )
+    return html
 
 
 def _failure(request_id: Any, code: str) -> dict[str, Any]:
@@ -536,3 +605,59 @@ async def download_saved_media(
         blocks(), status_code=206 if byte_range is not None else 200,
         media_type=media.attachment.mime_type, headers=headers,
     )
+
+
+async def rx_product_call(
+    settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
+) -> dict[str, Any]:
+    if not product_available(settings):
+        return _failure(request_id, "personal_product_disabled")
+    try:
+        query: RxInput = RX_INPUTS[name].model_validate(arguments)
+    except ValidationError:
+        return _failure(request_id, "invalid_arguments")
+    try:
+        principal = await authenticate_mcp_oauth(
+            authorization=authorization, settings=settings, required_scope=PRODUCT_OWNER_SCOPE,
+        )
+    except McpOAuthError as exc:
+        return personal_oauth_error(request_id, exc.error, PRODUCT_OWNER_SCOPE, settings)
+    if (
+        not authorization
+        or principal.access_scope.workspace_id != "mark-personal"
+        or TELEGRAM_MARK_RU_ACCOUNT_ID not in principal.access_scope.account_ids
+    ):
+        return _failure(request_id, "ru_scope_denied")
+    try:
+        async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
+            response = await client.post(
+                BRIDGE_ORIGIN + RX_BRIDGE_PATH,
+                headers={
+                    "Authorization": authorization,
+                    BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
+                },
+                json={"tool": name, "arguments": query.model_dump(mode="json")},
+            )
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        return _failure(request_id, "rx_worker_unavailable")
+    if not isinstance(payload, dict):
+        return _failure(request_id, "rx_worker_unavailable")
+    if set(payload) == {"error"}:
+        code = payload["error"]
+        if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
+            code = "rx_worker_unavailable"
+        return _failure(request_id, code)
+    if name == RX_CHUNK:
+        data = payload.pop("base64", None)
+        if not isinstance(data, str):
+            return _failure(request_id, "rx_attachment_unavailable")
+        result = tool_result(payload, "Original RX file block", request_id)
+        result["result"]["_meta"] = {"base64": data}
+        return result
+    payload.pop("verification", None)
+    result = tool_result(payload, f"RU ↔ RX: {payload.get('state', 'ok')}", request_id)
+    if name == RX_OPEN:
+        result["result"]["_meta"] = {"media": payload}
+    return result

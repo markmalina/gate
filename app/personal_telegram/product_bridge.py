@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import logging
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from pydantic import Field, SecretStr, ValidationError, model_validator
@@ -42,6 +44,10 @@ from app.personal_telegram.command_store import (
     _operation_permit,
     _utc,
 )
+from app.personal_telegram.rx_bridge import RxBridge, safe_code
+from app.personal_telegram.rx_contract import RX_BRIDGE_PATH, RX_INPUTS
+from app.personal_telegram.rx_operations import RxOperations, RxTokens
+from app.personal_telegram.rx_telegram import TelegramRx
 from app.personal_telegram.s2_session_vault import require_s2_mount
 from app.personal_telegram.s3_stage import (
     S3StageJournal,
@@ -87,6 +93,11 @@ class ProductSettings(S3StageSettings):
         default=None, min_length=1, max_length=256, pattern=r"^\S+$"
     )
 
+    rx_bot_id: int | None = Field(default=None, gt=0, lt=2**63)
+    rx_file_host: str = ""
+    rx_operator_url: str = ""
+    rx_operator_token: SecretStr = SecretStr("")
+
     @model_validator(mode="after")
     def validate_product(self) -> ProductSettings:
         if (
@@ -96,6 +107,20 @@ class ProductSettings(S3StageSettings):
             or not self.approval_ready
         ):
             raise ValueError("An exact Gate M product binding and approval are required")
+        if self.rx_file_host and not re.fullmatch(
+            r"[a-z0-9.-]+(?:\.blob\.core\.windows\.net|\.oaiusercontent\.com|\.aws\.s3\.amazonaws\.com)",
+            self.rx_file_host,
+        ):
+            raise ValueError("An exact file host is required for RX")
+        token = self.rx_operator_token.get_secret_value()
+        if self.rx_operator_url or token:
+            url = urlsplit(self.rx_operator_url)
+            if (
+                url.scheme != "https"
+                or not re.fullmatch(r"[a-z0-9-]+\.up\.railway\.app", url.netloc)
+                or url.path or url.query or url.fragment or not valid_bridge_token(token)
+            ):
+                raise ValueError("An exact Rich operator bridge and credential are required")
         return self
 
     def key(self, purpose: str) -> bytes:
@@ -428,3 +453,61 @@ async def bridge(request: Request) -> dict[str, Any]:
         OSError, PersonalTelegramTransportError, SQLAlchemyError, TimeoutError, ValidationError
     ):
         return {"error": "personal_worker_unavailable"}
+
+
+@router.post(RX_BRIDGE_PATH, include_in_schema=False)
+async def rx_bridge(request: Request) -> dict[str, Any]:
+    state = getattr(request.app.state, "personal_product", None)
+    if not isinstance(state, ProductRuntime):
+        raise HTTPException(404)
+    journal, config = state.journal, state.config
+    provided = request.headers.get(BRIDGE_HEADER, "")
+    if not valid_bridge_token(provided) or not hmac.compare_digest(
+        provided, config.bridge_token.get_secret_value()
+    ):
+        raise HTTPException(403)
+    payload = await read_mcp_payload(request, limit=72 * 1024)
+    name = payload.get("tool")
+    if not isinstance(name, str) or name not in RX_INPUTS or set(payload) != {"tool", "arguments"}:
+        raise HTTPException(422)
+    try:
+        query = RX_INPUTS[name].model_validate(payload["arguments"])
+    except ValidationError:
+        raise HTTPException(422) from None
+    try:
+        from telethon.errors import RPCError  # type: ignore[import-untyped]
+
+        async with asyncio.timeout(25):
+            principal = await authenticate_mcp_oauth(
+                authorization=request.headers.get("Authorization"),
+                settings=config.oauth_settings(),
+                required_scope=PRODUCT_OWNER_SCOPE,
+            )
+            if config.oauth_owner_subject is not None:
+                if principal.subject != config.oauth_owner_subject:
+                    raise CommandRuntimeError("ru_scope_denied")
+                principal = replace(principal, subject=journal.scope.owner_subject)
+            journal.for_client(principal)
+            namespace = journal.store._principal(principal, PRODUCT_OWNER_SCOPE)
+            await journal.check_binding()
+            if config.rx_bot_id is None:
+                raise CommandRuntimeError("rx_peer_not_configured")
+            tokens = RxTokens(
+                base64.urlsafe_b64decode(config.key("rx-tickets")), config.rx_bot_id, namespace,
+            )
+            operations = RxOperations(journal.store, tokens, config.key("rx-random"), namespace)
+            worker = journal._read_worker(config, state.environment)
+
+            async def with_telegram[T](action: Callable[[TelegramRx], Awaitable[T]]) -> T:
+                assert config.rx_bot_id is not None
+                return await worker.rx_once(
+                    action, bot_id=config.rx_bot_id, encode=tokens.encode, decode=tokens.decode,
+                )
+
+            return await RxBridge(config, operations, with_telegram).call(name, query)
+    except McpOAuthError:
+        return {"error": "ru_scope_denied"}
+    except CommandRuntimeError as exc:
+        return {"error": safe_code(exc)}
+    except (OSError, SQLAlchemyError, TimeoutError, RPCError, ValueError):
+        return {"error": "rx_worker_unavailable"}
