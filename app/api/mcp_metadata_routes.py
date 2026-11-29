@@ -14,6 +14,7 @@ from app.api.mcp_watch_voice_work import TOOL_NAME as WATCH_WORK_TOOL_NAME, work
 from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
 from app.api.personal_product_mcp import PRODUCT_SCOPES, RESULT_TOOL, SEND_TOOL, product_available
 from app.core.config import Settings, get_settings
+from app.personal_telegram.saved_messages_read import READ_INPUTS, SAVED_READ_SCOPE
 
 MCP_TOOL_OUTPUT_SCHEMAS["gate_get_reply_context"] = FEED_REPLY_CONTEXT_OUTPUT_SCHEMA
 
@@ -99,11 +100,11 @@ async def mcp_metadata(
             "current_read_only_scopes": MCP_READ_ONLY_SCOPES + (
                 ["gate:personal:jobs:read"]
                 if settings.gate_personal_command_tools_enabled or product_available(settings) else []
-            ),
+            ) + ([SAVED_READ_SCOPE] if product_available(settings) else []),
         },
         "tools": {
             "read_only": [
-                *([RESULT_TOOL] if product_available(settings) else []),
+                *([RESULT_TOOL, *READ_INPUTS] if product_available(settings) else []),
                 "gate_get_status",
                 "gate_list_unanswered",
                 "gate_get_reply_context",
@@ -150,7 +151,7 @@ def _mcp_metadata(*, settings: Settings) -> JsonObject:
         "auth_enforced": settings.gate_mcp_enabled,
         "auth_status": _auth_status(settings),
         "read_only_tools": [
-            *([RESULT_TOOL] if product_available(settings) else []),
+            *([RESULT_TOOL, *READ_INPUTS] if product_available(settings) else []),
             "gate_get_status",
             "gate_list_unanswered",
             "gate_get_reply_context",
@@ -188,11 +189,9 @@ def _mcp_metadata(*, settings: Settings) -> JsonObject:
 
 def _resource_scopes(settings: Settings) -> list[str]:
     personal = list(dict.fromkeys(PERSONAL_COMMAND_SCOPES.values()))
-    if settings.gate_personal_command_tools_enabled:
-        return MCP_RESOURCE_SCOPES + personal
-    if product_available(settings):
-        return MCP_RESOURCE_SCOPES + list(PRODUCT_SCOPES.values())
-    return list(MCP_RESOURCE_SCOPES)
+    stage_scopes = personal if settings.gate_personal_command_tools_enabled else []
+    product_scopes = list(PRODUCT_SCOPES.values()) if product_available(settings) else []
+    return list(dict.fromkeys(MCP_RESOURCE_SCOPES + stage_scopes + product_scopes))
 
 
 def _personal_commands(settings: Settings) -> JsonObject:

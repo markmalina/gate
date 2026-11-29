@@ -24,6 +24,7 @@ from app.api.personal_product_mcp import (
     BRIDGE_PATH,
     MCP_RESOURCE,
     PRODUCT_SCOPES,
+    SAVED_BRIDGE_PATH,
     SEND_TOOL,
     valid_bridge_token,
 )
@@ -31,7 +32,7 @@ from app.application.personal_telegram_transport import PersonalTelegramTranspor
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.core.mcp_security import Principal
 from app.infrastructure.database import database_runtime_lifespan
-from app.personal_telegram.cloud_worker import RuCloudWorker, WorkerExit
+from app.personal_telegram.cloud_worker import RuCloudWorker, TelethonRuntimeClient, WorkerExit
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_service import _result
 from app.personal_telegram.command_store import (
@@ -41,8 +42,20 @@ from app.personal_telegram.command_store import (
     _utc,
 )
 from app.personal_telegram.s2_session_vault import require_s2_mount
-from app.personal_telegram.s3_stage import S3StageJournal, S3StageSettings, run_stage
+from app.personal_telegram.s3_stage import (
+    S3StageJournal,
+    S3StageSettings,
+    enrolled_runtime,
+    run_stage,
+)
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesApproval
+from app.personal_telegram.saved_messages_read import (
+    READ_INPUTS,
+    SAVED_READ_SCOPE,
+    SavedRead,
+    SavedReadResult,
+    SavedSearch,
+)
 
 router = APIRouter()
 LOG = logging.getLogger(__name__)
@@ -148,6 +161,29 @@ class ProductJournal(S3StageJournal):
                 and _utc(expires) > utc_now()
             )
 
+    async def read_saved(
+        self,
+        principal: Principal,
+        query: SavedSearch | SavedRead,
+        config: ProductSettings,
+        environment: Mapping[str, str],
+    ) -> SavedReadResult:
+        self.for_client(principal)
+        self._principal(principal, SAVED_READ_SCOPE)
+        await self.check_binding()
+        runtime, application = enrolled_runtime(self, config, environment)
+        worker = RuCloudWorker(
+            store=self.store,
+            cipher=runtime.cipher(),
+            session_generation=1,
+            expected_provider_user_id=runtime.expected_provider_owner,
+            client_factory=lambda session: TelethonRuntimeClient(session, application),
+            enabled=True,
+            startup_timeout=7,
+            disconnect_timeout=3,
+        )
+        return await worker.read_once(query)
+
 
 async def serve_queue(
     journal: ProductJournal,
@@ -238,6 +274,7 @@ class ProductRuntime:
     journal: ProductJournal
     config: ProductSettings
     wake: asyncio.Event
+    environment: Mapping[str, str]
 
 
 def load_product_settings(environment: Mapping[str, str]) -> ProductSettings:
@@ -267,7 +304,7 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
             await journal.check_binding()
         stop = asyncio.Event()
         wake = asyncio.Event()
-        app.state.personal_product = ProductRuntime(journal, config, wake)
+        app.state.personal_product = ProductRuntime(journal, config, wake, environment)
         task = asyncio.create_task(serve_queue(journal, config, environment, stop, wake))
         try:
             yield
@@ -282,6 +319,7 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
 
 
 @router.post(BRIDGE_PATH, include_in_schema=False)
+@router.post(SAVED_BRIDGE_PATH, include_in_schema=False)
 async def bridge(request: Request) -> dict[str, Any]:
     state = getattr(request.app.state, "personal_product", None)
     if not isinstance(state, ProductRuntime):
@@ -291,12 +329,27 @@ async def bridge(request: Request) -> dict[str, Any]:
     expected = config.bridge_token.get_secret_value()
     if not valid_bridge_token(provided) or not hmac.compare_digest(provided, expected):
         raise HTTPException(403)
-    payload = await read_mcp_payload(request, limit=512)
+    saved_read = request.url.path == SAVED_BRIDGE_PATH
+    payload = await read_mcp_payload(request, limit=2048 if saved_read else 512)
     name = payload.get("tool")
-    if set(payload) != {"tool"} or not isinstance(name, str) or name not in PRODUCT_SCOPES:
+    if (
+        not isinstance(name, str)
+        or name not in PRODUCT_SCOPES
+        or saved_read != (name in READ_INPUTS)
+    ):
+        raise HTTPException(422)
+    query = None
+    if saved_read:
+        if set(payload) != {"tool", "arguments"}:
+            raise HTTPException(422)
+        try:
+            query = READ_INPUTS[name].model_validate(payload["arguments"])
+        except ValidationError:
+            raise HTTPException(422) from None
+    elif set(payload) != {"tool"}:
         raise HTTPException(422)
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(13 if saved_read else 10):
             principal = await authenticate_mcp_oauth(
                 authorization=request.headers.get("Authorization"),
                 settings=config.oauth_settings(),
@@ -307,6 +360,9 @@ async def bridge(request: Request) -> dict[str, Any]:
                     raise CommandRuntimeError("ru_scope_denied")
                 # Use the existing vault and journal identity after admitting the signed subject.
                 principal = replace(principal, subject=journal.scope.owner_subject)
+            if query is not None:
+                saved = await journal.read_saved(principal, query, config, state.environment)
+                return saved.model_dump(mode="json")
             result = await journal.request(principal, send=name == SEND_TOOL)
             if name == SEND_TOOL:
                 wake.set()
@@ -317,5 +373,7 @@ async def bridge(request: Request) -> dict[str, Any]:
     except CommandRuntimeError as exc:
         code = str(exc)
         return {"error": code if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code) else "ru_scope_denied"}
-    except (OSError, SQLAlchemyError, TimeoutError):
+    except (
+        OSError, PersonalTelegramTransportError, SQLAlchemyError, TimeoutError, ValidationError
+    ):
         return {"error": "personal_worker_unavailable"}
