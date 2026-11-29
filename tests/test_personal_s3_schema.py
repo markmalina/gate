@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -82,6 +83,30 @@ async def test_release_cannot_upgrade_with_explicit_migration_settings(monkeypat
     with pytest.raises(CommandRuntimeError, match="s3_schema_upgrade_not_enabled"):
         await s3_schema.run_schema("upgrade", environment, expected_head=BASE)
     db.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("expires_at", "error"),
+    [
+        ("2026-11-29T10:05:00Z", "s3_source_release_has_active_grant"),
+        ("2026-11-29T10:00:00", "s3_source_release_grant_expiry_invalid"),
+        ("", "s3_source_release_grant_expiry_invalid"),
+        ("2026-11-29T09:59:59Z", None),
+    ],
+)
+def test_release_does_not_change_revision_under_an_active_grant(
+    monkeypatch, release_env, expires_at, error
+):
+    monkeypatch.setattr(release_source, "utc_now", lambda: datetime(2026, 11, 29, 10, tzinfo=UTC))
+    environment = release_env | {
+        "GATE_PERSONAL_PRODUCT_ENABLED": "true",
+        "GATE_PERSONAL_PRODUCT_GRANT_EXPIRES_AT": expires_at,
+    }
+    if error is not None:
+        with pytest.raises(CommandRuntimeError, match=error):
+            release_source.product_release_revision(environment)
+    else:
+        assert release_source.product_release_revision(environment) == SOURCE
 
 
 @pytest.mark.anyio

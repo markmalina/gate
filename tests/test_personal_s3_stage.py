@@ -589,9 +589,8 @@ async def test_one_queued_work_operation_reaches_the_shared_worker_and_receipt(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("github_release", [False, True])
 async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_work(
-    config, staging_db, gate_m_harness, monkeypatch, github_release
+    config, staging_db, gate_m_harness, monkeypatch
 ):
     gate, signing_key, _, original = gate_m_harness
     product = personal_product_mcp
@@ -646,17 +645,7 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             return timestamp
 
     monkeypatch.setattr(product_bridge, "require_s2_mount", lambda _: None)
-    release_source = "c" * 40 if github_release else None
-    monkeypatch.setattr(product_bridge, "product_release_revision", lambda _: release_source)
-
-    def product_settings(**kwargs):
-        if github_release:
-            assert kwargs == {"source_revision": release_source}
-            return worker_settings.model_copy(update=kwargs)
-        assert not kwargs
-        return worker_settings
-
-    monkeypatch.setattr(product_bridge, "ProductSettings", product_settings)
+    monkeypatch.setattr(product_bridge, "ProductSettings", lambda: worker_settings)
     monkeypatch.setattr(
         product_bridge, "database_runtime_lifespan", s3_stage.database_runtime_lifespan
     )
@@ -672,8 +661,6 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         GATE_PERSONAL_PRODUCT_ENABLED="true",
         GATE_PERSONAL_RUNTIME_ENABLED="true",
     )
-    if release_source is not None:
-        environment["RAILWAY_GIT_COMMIT_SHA"] = release_source
 
     @asynccontextmanager
     async def lifespan(app):

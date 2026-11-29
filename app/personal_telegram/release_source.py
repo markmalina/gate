@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 
-from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.s2_session_vault import PROJECT_ID, SERVICE_ID
 
 RU_RELEASE_BRANCH = "railway/gate-ru-product"
@@ -36,4 +37,16 @@ def product_release_revision(environment: Mapping[str, str]) -> str | None:
         raise CommandRuntimeError("s3_source_revision_mismatch") from None
     if built_source != source.encode("ascii"):
         raise CommandRuntimeError("s3_source_revision_mismatch")
+    if environment.get("GATE_PERSONAL_PRODUCT_ENABLED") == "true":
+        try:
+            expires = datetime.fromisoformat(
+                environment.get("GATE_PERSONAL_PRODUCT_GRANT_EXPIRES_AT", "")
+            )
+        except ValueError:
+            raise CommandRuntimeError("s3_source_release_grant_expiry_invalid") from None
+        if expires.utcoffset() is None:
+            raise CommandRuntimeError("s3_source_release_grant_expiry_invalid")
+        if expires > utc_now():
+            # Operation permits bind the approval to a single source revision.
+            raise CommandRuntimeError("s3_source_release_has_active_grant")
     return source
