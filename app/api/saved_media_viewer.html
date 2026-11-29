@@ -6,7 +6,7 @@
 <style>
   :root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
   body { margin: 0; padding: 12px; }
-  button, a { font: inherit; }
+  button { font: inherit; }
   video, audio { display: block; width: 100%; max-height: 340px; margin-block: 8px; }
   p { margin: 8px 0; }
   [hidden] { display: none; }
@@ -15,11 +15,12 @@
   <button id="open" disabled>Открыть оригинал</button>
   <p id="status" role="status" aria-live="polite"></p>
   <div id="player"></div>
-  <a id="save" hidden>Скачать оригинал</a>
+  <button id="save" hidden>Скачать оригинал</button>
 </main>
 <script>
   const blockSize = 1024 * 1024;
   const maxSize = 100 * blockSize;
+  const maxInlineRetry = 12 * blockSize;
   const pending = new Map();
   const status = document.getElementById("status");
   const player = document.getElementById("player");
@@ -28,6 +29,8 @@
   let nextId = 1;
   let media;
   let objectUrl;
+  let loaded;
+  let hostCanDownload = false;
 
   function notify(method, params) {
     parent.postMessage({jsonrpc: "2.0", method, params}, "*");
@@ -67,13 +70,49 @@
     appInfo: {name: "RU Saved Messages media", version: "1.0.0"},
     appCapabilities: {},
     protocolVersion: "2026-01-26",
-  }).then(() => {
+  }).then(({hostCapabilities}) => {
+    hostCanDownload = !!hostCapabilities?.downloadFile;
     notify("ui/notifications/initialized", {});
     new ResizeObserver(() => {
       notify("ui/notifications/size-changed", {height: document.documentElement.scrollHeight});
     }).observe(document.querySelector("main"));
   }).catch(() => {
     status.textContent = "Work не подключил карточку просмотра.";
+  });
+
+  function toDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  save.addEventListener("click", async () => {
+    if (!loaded || !hostCanDownload) return;
+    save.disabled = true;
+    try {
+      const {file, blob} = loaded;
+      const url = await toDataUrl(blob);
+      const result = await call("ui/download-file", {
+        contents: [{
+          type: "resource",
+          resource: {
+            uri: "file:///" + encodeURIComponent(file.filename),
+            mimeType: file.mime_type,
+            blob: url.slice(url.indexOf(",") + 1),
+          },
+        }],
+      });
+      status.textContent = result?.isError
+        ? "Work не смог начать скачивание."
+        : "Запрос на скачивание передан в Work.";
+    } catch {
+      status.textContent = "Work не смог начать скачивание.";
+    } finally {
+      save.disabled = false;
+    }
   });
 
   open.addEventListener("click", async () => {
@@ -98,18 +137,30 @@
         parts.push(bytes);
       }
       if (objectUrl) URL.revokeObjectURL(objectUrl);
-      objectUrl = URL.createObjectURL(new Blob(parts, {type: file.mime_type}));
+      const blob = new Blob(parts, {type: file.mime_type});
+      loaded = {file, blob};
+      objectUrl = URL.createObjectURL(blob);
       const element = document.createElement(file.mime_type.startsWith("audio/") ? "audio" : "video");
       element.controls = true;
       element.playsInline = true;
       element.src = objectUrl;
-      element.addEventListener("error", () => {
-        status.textContent = "Этот формат не воспроизводится здесь. Оригинал доступен для скачивания.";
+      let triedInline = false;
+      element.addEventListener("error", async () => {
+        if (!triedInline && file.size <= maxInlineRetry) {
+          triedInline = true;
+          try {
+            element.src = await toDataUrl(blob);
+            return;
+          } catch {
+            // Report the host's playback and download availability below.
+          }
+        }
+        status.textContent = hostCanDownload
+          ? "Видео или аудио не воспроизводится здесь. Можно скачать оригинал."
+          : "Work не смог воспроизвести файл и не поддерживает скачивание из карточки.";
       });
       player.replaceChildren(element);
-      save.href = objectUrl;
-      save.download = file.filename;
-      save.hidden = false;
+      save.hidden = !hostCanDownload;
       status.textContent = "";
       open.hidden = true;
     } catch (error) {
