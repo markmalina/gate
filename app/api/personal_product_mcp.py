@@ -30,6 +30,7 @@ from app.personal_telegram.rx_contract import (
     RX_PREPARE,
     RX_RESULT,
     RxInput,
+    valid_work_file_host,
 )
 from app.personal_telegram.saved_messages_history import (
     GET_TOOL,
@@ -644,10 +645,23 @@ async def rx_product_call(
         return _failure(request_id, "rx_worker_unavailable")
     if not isinstance(payload, dict):
         return _failure(request_id, "rx_worker_unavailable")
-    if set(payload) == {"error"}:
+    if "error" in payload:
         code = payload["error"]
         if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
             code = "rx_worker_unavailable"
+        host = payload.get("work_file_host")
+        if (
+            name == RX_PREPARE
+            and code in {"rx_work_file_host_unconfigured", "rx_untrusted_work_file"}
+            and isinstance(host, str)
+            and valid_work_file_host(host)
+        ):
+            return tool_error_result(
+                request_id=request_id,
+                code=code,
+                message=code,
+                details={"sent": False, "work_file_host": host},
+            )
         return _failure(request_id, code)
     if name == RX_CHUNK:
         data = payload.pop("base64", None)

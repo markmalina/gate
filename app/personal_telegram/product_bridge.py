@@ -45,8 +45,8 @@ from app.personal_telegram.command_store import (
     _utc,
 )
 from app.personal_telegram.rx_bridge import RxBridge, safe_code
-from app.personal_telegram.rx_contract import RX_BRIDGE_PATH, RX_INPUTS
-from app.personal_telegram.rx_operations import RxOperations, RxTokens
+from app.personal_telegram.rx_contract import RX_BRIDGE_PATH, RX_INPUTS, valid_work_file_host
+from app.personal_telegram.rx_operations import RxOperations, RxTokens, WorkFileOriginError
 from app.personal_telegram.rx_telegram import TelegramRx
 from app.personal_telegram.s2_session_vault import require_s2_mount
 from app.personal_telegram.s3_stage import (
@@ -107,10 +107,7 @@ class ProductSettings(S3StageSettings):
             or not self.approval_ready
         ):
             raise ValueError("An exact Gate M product binding and approval are required")
-        if self.rx_file_host and not re.fullmatch(
-            r"[a-z0-9.-]+(?:\.blob\.core\.windows\.net|\.oaiusercontent\.com|\.aws\.s3\.amazonaws\.com)",
-            self.rx_file_host,
-        ):
+        if self.rx_file_host and not valid_work_file_host(self.rx_file_host):
             raise ValueError("An exact file host is required for RX")
         token = self.rx_operator_token.get_secret_value()
         if self.rx_operator_url or token:
@@ -507,6 +504,8 @@ async def rx_bridge(request: Request) -> dict[str, Any]:
             return await RxBridge(config, operations, with_telegram).call(name, query)
     except McpOAuthError:
         return {"error": "ru_scope_denied"}
+    except WorkFileOriginError as exc:
+        return {"error": safe_code(exc), "work_file_host": exc.host}
     except CommandRuntimeError as exc:
         return {"error": safe_code(exc)}
     except (OSError, SQLAlchemyError, TimeoutError, RPCError, ValueError):

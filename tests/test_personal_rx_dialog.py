@@ -18,7 +18,13 @@ from app.personal_telegram.command_store import (
 )
 from app.personal_telegram.rx_bridge import RxBridge, _text_digest
 from app.personal_telegram.rx_contract import RX_CHUNK, RX_EXECUTE, RxHistory, RxPayload, RxSend
-from app.personal_telegram.rx_operations import RxOperations, RxTokens, digest
+from app.personal_telegram.rx_operations import (
+    RxOperations,
+    RxTokens,
+    WorkFileOriginError,
+    check_work_file_origin,
+    digest,
+)
 from app.personal_telegram.rx_telegram import TelegramRx
 from cryptography.fernet import Fernet
 from pydantic import ValidationError
@@ -76,13 +82,13 @@ class Telegram:
         assert peer.user_id == BOT
         if ids:
             return next((msg for msg in self.messages if msg.id == ids), None)
+        # Descending Telethon history uses max(offset_id, max_id) as the request offset.
+        boundary = max(offset_id, max_id)
         return [
             msg
             for msg in self.messages
-            if (not offset_id or msg.id < offset_id)
-            and msg.id > min_id
-            and (not max_id or msg.id < max_id)
-            and (not search or search in msg.message)
+            if (not boundary or msg.id < boundary)
+            and msg.id > min_id and (not search or search in msg.message)
         ][:limit]
 
 
@@ -101,9 +107,11 @@ async def test_ru_text_reply_history_and_catalog():
         ("@ErexoBot", 503, "Ответ RX"),
     ]
     page = await telegram.history(RxHistory(limit=2))
+    assert [msg["message_id"] for msg in page["messages"]] == [503, 502]
     client.messages.insert(0, message(504))
     older = await telegram.history(RxHistory(limit=2, cursor=page["next_cursor"]))
     assert [msg["message_id"] for msg in older["messages"]] == [499, 497]
+    assert older["next_cursor"] is None
     client.messages[1].reply_markup = types.ReplyInlineMarkup(
         [
             types.KeyboardButtonRow([types.KeyboardButtonCallback("Каталог", b"catalog")]),
@@ -145,6 +153,20 @@ def test_owner_tool_schema_and_utf16_contract():
     assert Rp.entities[0].offset == 2
     with pytest.raises(ValidationError):
         RxPayload(kind="text", text="🙂x", entities=[{"type": "bold", "offset": 1, "length": 1}])
+
+
+def test_work_file_origin_pins_the_hostname_and_redacts_the_signed_url():
+    check_work_file_origin("https://files.oaiusercontent.com/file?sig=sample", "")
+    alternate = "https://storage.blob.core.windows.net/private/file?sig=sample"
+    with pytest.raises(WorkFileOriginError, match="rx_work_file_host_unconfigured") as error:
+        check_work_file_origin(alternate, "")
+    assert error.value.host == "storage.blob.core.windows.net"
+    assert "sig" not in str(error.value)
+    check_work_file_origin(alternate, error.value.host)
+    with pytest.raises(CommandRuntimeError, match="rx_untrusted_work_file"):
+        check_work_file_origin("https://files.oaiusercontent.com@other.example/f?sig=sample", "")
+    with pytest.raises(CommandRuntimeError, match="rx_untrusted_work_file"):
+        check_work_file_origin("https://files.oaiusercontent.com/file", "")
 
 
 def test_all_structured_formats_serialize_on_the_pinned_mtproto_layer():

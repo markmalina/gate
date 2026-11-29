@@ -25,13 +25,41 @@ from app.personal_telegram.command_store import (
     SqlCommandStore,
     _utc,
 )
-from app.personal_telegram.rx_contract import MAX_UPLOAD, RX, RxSend
+from app.personal_telegram.rx_contract import MAX_UPLOAD, RX, RxSend, valid_work_file_host
 from app.personal_telegram.rx_telegram import Upload
 
 _CAPABILITY = "rx_acceptance"
 _PEER_KEY = "fixed:erexobot"
 _LIMIT = {"ru_to_rx": 50, "rx_to_ru": 80}
 _TICKET_TTL = 1800
+_DEFAULT_WORK_FILE_HOST = "files.oaiusercontent.com"
+
+
+class WorkFileOriginError(CommandRuntimeError):
+    def __init__(self, code: str, host: str):
+        super().__init__(code)
+        self.host = host
+
+
+def check_work_file_origin(download_url: str, admitted_host: str) -> None:
+    try:
+        url = urlsplit(download_url)
+    except ValueError:
+        raise CommandRuntimeError("rx_untrusted_work_file") from None
+    host = url.hostname
+    if (
+        url.scheme != "https"
+        or not host
+        or url.netloc != host
+        or not url.path
+        or url.fragment
+        or not url.query
+        or not valid_work_file_host(host)
+    ):
+        raise CommandRuntimeError("rx_untrusted_work_file")
+    if host != (admitted_host or _DEFAULT_WORK_FILE_HOST):
+        code = "rx_untrusted_work_file" if admitted_host else "rx_work_file_host_unconfigured"
+        raise WorkFileOriginError(code, host)
 
 
 def canonical(value: Any) -> bytes:
@@ -61,21 +89,12 @@ class RxTokens:
 async def download_work_files(query: RxSend, admitted_host: str) -> list[Upload]:
     if not query.files:
         return []
-    if not admitted_host:
-        raise CommandRuntimeError("rx_work_file_host_unconfigured")
+    for item in query.files:
+        check_work_file_origin(item.download_url, admitted_host)
     files = []
     total = 0
     async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as http:
         for item in query.files:
-            url = urlsplit(item.download_url)
-            if (
-                url.scheme != "https"
-                or url.netloc != admitted_host
-                or not url.path
-                or url.fragment
-                or not url.query
-            ):
-                raise CommandRuntimeError("rx_untrusted_work_file")
             data = bytearray()
             async with http.stream("GET", item.download_url) as response:
                 if response.status_code != 200:

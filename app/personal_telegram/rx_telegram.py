@@ -363,9 +363,10 @@ class TelegramRx:
         messages = await self.client.get_messages(
             self.peer,
             limit=query.limit + 1,
-            offset_id=int(cursor.get("before", 0)),
+            # Telethon combines offset_id and max_id with max() for descending
+            # history. Use a single exclusive boundary for the frozen snapshot.
+            offset_id=min(snapshot + 1, int(cursor.get("before", snapshot + 1))),
             min_id=query.after_id or 0,
-            max_id=snapshot + 1,
             search=query.search,
         )
         visible = [
