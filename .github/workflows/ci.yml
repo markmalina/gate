@@ -97,13 +97,14 @@ jobs:
             gate_audio_apt_dir="$(mktemp -d "${RUNNER_TEMP}/gate-audio-apt.XXXXXX")"
             chmod 755 "$gate_audio_apt_dir"
             mkdir -p "$gate_audio_apt_dir/lists/partial" "$gate_audio_apt_dir/sources.list.d"
-            # Isolate this install from the runner's stalled Azure mirror.
-            # Ubuntu's existing archive keyring still verifies every package.
-            printf '%s\n' \
-              "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu ${VERSION_CODENAME} main universe" \
-              "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu ${VERSION_CODENAME}-updates main universe" \
-              "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu ${VERSION_CODENAME}-security main universe" \
-              > "$gate_audio_apt_dir/sources.list"
+            gate_audio_sources() {
+              local mirror="$1"
+              printf '%s\n' \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME} main universe" \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME}-updates main universe" \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME}-security main universe" \
+                > "$gate_audio_apt_dir/sources.list"
+            }
             gate_audio_apt_options=(
               -o "Dir::Etc::sourcelist=$gate_audio_apt_dir/sources.list"
               -o "Dir::Etc::sourceparts=$gate_audio_apt_dir/sources.list.d"
@@ -112,8 +113,16 @@ jobs:
               -o 'Acquire::https::Timeout=15'
               -o 'Acquire::Retries=1'
             )
-            sudo apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq
-            sudo apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends ffmpeg
+            # Read a consistent set of signed pockets from one archive mirror.
+            gate_audio_sources https://us.archive.ubuntu.com/ubuntu
+            if ! sudo timeout --kill-after=5s 50s \
+              apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq; then
+              gate_audio_sources https://mirrors.mit.edu/ubuntu
+              sudo timeout --kill-after=5s 50s \
+                apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq
+            fi
+            sudo timeout --kill-after=5s 105s \
+              apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -version
           ffprobe -version
