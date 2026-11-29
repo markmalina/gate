@@ -24,6 +24,7 @@
   const pending = new Map();
   const status = document.getElementById("status");
   const player = document.getElementById("player");
+  const rxMode = false;
   const open = document.getElementById("open");
   const save = document.getElementById("save");
   let nextId = 1;
@@ -140,6 +141,21 @@
       const blob = new Blob(parts, {type: file.mime_type});
       loaded = {file, blob};
       objectUrl = URL.createObjectURL(blob);
+      if (rxMode && !/^(audio|video)\//.test(file.mime_type)) {
+        if (/^image\/(png|jpeg|gif|webp)$/.test(file.mime_type)) {
+          const image = document.createElement("img");
+          image.alt = file.filename;
+          image.style.maxWidth = "100%";
+          image.src = objectUrl;
+          player.replaceChildren(image);
+        }
+        save.hidden = !hostCanDownload;
+        const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+        const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+        status.textContent = `${file.filename} · SHA-256 ${hash}`;
+        open.hidden = true;
+        return;
+      }
       const element = document.createElement(file.mime_type.startsWith("audio/") ? "audio" : "video");
       element.controls = true;
       element.playsInline = true;
@@ -164,8 +180,8 @@
       status.textContent = "";
       open.hidden = true;
     } catch (error) {
-      status.textContent = error.message === "saved_media_reference_expired"
-        ? "Ссылка истекла. Запроси запись в «Избранном» снова."
+      status.textContent = ["saved_media_reference_expired", "rx_reference_invalid_or_expired"].includes(error.message)
+        ? rxMode ? "Ссылка истекла. Открой сообщение RX снова." : "Ссылка истекла. Запроси запись в «Избранном» снова."
         : "Не удалось загрузить оригинал. Можно повторить.";
     } finally {
       open.disabled = false;

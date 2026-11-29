@@ -39,6 +39,8 @@ from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.personal_product_mcp import (
     PRODUCT_SCOPES,
+    RX_MEDIA_UI_URI,
+    rx_product_call,
     SAVED_MEDIA_CHUNK_TOOL,
     SAVED_MEDIA_PATH,
     SAVED_MEDIA_UI_URI,
@@ -50,6 +52,7 @@ from app.api.personal_product_mcp import (
     saved_media_html,
     saved_media_ui,
 )
+from app.personal_telegram.rx_contract import RX_INPUTS
 from app.api.personal_command_mcp import (
     PERSONAL_COMMAND_SCOPES,
     personal_command_call,
@@ -308,15 +311,16 @@ async def mcp_endpoint(
             },
         )
     if method == "resources/list" and product_available(settings):
-        return _jsonrpc_result(request_id=request_id, result={"resources": [saved_media_ui()]})
+        return _jsonrpc_result(request_id=request_id, result={"resources": [saved_media_ui(), saved_media_ui(rx=True)]})
     if method == "resources/read" and product_available(settings):
         params = payload.get("params")
-        if not isinstance(params, dict) or params.get("uri") != SAVED_MEDIA_UI_URI:
+        if not isinstance(params, dict) or params.get("uri") not in (SAVED_MEDIA_UI_URI, RX_MEDIA_UI_URI):
             return _jsonrpc_error(request_id=request_id, code=-32002, message="Resource not found")
-        resource = saved_media_ui()
+        rx = params.get("uri") == RX_MEDIA_UI_URI
+        resource = saved_media_ui(rx=rx)
         del resource["name"]
         return _jsonrpc_result(
-            request_id=request_id, result={"contents": [{**resource, "text": saved_media_html()}]}
+            request_id=request_id, result={"contents": [{**resource, "text": saved_media_html(rx=rx)}]}
         )
     if method == "tools/call":
         params = payload.get("params")
@@ -326,6 +330,8 @@ async def mcp_endpoint(
         arguments = params.get("arguments", {})
         if tool_name == SAVED_MEDIA_CHUNK_TOOL:
             return await saved_media_chunk_call(settings, request_id, arguments, authorization)
+        if isinstance(tool_name, str) and tool_name in RX_INPUTS:
+            return await rx_product_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PRODUCT_SCOPES:
             return await product_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PERSONAL_COMMAND_SCOPES:
