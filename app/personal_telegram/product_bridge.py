@@ -9,11 +9,11 @@ import logging
 import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
-from pydantic import SecretStr, ValidationError, model_validator
+from pydantic import Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import SettingsConfigDict
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -57,6 +57,9 @@ class ProductSettings(S3StageSettings):
     )
     allow_production_resource: ClassVar[bool] = True
     bridge_token: SecretStr
+    oauth_owner_subject: str | None = Field(
+        default=None, min_length=1, max_length=256, pattern=r"^\S+$"
+    )
 
     @model_validator(mode="after")
     def validate_product(self) -> ProductSettings:
@@ -289,6 +292,11 @@ async def bridge(request: Request) -> dict[str, Any]:
                 settings=config.oauth_settings(),
                 required_scope=PRODUCT_SCOPES[name],
             )
+            if config.oauth_owner_subject is not None:
+                if principal.subject != config.oauth_owner_subject:
+                    raise CommandRuntimeError("ru_scope_denied")
+                # Use the existing vault and journal identity after admitting the signed subject.
+                principal = replace(principal, subject=journal.scope.owner_subject)
             result = await journal.request(principal, send=name == SEND_TOOL)
             if name == SEND_TOOL:
                 wake.set()

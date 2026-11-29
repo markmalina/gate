@@ -589,14 +589,17 @@ async def test_one_queued_work_operation_reaches_the_shared_worker_and_receipt(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("oauth_owner_subject", [None, "google-oauth2|work-owner"])
 async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_work(
-    config, staging_db, gate_m_harness, monkeypatch
+    config, staging_db, gate_m_harness, monkeypatch, oauth_owner_subject
 ):
     gate, signing_key, _, original = gate_m_harness
     product = personal_product_mcp
     values = config.model_dump()
     values["GATE_ENV"] = values.pop("environment")
     values.update(resource=product.MCP_RESOURCE, bridge_token="b" * 43)
+    if oauth_owner_subject is not None:
+        monkeypatch.setenv("GATE_PERSONAL_PRODUCT_OAUTH_OWNER_SUBJECT", oauth_owner_subject)
     worker_settings = product_bridge.ProductSettings.model_validate(values)
     settings = original.model_copy(
         update={
@@ -607,9 +610,12 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         }
     )
     gate.dependency_overrides[get_settings] = lambda: settings
-    token = _token(signing_key, aud=product.MCP_RESOURCE)
-    bad_client = _token(signing_key, aud=product.MCP_RESOURCE, azp="different-client")
-    read_only = _token(signing_key, aud=product.MCP_RESOURCE, scope="gate:personal:jobs:read")
+    owner_claims = {"aud": product.MCP_RESOURCE, "sub": oauth_owner_subject or config.owner}
+    token = _token(signing_key, **owner_claims)
+    bad_client = _token(signing_key, azp="different-client", **owner_claims)
+    read_only = _token(signing_key, scope="gate:personal:jobs:read", **owner_claims)
+    denied_subject = config.owner if oauth_owner_subject else "other-subject"
+    bad_owner = _token(signing_key, aud=product.MCP_RESOURCE, sub=denied_subject)
     provider_calls = []
     timestamp = datetime.now(UTC)
     fence = RecordingSavedMessagesFence()
@@ -715,6 +721,8 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
 
         assert (await work_tool(product.SEND_TOOL, bad_client))["error"] == "client_scope_denied"
         assert (await work_tool(product.SEND_TOOL, read_only))["error"] == "insufficient_scope"
+        assert (await work_tool(product.RESULT_TOOL, bad_owner))["error"] == "ru_scope_denied"
+        assert (await work_tool(product.SEND_TOOL, bad_owner))["error"] == "ru_scope_denied"
         assert (await work_tool(product.RESULT_TOOL, read_only))["error"] == "command_not_found"
         assert provider_calls == []
         queued = await work_tool(product.SEND_TOOL)
