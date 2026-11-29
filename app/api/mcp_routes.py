@@ -39,10 +39,16 @@ from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.personal_product_mcp import (
     PRODUCT_SCOPES,
+    SAVED_MEDIA_CHUNK_TOOL,
     SAVED_MEDIA_PATH,
+    SAVED_MEDIA_UI_URI,
     download_saved_media,
+    product_available,
     product_call,
     product_tools,
+    saved_media_chunk_call,
+    saved_media_html,
+    saved_media_ui,
 )
 from app.api.personal_command_mcp import (
     PERSONAL_COMMAND_SCOPES,
@@ -259,7 +265,10 @@ async def mcp_endpoint(
                     "name": "gate",
                     "version": _commit(settings),
                 },
-                "capabilities": {"tools": {}},
+                "capabilities": {
+                    "tools": {},
+                    **({"resources": {}} if product_available(settings) else {}),
+                },
             },
         )
     if method == "tools/list":
@@ -298,12 +307,25 @@ async def mcp_endpoint(
                 ] + personal_command_tools(settings) + product_tools(settings)
             },
         )
+    if method == "resources/list" and product_available(settings):
+        return _jsonrpc_result(request_id=request_id, result={"resources": [saved_media_ui()]})
+    if method == "resources/read" and product_available(settings):
+        params = payload.get("params")
+        if not isinstance(params, dict) or params.get("uri") != SAVED_MEDIA_UI_URI:
+            return _jsonrpc_error(request_id=request_id, code=-32002, message="Resource not found")
+        resource = saved_media_ui()
+        del resource["name"]
+        return _jsonrpc_result(
+            request_id=request_id, result={"contents": [{**resource, "text": saved_media_html()}]}
+        )
     if method == "tools/call":
         params = payload.get("params")
         if not isinstance(params, dict):
             return _jsonrpc_error(request_id=request_id, code=-32602, message="Invalid params")
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
+        if tool_name == SAVED_MEDIA_CHUNK_TOOL:
+            return await saved_media_chunk_call(settings, request_id, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PRODUCT_SCOPES:
             return await product_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PERSONAL_COMMAND_SCOPES:

@@ -6,6 +6,7 @@ import base64
 import re
 from collections.abc import AsyncIterator
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -51,6 +52,9 @@ BRIDGE_URL = f"{BRIDGE_ORIGIN}{BRIDGE_PATH}"
 BRIDGE_HEADER = "X-Gate-Personal-Bridge"
 MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
 SAVED_MEDIA_PATH = "/mcp/personal/saved-media"
+SAVED_MEDIA_UI_URI = "ui://gate-m/saved-media.html"
+SAVED_MEDIA_UI_MIME = "text/html;profile=mcp-app"
+SAVED_MEDIA_CHUNK_TOOL = "gate_saved_media_view_chunk"
 PRODUCT_OWNER_SCOPE = "gate:personal:owner"
 PRODUCT_READ_SCOPES = list(dict.fromkeys([SAVED_READ_SCOPE, *HISTORY_SCOPES.values()]))
 SEND_TOOL = "gate_personal_send_hello_world"
@@ -112,7 +116,7 @@ def product_available(settings: Settings) -> bool:
 def product_tools(settings: Settings) -> list[dict[str, Any]]:
     if not product_available(settings):
         return []
-    tools = [
+    tools: list[dict[str, Any]] = [
         {
             "name": name,
             "description": (
@@ -161,7 +165,32 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "openWorldHint": False,
             },
         })
+        if name == MEDIA_TOOL:
+            tools[-1]["_meta"] = {"ui": {"resourceUri": SAVED_MEDIA_UI_URI}}
+    tools.append({
+        "name": SAVED_MEDIA_CHUNK_TOOL,
+        "description": "Read one original-media block for the RU Saved Messages viewer.",
+        "inputSchema": SavedMediaPart.model_json_schema(),
+        "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+        "annotations": {
+            "readOnlyHint": True, "destructiveHint": False,
+            "idempotentHint": True, "openWorldHint": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    })
     return tools
+
+
+def saved_media_ui() -> dict[str, str]:
+    return {
+        "uri": SAVED_MEDIA_UI_URI,
+        "name": "RU Saved Messages media player",
+        "mimeType": SAVED_MEDIA_UI_MIME,
+    }
+
+
+def saved_media_html() -> str:
+    return Path(__file__).with_name("saved_media_viewer.html").read_text(encoding="utf-8")
 
 
 def _failure(request_id: Any, code: str) -> dict[str, Any]:
@@ -309,6 +338,15 @@ def _history_result(
         media.model_dump(mode="json", exclude={"data"}), "Selected RU Saved Messages attachment",
         request_id,
     )
+    response["result"]["_meta"] = {
+        "media": {
+            "message_id": query.message_id,
+            "attachment_ref": query.attachment_ref,
+            "size": media.attachment.size,
+            "mime_type": mime_type,
+            "filename": _media_filename(media),
+        },
+    }
     audience = {"audience": ["user"]}
     if data is None:
         block: dict[str, Any] = {
@@ -380,6 +418,49 @@ async def _media_read(
         return result, result.validate_for(query)
     except (httpx.HTTPError, ValueError, CommandRuntimeError) as exc:
         raise HTTPException(502) from exc
+
+
+async def saved_media_chunk_call(
+    settings: Settings, request_id: Any, arguments: Any, authorization: str | None
+) -> dict[str, Any]:
+    if not product_available(settings):
+        return _failure(request_id, "personal_product_disabled")
+    try:
+        query = SavedMediaPart.model_validate(arguments)
+    except ValidationError:
+        return _failure(request_id, "invalid_arguments")
+    try:
+        principal = await authenticate_mcp_oauth(
+            authorization=authorization,
+            settings=settings,
+            required_scope=PRODUCT_OWNER_SCOPE,
+            alternative_scope=SAVED_MEDIA_SCOPE,
+        )
+    except McpOAuthError as exc:
+        return personal_oauth_error(request_id, exc.error, PRODUCT_OWNER_SCOPE, settings)
+    if (
+        not authorization
+        or principal.access_scope.workspace_id != "mark-personal"
+        or TELEGRAM_MARK_RU_ACCOUNT_ID not in principal.access_scope.account_ids
+    ):
+        return _failure(request_id, "ru_scope_denied")
+    try:
+        result, data = await _media_read(settings, authorization, query)
+    except HTTPException as exc:
+        code = {
+            403: "saved_media_access_denied", 404: "saved_media_unavailable",
+            410: "saved_media_reference_expired",
+        }.get(exc.status_code, "personal_worker_unavailable")
+        return _failure(request_id, code)
+    if data is None:
+        return _failure(request_id, "saved_media_unavailable")
+    response = tool_result(
+        {"offset": query.offset, "size": result.attachment.size},
+        "Original media block",
+        request_id,
+    )
+    response["result"]["_meta"] = {"base64": base64.b64encode(data).decode("ascii")}
+    return response
 
 
 async def download_saved_media(

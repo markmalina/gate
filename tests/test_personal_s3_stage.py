@@ -800,6 +800,15 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             } <= tools.keys()
             assert "gate_personal_command_execute" not in tools
             assert tools[SEARCH_TOOL]["annotations"]["readOnlyHint"] is True
+            assert tools[MEDIA_TOOL]["_meta"]["ui"]["resourceUri"] == product.SAVED_MEDIA_UI_URI
+            assert tools[product.SAVED_MEDIA_CHUNK_TOOL]["_meta"]["ui"]["visibility"] == ["app"]
+            viewer = await client.post("/mcp", json={
+                "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                "params": {"uri": product.SAVED_MEDIA_UI_URI},
+            })
+            resource = viewer.json()["result"]["contents"][0]
+            assert resource["mimeType"] == "text/html;profile=mcp-app"
+            assert product.SAVED_MEDIA_CHUNK_TOOL in resource["text"]
             for name in product.PRODUCT_SCOPES:
                 assert tools[name]["securitySchemes"] == [
                     {"type": "oauth2", "scopes": [product.PRODUCT_OWNER_SCOPE]}
@@ -948,6 +957,17 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             opened = await work_tool(MEDIA_TOOL, media_reader, media_args, full=True)
             link = opened["content"][-1]
             assert link["type"] == "resource_link" and link["size"] == len(large)
+            assert opened["_meta"]["media"]["size"] == len(large)
+            assert opened["_meta"]["media"]["attachment_ref"] == media_args["attachment_ref"]
+            chunk_args = {**media_args, "offset": MEDIA_BLOCK, "length": 4}
+            denied = await work_tool(product.SAVED_MEDIA_CHUNK_TOOL, history_reader, chunk_args)
+            assert denied["error"] == "insufficient_scope"
+            chunk = await work_tool(
+                product.SAVED_MEDIA_CHUNK_TOOL, owner_access, chunk_args, full=True
+            )
+            assert chunk["structuredContent"] == {"offset": MEDIA_BLOCK, "size": len(large)}
+            assert base64.b64decode(chunk["_meta"]["base64"]) == b"tail"
+            assert "base64" not in str(chunk["content"])
             download = await client.get(
                 link["uri"], headers={"Authorization": "Bearer " + owner_access}
             )
