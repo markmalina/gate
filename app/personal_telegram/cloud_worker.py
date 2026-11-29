@@ -102,13 +102,22 @@ class TelethonRuntimeClient:
         if not isinstance(messages, list) or len(messages) != 1:
             raise CommandRuntimeError("saved_message_readback_unavailable")
         message = messages[0]
-        message_date = getattr(message, "date", None)
+        if not isinstance(message, types.Message):
+            raise CommandRuntimeError("saved_message_readback_mismatch")
+        message_date = message.date
+        saved_peer = message.saved_peer_id
+        sender = message.from_id
+        own_saved_dialog = isinstance(saved_peer, types.PeerUser) and saved_peer.user_id == owner_id
+        own_sender = sender is None or (
+            isinstance(sender, types.PeerUser) and sender.user_id == owner_id
+        )
         if (
-            not isinstance(message, types.Message)
-            or message.id != message_id
+            message.id != message_id
             or not isinstance(message.peer_id, types.PeerUser)
             or message.peer_id.user_id != owner_id
-            or message.out is not True
+            or not (own_saved_dialog or (saved_peer is None and message.out is True))
+            or not own_sender
+            or message.fwd_from is not None
             or message.message != text
             or not isinstance(message_date, datetime)
             or message_date.utcoffset() is None

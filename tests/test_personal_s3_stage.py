@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import tomllib
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -556,6 +556,10 @@ async def test_one_queued_work_operation_reaches_the_shared_worker_and_receipt(
         ):
             with pytest.raises(CommandRuntimeError, match="s3_permit_scope_mismatch"):
                 await s3_stage.run_stage("run-one", config, environment, approval=changed)
+        with pytest.raises(CommandRuntimeError, match="s3_approved_operation_not_queued"):
+            await s3_stage.run_stage(
+                "run-one", config, environment, approval=approval, readback_only=True
+            )
         assert vault_reads == []
         with pytest.raises(CommandRuntimeError, match="s3_approved_text_mismatch"):
             await s3_stage.run_stage(
@@ -589,9 +593,12 @@ async def test_one_queued_work_operation_reaches_the_shared_worker_and_receipt(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("oauth_owner_subject", [None, "google-oauth2|work-owner"])
+@pytest.mark.parametrize(
+    ("oauth_owner_subject", "restart_for_readback"),
+    [(None, False), ("google-oauth2|work-owner", False), ("google-oauth2|work-owner", True)],
+)
 async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_work(
-    config, staging_db, gate_m_harness, monkeypatch, oauth_owner_subject
+    config, staging_db, gate_m_harness, monkeypatch, oauth_owner_subject, restart_for_readback
 ):
     gate, signing_key, _, original = gate_m_harness
     product = personal_product_mcp
@@ -647,6 +654,8 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
 
         async def verify_saved_message(self, message_id, *, owner_id, text):
             assert (message_id, owner_id, text) == (321, 42, "Hello World")
+            if restart_for_readback and worker_settings.source_revision == config.source_revision:
+                raise CommandRuntimeError("saved_message_readback_mismatch")
             provider_calls.append(("read", message_id))
             return timestamp
 
@@ -701,7 +710,16 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             )
             return response.json()["result"]["structuredContent"]
 
-    async with worker_app.router.lifespan_context(worker_app):
+    async def wait_for_receipt(field, expected):
+        async with asyncio.timeout(5):
+            while True:
+                receipt = await work_tool(product.RESULT_TOOL, read_only)
+                if receipt.get(field) == expected:
+                    return receipt
+                await asyncio.sleep(0.02)
+
+    async with AsyncExitStack() as worker_lifespan:
+        await worker_lifespan.enter_async_context(worker_app.router.lifespan_context(worker_app))
         async with client_class(
             transport=gateway_transport, base_url=product.MCP_RESOURCE.removesuffix("/mcp")
         ) as client:
@@ -728,12 +746,18 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         queued = await work_tool(product.SEND_TOOL)
         assert queued["state"] == "queued" and queued["sent"] is False
 
-        async with asyncio.timeout(5):
-            while True:
-                receipt = await work_tool(product.RESULT_TOOL, read_only)
-                if receipt["sent"]:
-                    break
-                await asyncio.sleep(0.02)
+        if restart_for_readback:
+            pending = await wait_for_receipt("error_code", "saved_message_readback_pending")
+            assert pending["telegram_message_id"] == 321 and not pending["sent"]
+            assert provider_calls == [("send", "Hello World")]
+            await worker_lifespan.aclose()
+            worker_settings = worker_settings.model_copy(update={"source_revision": "b" * 40})
+            environment["RAILWAY_GIT_COMMIT_SHA"] = worker_settings.source_revision
+            await worker_lifespan.enter_async_context(
+                worker_app.router.lifespan_context(worker_app)
+            )
+
+        receipt = await wait_for_receipt("sent", True)
         Draft202012Validator(tools[product.RESULT_TOOL]["outputSchema"]).validate(receipt)
         assert receipt["operation_ref"] == queued["operation_ref"]
         assert receipt["telegram_message_id"] == 321
@@ -743,7 +767,8 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         assert provider_calls == [("send", "Hello World"), ("read", 321)]
         assert len(fence.reservations) == 1
     async with staging_db() as session:
-        assert await session.scalar(select(func.count()).select_from(RuntimeOperationRow)) == 1
+        operation = (await session.scalars(select(RuntimeOperationRow))).one()
+        assert operation.permit_source_revision == config.source_revision
 
 
 

@@ -72,6 +72,7 @@ class SavedMessagesApproval:
 class SavedMessagesDispatcher:
     approval: SavedMessagesApproval
     fence: PersonalSendFencePort
+    readback_only: bool = False
 
     async def dispatch_once(
         self,
@@ -96,6 +97,8 @@ class SavedMessagesDispatcher:
             return await self._verify(
                 store, token, status, pending_text, verified_owner_id, clock, verify
             )
+        if self.readback_only:
+            return None
         await store.install_permit(self.approval.operation_id, permit=permit, now=now)
         command = await store.claim(
             token,
