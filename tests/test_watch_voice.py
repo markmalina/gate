@@ -3,7 +3,9 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import uuid
+import wave
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -11,7 +13,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from app.application.telegram_voice_transcription import TelegramVoiceOutcome
+from app.application.billing import BudgetWindow, admit_budget
+from app.application.telegram_voice_transcription import (
+    OPENAI_TRANSCRIPTION_LIMIT_BYTES,
+    TelegramVoiceOutcome,
+)
 from app.core.config import Settings
 from app.infrastructure.watch_voice_github import (
     MarkInboxClient,
@@ -227,10 +233,79 @@ def test_parts_preserve_all_unicode():
     assert all(len(p.encode("utf-8")) <= 24000 for p in parts)
 
 
-@pytest.mark.parametrize("size", [0, True, worker.SOURCE_LIMIT + 1])
+@pytest.mark.parametrize("size", [0, True, 50 * 1024 * 1024 + 1])
 def test_source_size_invalid_is_not_silently_skipped(size):
     with pytest.raises(WatchVoiceError, match="size_limit"):
         worker.source_entry({**World().entry, "size": size})
+
+
+def test_exact_50_mib_is_archived_and_transcribed_in_bounded_parts(tmp_path, monkeypatch):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe are required")
+
+    source_limit = 50 * 1024 * 1024
+    source = tmp_path / "large.wav"
+    with wave.open(str(source), "wb") as wav:
+        wav.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(source_limit - 44))  # 44-byte PCM header.
+    world = World()
+    world.audio = source.read_bytes()
+    assert len(world.audio) == source_limit
+    world.entry.update(
+        name="large.wav", path_display="/Alpha/Voice/large.wav", size=source_limit,
+    )
+
+    async def reserve(command, *, period_key):
+        return admit_budget(BudgetWindow(period_key, 3_000_000, 0, 0), command)
+
+    budget = SimpleNamespace(reserve=reserve, settle=AsyncMock())
+    monkeypatch.setattr(worker, "SqlBillingBudgetService", lambda _: budget)
+    monkeypatch.setattr(
+        "app.infrastructure.openai_transcription.transcription_workload_identity",
+        lambda _: None,
+    )
+    requests = []
+
+    def handle(request):
+        if request.url.path != "/v1/audio/transcriptions":
+            return world.handle(request)
+        assert b"gpt-4o-mini-transcribe" in request.content
+        assert len(request.content) < OPENAI_TRANSCRIPTION_LIMIT_BYTES
+        requests.append(request.content)
+        return httpx.Response(200, json={
+            "text": f"part {len(requests)}",
+            "usage": {"type": "tokens", "input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        })
+
+    async def run():
+        async with (
+            database(tmp_path) as factory,
+            httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http,
+        ):
+            await worker.store_entry(
+                settings(), factory, http, "synthetic", worker.source_entry(world.entry),
+                webhook_archived=True,
+            )
+            [note] = await notes(factory)
+            assert note.size_bytes == source_limit
+            assert note.data == world.audio
+            assert note.transcription_state == "received"
+
+            for _ in range(2):
+                await worker.transcribe_note(
+                    settings(), factory, http, note.id, ignore_legacy_selector=True,
+                )
+            [saved] = await notes(factory)
+            assert saved.transcription_state == "transcribed", saved.last_error
+            assert saved.transcript == "part 1\npart 2"
+            assert world.posts == 0
+
+        assert len(requests) == 2
+        assert b"part-001.mp3" in requests[0]
+        assert b"part-002.mp3" in requests[1]
+        budget.settle.assert_awaited_once()
+
+    asyncio.run(run())
 
 
 def test_full_cycle_preserves_original_transcript_times_and_deduplicates(tmp_path, monkeypatch):

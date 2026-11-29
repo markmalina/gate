@@ -111,8 +111,11 @@ It does not select a new provider/model or expand the USD 3 shared monthly ceili
 
 The isolated feature is default-off (GATE_WATCH_VOICE_ENABLED=false) and requires
 GATE_WATCH_VOICE_DATA_GATE_APPROVED, an exact configured owner workspace and
-authenticated Dropbox account. Source is fixed /Alpha/Voice, at most 25 MiB
-and 60 minutes, separate from Calls and their historical recovery.
+authenticated Dropbox account. Source is fixed /Alpha/Voice, at most 50 MiB
+and 60 minutes for standard Watch recognition (owner request Gate #899,
+2026-11-29). The separately authorized W1, :recovery1 and :postpayment1 paths
+retain their 25 MiB source ceiling. The existing 25 MB per-provider-part,
+20-part and shared monthly limits apply as before.
 The fixed normal model is gpt-4o-mini-transcribe. No provider retry is added;
 a crashed/uncertain claim is quarantined as unknown.
 
