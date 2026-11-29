@@ -36,6 +36,7 @@ async def authenticate_mcp_oauth(
     settings: Settings,
     required_scope: str,
     claim_defaults: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    alternative_scope: str | None = None,
 ) -> Principal:
     """Validate a Gate OAuth access token and map its claims to an explicit principal."""
 
@@ -53,6 +54,7 @@ async def authenticate_mcp_oauth(
             claims=claims,
             settings=settings,
             required_scope=required_scope,
+            alternative_scope=alternative_scope,
         )
     except McpOAuthError:
         raise
@@ -108,10 +110,11 @@ def _allowed_algorithms(value: str) -> list[str]:
 
 
 def _principal_from_claims(
-    *, claims: dict[str, Any], settings: Settings, required_scope: str
+    *, claims: dict[str, Any], settings: Settings, required_scope: str,
+    alternative_scope: str | None = None,
 ) -> Principal:
     scopes = _claim_scopes(claims)
-    if required_scope not in scopes:
+    if required_scope not in scopes and alternative_scope not in scopes:
         raise McpOAuthError(
             error="insufficient_scope",
             description=f"The Gate access token requires scope {required_scope}",

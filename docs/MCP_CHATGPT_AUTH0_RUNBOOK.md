@@ -110,6 +110,21 @@ OAuth with the Auth0 application credentials. Then verify, in order:
 9. An unchanged, explicitly approved draft makes one Telegram send. Repeating the same tool call returns the existing attempt without another Telegram send.
 10. A Telegram timeout returns `status=unknown`. Report the uncertainty in the requesting Work and wait for reconciliation.
 
+## One owner grant for Telegram RU
+
+In the existing Gate MCP API, add `gate:personal:owner` once and assign it both to
+the existing Gate M application's User-Delegated Access and to the connected
+owner's user permissions. Refresh the existing Gate M catalog and reconnect the
+same user after deployment. Future Telegram RU tools in the main Gate M product
+reuse this scope. Refresh discovery when new tools are released.
+
+The RU worker checks the signed issuer, client, subject, workspace and account
+against its existing binding. Register each new product operation with its exact
+internal permission and checks. The owner scope permits only registered product
+operations and does not replace an operation's confirmation, peer restrictions
+or idempotency. Business and staging routes continue to use their own permissions.
+Previously issued operation-specific user tokens keep their existing access.
+
 ## Rollback
 
 Set `GATE_MCP_ENABLED=false` in Railway. Gate immediately returns 404 from `/mcp`; Telegram
