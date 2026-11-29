@@ -644,6 +644,7 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
     saved_reader = _token(signing_key, scope=SAVED_READ_SCOPE, **owner_claims)
     history_reader = _token(signing_key, scope=SAVED_CONTENT_SCOPE, **owner_claims)
     media_reader = _token(signing_key, scope=SAVED_MEDIA_SCOPE, **owner_claims)
+    owner_access = _token(signing_key, scope=product.PRODUCT_OWNER_SCOPE, **owner_claims)
     wrong_client_reader = _token(
         signing_key, scope=SAVED_READ_SCOPE, azp="different-client", **owner_claims
     )
@@ -799,11 +800,15 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             } <= tools.keys()
             assert "gate_personal_command_execute" not in tools
             assert tools[SEARCH_TOOL]["annotations"]["readOnlyHint"] is True
-            assert tools[SEARCH_TOOL]["securitySchemes"] == [
-                {"type": "oauth2", "scopes": [SAVED_READ_SCOPE]}
-            ]
+            for name in product.PRODUCT_SCOPES:
+                assert tools[name]["securitySchemes"] == [
+                    {"type": "oauth2", "scopes": [product.PRODUCT_OWNER_SCOPE]}
+                ]
             metadata = (await client.get("/.well-known/oauth-protected-resource/mcp")).json()
-            assert metadata["scopes_supported"].count(SAVED_READ_SCOPE) == 1
+            assert metadata["scopes_supported"].count(product.PRODUCT_OWNER_SCOPE) == 1
+            assert not set(product.PRODUCT_SCOPES.values()).intersection(
+                metadata["scopes_supported"]
+            )
             assert {SEARCH_TOOL, READ_TOOL} <= set(metadata["mcp"]["read_only_tools"])
         async with client_class(transport=worker_transport) as client:
             direct = await client.post(product.BRIDGE_URL, json={"tool": product.SEND_TOOL})
@@ -824,7 +829,7 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         )
         assert (await work_tool(product.SEND_TOOL, saved_reader))["error"] == "insufficient_scope"
         assert provider_calls == []
-        queued = await work_tool(product.SEND_TOOL)
+        queued = await work_tool(product.SEND_TOOL, owner_access)
         assert queued["state"] == "queued" and queued["sent"] is False
 
         if restart_for_readback:
@@ -880,7 +885,6 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
         ]
 
         assert {LIST_TOOL, GET_TOOL, MEDIA_TOOL} <= tools.keys()
-        assert {SAVED_CONTENT_SCOPE, SAVED_MEDIA_SCOPE} <= set(metadata["scopes_supported"])
         assert (await work_tool(LIST_TOOL, saved_reader))["error"] == "insufficient_scope"
         wrong_owner = _token(
             signing_key, aud=product.MCP_RESOURCE, sub=denied_subject, scope=SAVED_CONTENT_SCOPE
@@ -890,14 +894,26 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             signing_key, azp="different-client", scope=SAVED_CONTENT_SCOPE, **owner_claims
         )
         assert (await work_tool(LIST_TOOL, wrong_client))["error"] == "client_scope_denied"
+        for overrides, reason in (
+            ({"sub": denied_subject}, "ru_scope_denied"),
+            ({"azp": "different-client"}, "client_scope_denied"),
+            ({"gate_workspace_id": "other-workspace"}, "ru_scope_denied"),
+            ({"gate_account_ids": [str(uuid4())]}, "ru_scope_denied"),
+        ):
+            wrong_claims = {**owner_claims, **overrides}
+            wrong_token = _token(signing_key, scope=product.PRODUCT_OWNER_SCOPE, **wrong_claims)
+            assert (await work_tool(LIST_TOOL, wrong_token))["error"] == reason
+        unrelated = await work_tool("gate_get_status", owner_access, full=True)
+        assert unrelated["isError"] is True
+        assert 'scope="gate:status:read"' in unrelated["_meta"]["mcp/www_authenticate"][0]
         assert media_history.history_requests == []
         page = await work_tool(LIST_TOOL, history_reader, {"limit": 1})
         Draft202012Validator(tools[LIST_TOOL]["outputSchema"]).validate(page)
         assert [item["text"] for item in page["messages"]] == ["forwarded caption"]
-        older = await work_tool(LIST_TOOL, history_reader, {"cursor": page["next_cursor"]})
+        older = await work_tool(LIST_TOOL, owner_access, {"cursor": page["next_cursor"]})
         assert [item["text"] for item in older["messages"]] == ["older text"]
         assert older["next_cursor"] is None
-        selected = await work_tool(GET_TOOL, history_reader, {"message_id": 321})
+        selected = await work_tool(GET_TOOL, owner_access, {"message_id": 321})
         Draft202012Validator(tools[GET_TOOL]["outputSchema"]).validate(selected)
         assert media_history.downloads == []
         media_args = {
@@ -932,7 +948,9 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             opened = await work_tool(MEDIA_TOOL, media_reader, media_args, full=True)
             link = opened["content"][-1]
             assert link["type"] == "resource_link" and link["size"] == len(large)
-            download = await client.get(link["uri"], headers=headers)
+            download = await client.get(
+                link["uri"], headers={"Authorization": "Bearer " + owner_access}
+            )
             assert download.status_code == 200
             assert download.content == large
             assert media_history.downloads[-2:] == [(0, MEDIA_BLOCK), (MEDIA_BLOCK, 4)]
@@ -945,7 +963,7 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             voice_item = voice["messages"][0]
             assert voice_item["text"] is None and voice_item["attachment"]["kind"] == "voice"
             media_args["attachment_ref"] = voice_item["attachment"]["attachment_ref"]
-            opened = await work_tool(MEDIA_TOOL, media_reader, media_args, full=True)
+            opened = await work_tool(MEDIA_TOOL, owner_access, media_args, full=True)
             audio_block = opened["content"][-1]
             assert audio_block["type"] == "audio" and audio_block["mimeType"] == "audio/ogg"
             assert base64.b64decode(audio_block["data"]) == audio

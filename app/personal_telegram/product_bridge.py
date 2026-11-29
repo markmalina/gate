@@ -23,6 +23,7 @@ from app.api.personal_product_mcp import (
     BRIDGE_HEADER,
     BRIDGE_PATH,
     MCP_RESOURCE,
+    PRODUCT_OWNER_SCOPE,
     PRODUCT_SCOPES,
     SAVED_BRIDGE_PATH,
     SEND_TOOL,
@@ -102,6 +103,15 @@ class ProductSettings(S3StageSettings):
 
 
 class ProductJournal(S3StageJournal):
+    def authorize_product_scope(self, principal: Principal, operation_scope: str) -> Principal:
+        if operation_scope in principal.scopes:
+            return principal
+        self.for_client(principal)
+        self._principal(principal, PRODUCT_OWNER_SCOPE)
+        # Translate the owner grant for this registered call only. The operation
+        # still goes through its existing binding, delegation and approval checks.
+        return replace(principal, scopes=frozenset({operation_scope}))
+
     async def find_operation(self) -> RuntimeOperationRow | None:
         async with self.store.sessions() as session:
             operation = await session.scalar(
@@ -383,22 +393,25 @@ async def bridge(request: Request) -> dict[str, Any]:
         raise HTTPException(422)
     try:
         async with asyncio.timeout(13 if saved_read else 10):
+            operation_scope = PRODUCT_SCOPES[name]
             principal = await authenticate_mcp_oauth(
                 authorization=request.headers.get("Authorization"),
                 settings=config.oauth_settings(),
-                required_scope=PRODUCT_SCOPES[name],
+                required_scope=PRODUCT_OWNER_SCOPE,
+                alternative_scope=operation_scope,
             )
             if config.oauth_owner_subject is not None:
                 if principal.subject != config.oauth_owner_subject:
                     raise CommandRuntimeError("ru_scope_denied")
                 # Use the existing vault and journal identity after admitting the signed subject.
                 principal = replace(principal, subject=journal.scope.owner_subject)
+            principal = journal.authorize_product_scope(principal, operation_scope)
             if isinstance(query, (SavedSearch, SavedRead)):
                 saved = await journal.read_saved(principal, query, config, state.environment)
                 return saved.model_dump(mode="json")
             if query is not None:
                 history = await journal.read_history(
-                    principal, query, config, state.environment, scope=PRODUCT_SCOPES[name]
+                    principal, query, config, state.environment, scope=operation_scope
                 )
                 return history.model_dump(mode="json")
             result = await journal.request(principal, send=name == SEND_TOOL)

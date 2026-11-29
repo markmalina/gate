@@ -51,6 +51,7 @@ BRIDGE_URL = f"{BRIDGE_ORIGIN}{BRIDGE_PATH}"
 BRIDGE_HEADER = "X-Gate-Personal-Bridge"
 MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
 SAVED_MEDIA_PATH = "/mcp/personal/saved-media"
+PRODUCT_OWNER_SCOPE = "gate:personal:owner"
 PRODUCT_READ_SCOPES = list(dict.fromkeys([SAVED_READ_SCOPE, *HISTORY_SCOPES.values()]))
 SEND_TOOL = "gate_personal_send_hello_world"
 RESULT_TOOL = "gate_personal_hello_world_result"
@@ -124,7 +125,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "outputSchema": {"oneOf": [PRODUCT_OPERATION_SCHEMA, ERROR_SCHEMA]},
-            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_SCOPES[name]]}],
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
                 "readOnlyHint": name == RESULT_TOOL,
                 "destructiveHint": False,
@@ -152,7 +153,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "$defs": definitions,
                 "oneOf": [schema, ERROR_SCHEMA],
             },
-            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_SCOPES[name]]}],
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
                 "readOnlyHint": True,
                 "destructiveHint": False,
@@ -184,13 +185,15 @@ async def product_call(
         return _failure(request_id, "invalid_arguments")
     if query is None and arguments != {}:
         return _failure(request_id, "invalid_arguments")
-    scope = PRODUCT_SCOPES[name]
     try:
         principal = await authenticate_mcp_oauth(
-            authorization=authorization, settings=settings, required_scope=scope
+            authorization=authorization,
+            settings=settings,
+            required_scope=PRODUCT_OWNER_SCOPE,
+            alternative_scope=PRODUCT_SCOPES[name],
         )
     except McpOAuthError as exc:
-        return personal_oauth_error(request_id, exc.error, scope, settings)
+        return personal_oauth_error(request_id, exc.error, PRODUCT_OWNER_SCOPE, settings)
     if (
         not authorization
         or principal.access_scope.workspace_id != "mark-personal"
@@ -387,7 +390,10 @@ async def download_saved_media(
         raise HTTPException(404)
     try:
         principal = await authenticate_mcp_oauth(
-            authorization=authorization, settings=settings, required_scope=SAVED_MEDIA_SCOPE
+            authorization=authorization,
+            settings=settings,
+            required_scope=PRODUCT_OWNER_SCOPE,
+            alternative_scope=SAVED_MEDIA_SCOPE,
         )
     except McpOAuthError as exc:
         raise HTTPException(401, headers={"WWW-Authenticate": "Bearer"}) from exc
