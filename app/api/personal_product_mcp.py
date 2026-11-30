@@ -824,7 +824,10 @@ async def dialog_product_call(
                     "Authorization": authorization,
                     BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
                 },
-                json={"tool": name, "arguments": query.model_dump(mode="json")},
+                json={
+                    "tool": name,
+                    "arguments": query.model_dump(mode="json", exclude_unset=is_catalog),
+                },
             )
             response.raise_for_status()
             payload = response.json()
