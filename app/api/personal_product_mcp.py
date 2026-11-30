@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,14 @@ from app.personal_telegram.by_contract import (
     BY_RESULT,
 )
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.group_contract import (
+    GROUP_BRIDGE_PATH,
+    GROUP_EXECUTE,
+    GROUP_INPUTS,
+    GROUP_PREPARE,
+    GROUP_READ,
+    GROUP_RESULT,
+)
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
     RX_CHUNK,
@@ -202,6 +210,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
     tools.extend(rx_tools())
     if settings.gate_personal_by_tools_enabled:
         tools.extend(by_tools())
+    if settings.gate_personal_group_tools_enabled:
+        tools.extend(group_tools())
     return tools
 
 
@@ -215,6 +225,34 @@ def by_tools() -> list[dict[str, Any]]:
         BY_READ: "Read the exact message ID or check for a reply after an ID in your BY dialog.",
         BY_RESULT: "Read the existing RU to BY operation receipt without sending a message.",
     }
+    return owner_text_tools(BY_INPUTS, descriptions, prepare=BY_PREPARE, execute=BY_EXECUTE)
+
+
+def group_tools() -> list[dict[str, Any]]:
+    descriptions = {
+        GROUP_PREPARE: (
+            "Prepare a message from your personal RU account to the configured private group. "
+            "Use its exact numeric group ID and optionally an exact reply message ID. "
+            "Show the draft and obtain consent before executing."
+        ),
+        GROUP_EXECUTE: (
+            "Send the approved RU text or reply in the configured private group. "
+            "Use the exact draft and approval token."
+        ),
+        GROUP_READ: (
+            "Read the latest messages, an exact message ID, or the BY reply after an ID "
+            "in the configured private group."
+        ),
+        GROUP_RESULT: "Read the existing RU group operation receipt without sending a message.",
+    }
+    return owner_text_tools(
+        GROUP_INPUTS, descriptions, prepare=GROUP_PREPARE, execute=GROUP_EXECUTE,
+    )
+
+
+def owner_text_tools[T: RxInput](
+    models: dict[str, type[T]], descriptions: dict[str, str], *, prepare: str, execute: str,
+) -> list[dict[str, Any]]:
     return [
         {
             "name": name,
@@ -222,13 +260,13 @@ def by_tools() -> list[dict[str, Any]]:
             "inputSchema": model.model_json_schema(),
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
-                "readOnlyHint": name != BY_EXECUTE,
+                "readOnlyHint": name != execute,
                 "destructiveHint": False,
-                "idempotentHint": name != BY_PREPARE,
-                "openWorldHint": name == BY_EXECUTE,
+                "idempotentHint": name != prepare,
+                "openWorldHint": name == execute,
             },
         }
-        for name, model in BY_INPUTS.items()
+        for name, model in models.items()
     ]
 
 
@@ -649,9 +687,20 @@ async def dialog_product_call(
     settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
 ) -> dict[str, Any]:
     is_by = name in BY_INPUTS
-    if not product_available(settings) or (is_by and not settings.gate_personal_by_tools_enabled):
+    is_group = name in GROUP_INPUTS
+    if (
+        not product_available(settings)
+        or (is_by and not settings.gate_personal_by_tools_enabled)
+        or (is_group and not settings.gate_personal_group_tools_enabled)
+    ):
         return _failure(request_id, "personal_product_disabled")
-    models = BY_INPUTS if is_by else RX_INPUTS
+    models: Mapping[str, type[RxInput]]
+    if is_group:
+        models, path, receipt_prefix, dialog = GROUP_INPUTS, GROUP_BRIDGE_PATH, "group_", "RU group"
+    elif is_by:
+        models, path, receipt_prefix, dialog = BY_INPUTS, BY_BRIDGE_PATH, "by_", "RU ↔ BY"
+    else:
+        models, path, receipt_prefix, dialog = RX_INPUTS, RX_BRIDGE_PATH, "rx_", "RU ↔ RX"
     try:
         query: RxInput = models[name].model_validate(arguments)
     except ValidationError:
@@ -671,7 +720,7 @@ async def dialog_product_call(
     try:
         async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
             response = await client.post(
-                BRIDGE_ORIGIN + (BY_BRIDGE_PATH if is_by else RX_BRIDGE_PATH),
+                BRIDGE_ORIGIN + path,
                 headers={
                     "Authorization": authorization,
                     BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
@@ -685,9 +734,8 @@ async def dialog_product_call(
     if not isinstance(payload, dict):
         return _failure(request_id, "rx_worker_unavailable")
     operation_id = payload.get("operation_id")
-    receipt_prefix = "by_" if is_by else "rx_"
     receipt = (
-        name in {RX_EXECUTE, RX_RESULT, BY_EXECUTE, BY_RESULT}
+        name in {RX_EXECUTE, RX_RESULT, BY_EXECUTE, BY_RESULT, GROUP_EXECUTE, GROUP_RESULT}
         and isinstance(operation_id, str)
         and re.fullmatch(receipt_prefix + r"[0-9a-f]{32}", operation_id) is not None
         and payload.get("state") in ("succeeded", "rejected", "unknown")
@@ -718,7 +766,6 @@ async def dialog_product_call(
         result["result"]["_meta"] = {"base64": data}
         return result
     payload.pop("verification", None)
-    dialog = "RU ↔ BY" if is_by else "RU ↔ RX"
     result = tool_result(payload, f"{dialog}: {payload.get('state', 'ok')}", request_id)
     if name == RX_OPEN:
         result["result"]["_meta"] = {"media": payload}
