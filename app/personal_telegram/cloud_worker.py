@@ -15,6 +15,11 @@ from app.personal_telegram.by_telegram import TelegramBy
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import LeaseToken, SqlCommandStore
 from app.personal_telegram.dialog_catalog import DialogPage, DialogQuery, read_dialog_catalog
+from app.personal_telegram.group_directory import (
+    GroupDirectoryPage,
+    GroupLookup,
+    read_group_directory,
+)
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.local_runtime import _confirmed_message_id
 from app.personal_telegram.rx_operations import RxTokens
@@ -163,6 +168,14 @@ class TelethonRuntimeClient:
     ) -> DialogPage:
         return await read_dialog_catalog(
             self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+        )
+
+    async def read_group_directory(
+        self, tool: str, query: GroupLookup, tokens: RxTokens, *, owner_id: int,
+        by_id: int | None,
+    ) -> GroupDirectoryPage:
+        return await read_group_directory(
+            self._client, tool, query, tokens, owner_id=owner_id, by_id=by_id,
         )
 
     @asynccontextmanager
@@ -330,6 +343,20 @@ class RuCloudWorker:
                 raise CommandRuntimeError("dialog_catalog_worker_unavailable")
             return await client.read_dialogs(
                 query, tokens, owner_id=self.expected_owner, by_id=by_id, bot_id=bot_id,
+            )
+
+        return await self._run_read(call, passthrough=(RPCError,))
+
+    async def read_group_directory_once(
+        self, tool: str, query: GroupLookup, tokens: RxTokens, *, by_id: int | None,
+    ) -> GroupDirectoryPage:
+        from telethon.errors import RPCError
+
+        async def call(client: RuntimeClient) -> GroupDirectoryPage:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("group_directory_worker_unavailable")
+            return await client.read_group_directory(
+                tool, query, tokens, owner_id=self.expected_owner, by_id=by_id,
             )
 
         return await self._run_read(call, passthrough=(RPCError,))

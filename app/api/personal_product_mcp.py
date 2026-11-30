@@ -37,6 +37,14 @@ from app.personal_telegram.group_contract import (
     GROUP_READ,
     GROUP_RESULT,
 )
+from app.personal_telegram.group_directory import (
+    COMMON_GROUPS_TOOL,
+    GROUP_DIRECTORY_INPUTS,
+    GROUP_DIRECTORY_PATH,
+    MEMBERS_TOOL,
+    GroupDirectoryPage,
+    GroupLookup,
+)
 from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_CHUNK,
     OWNER_MEDIA_EXECUTE,
@@ -248,6 +256,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "idempotentHint": True, "openWorldHint": False,
             },
         })
+        tools.extend(group_directory_tools())
     if settings.gate_personal_owner_media_tools_enabled:
         tools.extend(owner_media_tools())
     return tools
@@ -773,6 +782,32 @@ async def download_saved_media(
     )
 
 
+def group_directory_tools() -> list[dict[str, Any]]:
+    output = GroupDirectoryPage.model_json_schema()
+    definitions = output.pop("$defs")
+    descriptions = {
+        MEMBERS_TOOL: "Read members of an exact RU group or supergroup from the dialog catalog.",
+        COMMON_GROUPS_TOOL: "Read groups the personal RU account shares with a selected person.",
+    }
+    return [{
+        "name": name,
+        "description": (
+            descriptions[name] + " Use the catalog peer_ref on the first page; use next_cursor "
+            "on later pages. Telegram may limit coverage. Only enrolled labels are visible. "
+            "This tool reads metadata and cannot send Telegram messages."
+        ),
+        "inputSchema": GroupLookup.model_json_schema(),
+        "outputSchema": {
+            "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+        },
+        "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+        "annotations": {
+            "readOnlyHint": True, "destructiveHint": False,
+            "idempotentHint": True, "openWorldHint": False,
+        },
+    } for name in GROUP_DIRECTORY_INPUTS]
+
+
 async def dialog_product_call(
     settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
 ) -> dict[str, Any]:
@@ -780,17 +815,21 @@ async def dialog_product_call(
     is_group = name in GROUP_INPUTS
     is_owner_media = name in OWNER_MEDIA_INPUTS
     is_catalog = name == DIALOGS_TOOL
+    is_directory = name in GROUP_DIRECTORY_INPUTS
     if (
         not product_available(settings)
         or (is_by and not settings.gate_personal_by_tools_enabled)
         or (is_group and not settings.gate_personal_group_tools_enabled)
         or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
-        or (is_catalog and not settings.gate_personal_dialog_catalog_enabled)
+        or ((is_catalog or is_directory) and not settings.gate_personal_dialog_catalog_enabled)
     ):
         return _failure(request_id, "personal_product_disabled")
     models: Mapping[str, type[RxInput]]
     if is_catalog:
         models, path, receipt_prefix, dialog = {DIALOGS_TOOL: DialogQuery}, DIALOGS_PATH, "", "RU"
+    elif is_directory:
+        models, path = GROUP_DIRECTORY_INPUTS, GROUP_DIRECTORY_PATH
+        receipt_prefix, dialog = "", "RU"
     elif is_owner_media:
         models, path = OWNER_MEDIA_INPUTS, OWNER_MEDIA_PATH
         receipt_prefix, dialog = "media_", "RU owner media"
@@ -851,6 +890,32 @@ async def dialog_product_call(
                 else f"Каталог RU: {len(page.items)}. Охват: {page.coverage}."
             )
             return tool_result(page.model_dump(mode="json"), text, request_id)
+    if is_directory:
+        if payload.get("error") == "group_directory_rate_limited":
+            wait = payload.get("retry_after")
+            if type(wait) is int and wait > 0:
+                return tool_error_result(
+                    request_id=request_id, code="group_directory_rate_limited",
+                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    details={"sent": False, "retry_after": wait},
+                )
+        if "error" not in payload:
+            try:
+                directory_page = GroupDirectoryPage.model_validate(payload)
+            except ValidationError:
+                return _failure(request_id, "group_directory_response_invalid")
+            states = {
+                "ok": f"Найдено на странице: {len(directory_page.items)}.",
+                "empty": "Список пуст.",
+                "participants_hidden": "Telegram скрыл список участников.",
+                "access_denied": "У RU нет доступа к запрошенному списку.",
+                "group_migrated": "Группа перенесена. Выберите возвращённую супергруппу.",
+            }
+            return tool_result(
+                directory_page.model_dump(mode="json"),
+                f"{states[directory_page.state]} Охват: {directory_page.coverage}.",
+                request_id,
+            )
     operation_id = payload.get("operation_id")
     receipt = (
         name in {

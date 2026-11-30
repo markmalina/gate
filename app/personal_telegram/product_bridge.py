@@ -56,6 +56,11 @@ from app.personal_telegram.command_store import (
 )
 from app.personal_telegram.dialog_catalog import DIALOGS_PATH, DIALOGS_TOOL, DialogQuery
 from app.personal_telegram.group_contract import GROUP_BRIDGE_PATH, GROUP_DIRECTION, GROUP_INPUTS
+from app.personal_telegram.group_directory import (
+    GROUP_DIRECTORY_INPUTS,
+    GROUP_DIRECTORY_PATH,
+    GroupLookup,
+)
 from app.personal_telegram.owner_media_bridge import OwnerMediaBridge
 from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_INPUTS,
@@ -498,6 +503,7 @@ async def bridge(request: Request) -> dict[str, Any]:
 
 
 @router.post(DIALOGS_PATH, include_in_schema=False)
+@router.post(GROUP_DIRECTORY_PATH, include_in_schema=False)
 @router.post(OWNER_MEDIA_PATH, include_in_schema=False)
 @router.post(GROUP_BRIDGE_PATH, include_in_schema=False)
 @router.post(BY_BRIDGE_PATH, include_in_schema=False)
@@ -515,13 +521,14 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
     payload = await read_mcp_payload(request, limit=72 * 1024)
     name = payload.get("tool")
     is_group = request.url.path == GROUP_BRIDGE_PATH
-    is_catalog = request.url.path == DIALOGS_PATH
-    if is_catalog and not config.dialog_catalog_enabled:
+    directory_paths = {DIALOGS_PATH, GROUP_DIRECTORY_PATH}
+    if request.url.path in directory_paths and not config.dialog_catalog_enabled:
         raise HTTPException(404)
     catalogs: dict[str, Mapping[str, type[RxInput]]] = {
         BY_BRIDGE_PATH: BY_INPUTS, GROUP_BRIDGE_PATH: GROUP_INPUTS, RX_BRIDGE_PATH: RX_INPUTS,
         OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
         DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
+        GROUP_DIRECTORY_PATH: GROUP_DIRECTORY_INPUTS,
     }
     models = catalogs[request.url.path]
     if not isinstance(name, str) or name not in models or set(payload) != {"tool", "arguments"}:
@@ -559,6 +566,18 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 except FloodWaitError as exc:
                     return {"error": "dialog_catalog_rate_limited", "retry_after": exc.seconds}
                 return page.model_dump(mode="json")
+            if isinstance(query, GroupLookup):
+                tokens = RxTokens(
+                    base64.urlsafe_b64decode(config.key("dialog-catalog")),
+                    config.expected_provider_owner, namespace,
+                )
+                try:
+                    directory_page = await worker.read_group_directory_once(
+                        name, query, tokens, by_id=config.by_peer_id,
+                    )
+                except FloodWaitError as exc:
+                    return {"error": "group_directory_rate_limited", "retry_after": exc.seconds}
+                return directory_page.model_dump(mode="json")
             if isinstance(query, OwnerMediaTarget):
                 return await owner_media_call(config, journal, worker, namespace, name, query)
             if isinstance(query, (BySend, ByRead, ByResult)):

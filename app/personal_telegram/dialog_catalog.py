@@ -57,7 +57,7 @@ class DialogQuery(RxInput):
 
 class CatalogEntry(RxInput):
     kind: DialogKind
-    folder: Folder
+    folder: Folder | None
     label: str | None = Field(max_length=128)
 
     @field_validator("label")
@@ -211,31 +211,55 @@ def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, A
     raise CommandRuntimeError("dialog_cursor_invalid_or_expired")
 
 
-def _peer_card(peer_id: int, entry: dict[str, Any], tokens: RxTokens, as_of: int) -> DialogCard:
+def make_dialog_card(
+    peer_id: int, entry: CatalogEntry, tokens: RxTokens, as_of: int, *,
+    access_hash: int | None = None,
+) -> DialogCard:
+    fields = entry.model_dump()
     return DialogCard(
-        **entry, peer_ref=tokens.encode({
-            "purpose": "ru-dialog-peer-v1", "peer": peer_id, "entry": entry, "as_of": as_of,
+        **fields, peer_ref=tokens.encode({
+            "purpose": "ru-dialog-peer-v1", "peer": peer_id, "entry": fields,
+            "as_of": as_of, "access_hash": access_hash,
         }),
     )
 
 
-def _select(query: DialogQuery, tokens: RxTokens, now: int) -> DialogPage:
-    assert query.peer_ref is not None
+def read_dialog_peer(peer_ref: str, tokens: RxTokens, now: int) -> dict[str, Any]:
     try:
-        ref = tokens.decode(query.peer_ref)
+        ref = tokens.decode(peer_ref)
         if (
             ref.get("purpose") == "ru-dialog-peer-v1"
             and type(ref.get("peer")) is int
             and 0 <= now - ref["as_of"] <= SNAPSHOT_SECONDS
         ):
-            return DialogPage(
-                state="selected", as_of=datetime.fromtimestamp(ref["as_of"], UTC),
-                coverage="complete", items=[DialogCard(**ref["entry"], peer_ref=query.peer_ref)],
-                next_cursor=None, scanned=0, catalog_rpc_count=0,
-            )
+            CatalogEntry.model_validate(ref["entry"])
+            return ref
     except (CommandRuntimeError, KeyError, TypeError, ValidationError):
         pass
     raise CommandRuntimeError("dialog_peer_ref_invalid_or_expired")
+
+
+def _select(query: DialogQuery, tokens: RxTokens, now: int) -> DialogPage:
+    assert query.peer_ref is not None
+    ref = read_dialog_peer(query.peer_ref, tokens, now)
+    return DialogPage(
+        state="selected", as_of=datetime.fromtimestamp(ref["as_of"], UTC),
+        coverage="complete", items=[DialogCard(**ref["entry"], peer_ref=query.peer_ref)],
+        next_cursor=None, scanned=0, catalog_rpc_count=0,
+    )
+
+
+def dialog_access_hash(entity: Any) -> int | None:
+    from telethon import utils
+    from telethon.tl import types
+
+    try:
+        peer = utils.get_input_peer(entity)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(peer, (types.InputPeerUser, types.InputPeerChannel)):
+        return int(peer.access_hash)
+    return None
 
 
 async def _scan(
@@ -290,7 +314,9 @@ async def _scan(
             else:
                 label = CONTROL_GROUP_TITLE
         entry = CatalogEntry(kind=kind, folder=state["folder"], label=label)
-        state["pending"].append([peer_id, entry.model_dump()])
+        state["pending"].append([peer_id, {
+            **entry.model_dump(), "access_hash": dialog_access_hash(entity),
+        }])
     state["seen"] = sorted(seen)
     state["scanned"] += min(len(response.dialogs), limit)
     if isinstance(response, types.messages.DialogsSlice) and len(response.dialogs) >= limit:
@@ -309,6 +335,15 @@ async def _scan(
     else:
         state["exhausted"] = True
     return calls
+
+
+def _pending_card(row: list[Any], tokens: RxTokens, as_of: int) -> DialogCard:
+    peer_id, fields = row
+    # Existing catalog cursors have the same row shape without access_hash.
+    entry = CatalogEntry.model_validate({
+        key: value for key, value in fields.items() if key != "access_hash"
+    })
+    return make_dialog_card(peer_id, entry, tokens, as_of, access_hash=fields.get("access_hash"))
 
 
 async def read_dialog_catalog(
@@ -332,7 +367,7 @@ async def read_dialog_catalog(
         coverage = "complete"
     return DialogPage(
         state="ok", as_of=datetime.fromtimestamp(state["as_of"], UTC), coverage=coverage,
-        items=[_peer_card(peer_id, entry, tokens, state["as_of"]) for peer_id, entry in pending],
+        items=[_pending_card(row, tokens, state["as_of"]) for row in pending],
         next_cursor=tokens.encode(state) if has_next else None,
         scanned=state["scanned"], catalog_rpc_count=calls,
     )
