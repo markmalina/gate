@@ -532,9 +532,31 @@ async def test_owner_media_sha_send_repeat_and_original_download(journal, monkey
         await bridge.call(OWNER_MEDIA_OPEN, args.model_copy(update={"attachment_ref": expired}))
     with pytest.raises(CommandRuntimeError, match="owner_media_peer_mismatch"):
         await bridge.call(OWNER_MEDIA_OPEN, args.model_copy(update={"peer_id": BY}))
+    aged_card = args.model_copy(update={"attachment_ref": expired})
+    assert await bridge.call(OWNER_MEDIA_CHUNK, aged_card) == block
+    for wrong_tokens in (
+        RxTokens(b"m" * 32, BY, "work"),
+        RxTokens(b"m" * 32, GROUP, "other-client"),
+        RxTokens(b"n" * 32, GROUP, "work"),
+    ):
+        wrong_card = args.model_copy(update={"attachment_ref": wrong_tokens.encode(reference)})
+        with pytest.raises(CommandRuntimeError, match="invalid_or_expired"):
+            await bridge.call(OWNER_MEDIA_CHUNK, wrong_card)
+    with pytest.raises(CommandRuntimeError, match="rx_attachment_invalid"):
+        await bridge.call(OWNER_MEDIA_CHUNK, aged_card.model_copy(update={"message_id": 61}))
+    no_media_id = journal.tokens.encode({k: v for k, v in reference.items() if k != "media_id"})
+    unpinned_card = args.model_copy(update={"attachment_ref": no_media_id})
+    with pytest.raises(CommandRuntimeError, match="rx_attachment_invalid"):
+        await bridge.call(OWNER_MEDIA_CHUNK, unpinned_card)
+    received.id = 93
+    with pytest.raises(CommandRuntimeError, match="rx_attachment_unavailable"):
+        await bridge.call(OWNER_MEDIA_CHUNK, aged_card)
+    received.id = 92
     client.messages[62].noforwards = True
     with pytest.raises(CommandRuntimeError, match="rx_attachment_protected"):
         await bridge.call(OWNER_MEDIA_OPEN, args)
+    with pytest.raises(CommandRuntimeError, match="rx_attachment_protected"):
+        await bridge.call(OWNER_MEDIA_CHUNK, aged_card)
     client.messages[62].noforwards = False
     received.id = 93
     with pytest.raises(CommandRuntimeError, match="rx_attachment_unavailable"):

@@ -402,6 +402,11 @@ class TelegramRx:
 
     async def open(self, query: RxOpen, *, read_bytes: bool) -> dict[str, Any]:
         ref = self.decode(query.attachment_ref)
+        return await self._open_attachment(query, ref, read_bytes=read_bytes)
+
+    async def _open_attachment(
+        self, query: RxOpen, ref: dict[str, Any], *, read_bytes: bool,
+    ) -> dict[str, Any]:
         if ref.get("purpose") != "attachment" or ref.get("message_id") != query.message_id:
             raise CommandRuntimeError("rx_attachment_invalid")
         msg = await self.get(query.message_id)

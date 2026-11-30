@@ -84,8 +84,19 @@ class RxTokens:
         return self.cipher.encrypt(canonical([self.audience, payload])).decode()
 
     def decode(self, token: str) -> dict[str, Any]:
+        return self._decode(token, ttl=_TICKET_TTL)
+
+    def decode_owner_attachment(self, token: str) -> dict[str, Any]:
+        # An old card identifies the original. The caller must still authorize
+        # the current owner and verify the live Telegram attachment on each read.
+        payload = self._decode(token, ttl=None)
+        if payload.get("purpose") != "attachment" or type(payload.get("media_id")) is not int:
+            raise CommandRuntimeError("rx_attachment_invalid")
+        return payload
+
+    def _decode(self, token: str, *, ttl: int | None) -> dict[str, Any]:
         try:
-            decoded_aud, payload = json.loads(self.cipher.decrypt(token.encode(), ttl=_TICKET_TTL))
+            decoded_aud, payload = json.loads(self.cipher.decrypt(token.encode(), ttl=ttl))
             if decoded_aud != self.audience or not isinstance(payload, dict):
                 raise ValueError
             return payload
