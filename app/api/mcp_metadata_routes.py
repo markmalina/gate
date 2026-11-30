@@ -14,6 +14,7 @@ from app.api.mcp_watch_voice_work import TOOL_NAME as WATCH_WORK_TOOL_NAME, work
 from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
 from app.personal_telegram.by_contract import BY_INPUTS
 from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
+from app.personal_telegram.ru_history import HISTORY_TOOL
 from app.personal_telegram.group_contract import GROUP_INPUTS
 from app.personal_telegram.owner_media_contract import OWNER_MEDIA_CHUNK, OWNER_MEDIA_INPUTS
 from app.personal_telegram.rx_contract import RX_CHUNK, RX_INPUTS
@@ -215,6 +216,7 @@ def _personal_commands(settings: Settings) -> JsonObject:
                 *(BY_INPUTS if settings.gate_personal_by_tools_enabled else ()),
                 *(GROUP_INPUTS if settings.gate_personal_group_tools_enabled else ()),
                 *([DIALOGS_TOOL] if settings.gate_personal_dialog_catalog_enabled else []),
+                *([HISTORY_TOOL] if settings.gate_personal_ru_history_enabled else []),
                 *(
                     (name for name in OWNER_MEDIA_INPUTS if name != OWNER_MEDIA_CHUNK)
                     if settings.gate_personal_owner_media_tools_enabled else ()

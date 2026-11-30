@@ -211,31 +211,46 @@ def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, A
     raise CommandRuntimeError("dialog_cursor_invalid_or_expired")
 
 
-def _peer_card(peer_id: int, entry: dict[str, Any], tokens: RxTokens, as_of: int) -> DialogCard:
+def _peer_card(
+    peer_id: int, entry: dict[str, Any], tokens: RxTokens, as_of: int,
+    access_hash: int | None = None,
+) -> DialogCard:
     return DialogCard(
         **entry, peer_ref=tokens.encode({
             "purpose": "ru-dialog-peer-v1", "peer": peer_id, "entry": entry, "as_of": as_of,
+            "access_hash": access_hash,
         }),
     )
 
 
-def _select(query: DialogQuery, tokens: RxTokens, now: int) -> DialogPage:
-    assert query.peer_ref is not None
+def decode_dialog_ref(
+    reference: str, tokens: RxTokens, now: int,
+) -> tuple[int, CatalogEntry, int | None, int]:
     try:
-        ref = tokens.decode(query.peer_ref)
+        ref = tokens.decode(reference)
+        access_hash = ref.get("access_hash")
         if (
             ref.get("purpose") == "ru-dialog-peer-v1"
             and type(ref.get("peer")) is int
+            and (access_hash is None or type(access_hash) is int)
             and 0 <= now - ref["as_of"] <= SNAPSHOT_SECONDS
         ):
-            return DialogPage(
-                state="selected", as_of=datetime.fromtimestamp(ref["as_of"], UTC),
-                coverage="complete", items=[DialogCard(**ref["entry"], peer_ref=query.peer_ref)],
-                next_cursor=None, scanned=0, catalog_rpc_count=0,
-            )
+            entry = CatalogEntry.model_validate(ref["entry"])
+            return ref["peer"], entry, access_hash, ref["as_of"]
     except (CommandRuntimeError, KeyError, TypeError, ValidationError):
         pass
     raise CommandRuntimeError("dialog_peer_ref_invalid_or_expired")
+
+
+def _select(query: DialogQuery, tokens: RxTokens, now: int) -> DialogPage:
+    assert query.peer_ref is not None
+    _, entry, _, as_of = decode_dialog_ref(query.peer_ref, tokens, now)
+    return DialogPage(
+        state="selected", as_of=datetime.fromtimestamp(as_of, UTC),
+        coverage="complete",
+        items=[DialogCard(**entry.model_dump(), peer_ref=query.peer_ref)],
+        next_cursor=None, scanned=0, catalog_rpc_count=0,
+    )
 
 
 async def _scan(
@@ -290,7 +305,13 @@ async def _scan(
             else:
                 label = CONTROL_GROUP_TITLE
         entry = CatalogEntry(kind=kind, folder=state["folder"], label=label)
-        state["pending"].append([peer_id, entry.model_dump()])
+        access_hash = None
+        if kind in {"person", "bot", "channel", "supergroup"}:
+            try:
+                access_hash = utils.get_input_peer(entity).access_hash
+            except (TypeError, ValueError):
+                pass
+        state["pending"].append([peer_id, entry.model_dump(), access_hash])
     state["seen"] = sorted(seen)
     state["scanned"] += min(len(response.dialogs), limit)
     if isinstance(response, types.messages.DialogsSlice) and len(response.dialogs) >= limit:
@@ -332,7 +353,10 @@ async def read_dialog_catalog(
         coverage = "complete"
     return DialogPage(
         state="ok", as_of=datetime.fromtimestamp(state["as_of"], UTC), coverage=coverage,
-        items=[_peer_card(peer_id, entry, tokens, state["as_of"]) for peer_id, entry in pending],
+        items=[
+            _peer_card(peer, entry, tokens, state["as_of"], hashes[0] if hashes else None)
+            for peer, entry, *hashes in pending
+        ],
         next_cursor=tokens.encode(state) if has_next else None,
         scanned=state["scanned"], catalog_rpc_count=calls,
     )

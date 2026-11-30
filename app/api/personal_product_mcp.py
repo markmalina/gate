@@ -47,6 +47,7 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_PREPARE,
     OWNER_MEDIA_RESULT,
 )
+from app.personal_telegram.ru_history import HISTORY_PATH, HISTORY_TOOL, HistoryPage, HistoryQuery
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
     RX_CHUNK,
@@ -239,6 +240,30 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "are visible here. This call reads dialog metadata and never opens messages."
             ),
             "inputSchema": DialogQuery.model_json_schema(),
+            "outputSchema": {
+                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
+    if settings.gate_personal_ru_history_enabled:
+        output = HistoryPage.model_json_schema()
+        definitions = output.pop("$defs")
+        tools.append({
+            "name": HISTORY_TOOL,
+            "description": (
+                "Read bounded history or one exact message in selected Telegram RU dialogs. "
+                "Pass one peer_ref, two or three explicitly selected peer_refs, one "
+                "message_ref, or the last next_cursor. Use cursor alone for more. "
+                "Dates require a UTC offset. The start is inclusive and the end exclusive. "
+                "Filter a single dialog by an author_ref from a previous result if needed. "
+                "Text search covers enrolled owner controls. Other peers return metadata "
+                "and authorized navigation links. Never marks messages read or sends."
+            ),
+            "inputSchema": HistoryQuery.model_json_schema(),
             "outputSchema": {
                 "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
             },
@@ -780,17 +805,21 @@ async def dialog_product_call(
     is_group = name in GROUP_INPUTS
     is_owner_media = name in OWNER_MEDIA_INPUTS
     is_catalog = name == DIALOGS_TOOL
+    is_history = name == HISTORY_TOOL
     if (
         not product_available(settings)
         or (is_by and not settings.gate_personal_by_tools_enabled)
         or (is_group and not settings.gate_personal_group_tools_enabled)
         or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
         or (is_catalog and not settings.gate_personal_dialog_catalog_enabled)
+        or (is_history and not settings.gate_personal_ru_history_enabled)
     ):
         return _failure(request_id, "personal_product_disabled")
     models: Mapping[str, type[RxInput]]
     if is_catalog:
         models, path, receipt_prefix, dialog = {DIALOGS_TOOL: DialogQuery}, DIALOGS_PATH, "", "RU"
+    elif is_history:
+        models, path, receipt_prefix, dialog = {HISTORY_TOOL: HistoryQuery}, HISTORY_PATH, "", "RU"
     elif is_owner_media:
         models, path = OWNER_MEDIA_INPUTS, OWNER_MEDIA_PATH
         receipt_prefix, dialog = "media_", "RU owner media"
@@ -826,7 +855,9 @@ async def dialog_product_call(
                 },
                 json={
                     "tool": name,
-                    "arguments": query.model_dump(mode="json", exclude_unset=is_catalog),
+                    "arguments": query.model_dump(
+                        mode="json", exclude_unset=is_catalog or is_history,
+                    ),
                 },
             )
             response.raise_for_status()
@@ -854,6 +885,25 @@ async def dialog_product_call(
                 else f"Каталог RU: {len(page.items)}. Охват: {page.coverage}."
             )
             return tool_result(page.model_dump(mode="json"), text, request_id)
+    if is_history:
+        if payload.get("error") == "history_rate_limited":
+            wait = payload.get("retry_after")
+            if type(wait) is int and wait > 0:
+                return tool_error_result(
+                    request_id=request_id, code="history_rate_limited",
+                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    details={"sent": False, "retry_after": wait},
+                )
+        if "error" not in payload:
+            try:
+                history_page = HistoryPage.model_validate(payload)
+            except ValidationError:
+                return _failure(request_id, "history_response_invalid")
+            return tool_result(
+                history_page.model_dump(mode="json"),
+                f"История RU: {len(history_page.items)}. Охват: {history_page.coverage}.",
+                request_id,
+            )
     operation_id = payload.get("operation_id")
     receipt = (
         name in {

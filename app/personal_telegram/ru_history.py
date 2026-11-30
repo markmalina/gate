@@ -1,0 +1,577 @@
+"""Bounded RU history shared by all typed Telegram peers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from pydantic import AliasChoices, AwareDatetime, Field, model_validator
+
+from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.dialog_catalog import (
+    CONTROL_GROUP_TITLE,
+    CatalogEntry,
+    decode_dialog_ref,
+    normalize,
+)
+from app.personal_telegram.group_telegram import TelegramOwnerGroup
+from app.personal_telegram.rx_contract import RxInput
+from app.personal_telegram.rx_operations import RxTokens
+from app.personal_telegram.rx_telegram import _file
+
+HISTORY_TOOL = "gate_personal_ru_messages"
+HISTORY_PATH = "/gate-m/personal/ru-messages"
+_SCAN_PAGE = 50
+_SCAN_LIMIT = 400
+_MAX_ID = 2**31 - 2
+_MAX_PEERS = 3
+_REFERENCE_TTL = 1800
+Direction = Literal["incoming", "outgoing"]
+MessageKind = Literal[
+    "text", "photo", "voice", "video", "video_note", "audio", "document",
+    "sticker", "animation", "media", "service",
+]
+Author = Literal["ru", "by", "bot", "channel", "anonymous", "other"]
+_COVERAGE = Literal["complete", "more", "scan_limit"]
+_FILTERS = (
+    "from_at", "until", "text", "author", "author_ref", "direction", "kind", "topic",
+    "order", "count",
+)
+
+
+class HistoryQuery(RxInput):
+    peer_ref: str | None = Field(default=None, min_length=1, max_length=1600)
+    peer_refs: list[str] | None = Field(default=None, min_length=2, max_length=_MAX_PEERS)
+    message_ref: str | None = Field(default=None, min_length=1, max_length=3200)
+    cursor: str | None = Field(default=None, min_length=1, max_length=18000)
+    from_at: AwareDatetime | None = Field(
+        default=None, validation_alias=AliasChoices("from", "from_at")
+    )
+    until: AwareDatetime | None = None
+    text: str | None = Field(default=None, min_length=1, max_length=160)
+    author: Author | None = None
+    author_ref: str | None = Field(default=None, min_length=1, max_length=1600)
+    direction: Direction | None = None
+    kind: MessageKind | None = None
+    topic: int | None = Field(default=None, ge=1, le=_MAX_ID)
+    order: Literal["newest_first", "oldest_first"] = "newest_first"
+    count: int = Field(default=100, ge=1, le=200)
+    page_size: int = Field(default=10, ge=1, le=20)
+
+    @model_validator(mode="after")
+    def validate_target(self) -> HistoryQuery:
+        targets = (self.peer_ref, self.peer_refs, self.message_ref, self.cursor)
+        if sum(value is not None for value in targets) != 1:
+            raise ValueError("Specify one target, one list of selected targets, message or cursor")
+        if self.peer_refs is not None and any(not 0 < len(ref) <= 1600 for ref in self.peer_refs):
+            raise ValueError("Invalid dialog reference")
+        if self.from_at and self.until and self.from_at >= self.until:
+            raise ValueError("The start must precede the end")
+        if self.text is not None and not normalize(self.text):
+            raise ValueError("Search text is empty")
+        if self.cursor or self.message_ref:
+            allowed = {"cursor", "page_size"} if self.cursor else {"message_ref"}
+            if self.model_fields_set - allowed:
+                raise ValueError("Pass continuation or exact message without new filters")
+        return self
+
+    def filters(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", include=set(_FILTERS))
+
+
+class HistoryItem(RxInput):
+    message_ref: str
+    message_id: int = Field(gt=0, le=_MAX_ID)
+    chat: CatalogEntry
+    sent_at: AwareDatetime
+    edited_at: AwareDatetime | None = None
+    direction: Direction
+    author: Author
+    author_ref: str | None = None
+    signature: str | None = Field(default=None, max_length=256)
+    kind: MessageKind
+    text: str | None = Field(default=None, max_length=4096)
+    caption: str | None = Field(default=None, max_length=4096)
+    protected: bool
+    reply_to: str | None = None
+    forwarded_from: Literal["person", "channel", "hidden"] | None = None
+    album_id: str | None = None
+    link: str | None = None
+    topic: int | None = None
+
+
+class HistoryPage(RxInput):
+    state: Literal["ok", "empty", "partial"]
+    items: list[HistoryItem] = Field(max_length=20)
+    next_cursor: str | None = Field(max_length=18000)
+    coverage: _COVERAGE
+    scanned: int = Field(ge=0, le=_SCAN_LIMIT)
+    history_rpc_count: int = Field(ge=0, le=3 * _MAX_PEERS)
+    applied: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryTarget:
+    peer_id: int
+    entry: CatalogEntry
+    access_hash: int | None
+
+    def dump(self) -> list[Any]:
+        return [self.peer_id, self.entry.model_dump(), self.access_hash]
+
+    @classmethod
+    def load(cls, value: list[Any]) -> HistoryTarget:
+        peer, entry, access_hash = value
+        if type(peer) is not int or (access_hash is not None and type(access_hash) is not int):
+            raise ValueError("Invalid target")
+        return cls(peer, CatalogEntry.model_validate(entry), access_hash)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedHistory:
+    target: HistoryTarget
+    peer: Any
+    owner_id: int
+    by_id: int | None
+    bot_id: int | None
+    share_text: bool = False
+    restricted: bool = False
+    rpc_count: int = 0
+
+
+def _target_ref(ref: str, tokens: RxTokens) -> HistoryTarget:
+    peer, entry, access_hash, _ = decode_dialog_ref(ref, tokens, int(datetime.now(UTC).timestamp()))
+    return HistoryTarget(peer, entry, access_hash)
+
+
+def _ref(tokens: RxTokens, target: HistoryTarget, message_id: int) -> str:
+    return tokens.encode({
+        "purpose": "ru-history-message-v1", "target": target.dump(), "id": message_id,
+    })
+
+
+async def _resolve(
+    client: Any, target: HistoryTarget, owner_id: int, by_id: int | None, bot_id: int | None,
+) -> ResolvedHistory:
+    from telethon import utils  # type: ignore[import-untyped]
+    from telethon.tl import types  # type: ignore[import-untyped]
+
+    peer_id, peer_type = utils.resolve_id(target.peer_id)
+    kind = target.entry.kind
+    if kind == "saved" and peer_type is types.PeerUser and peer_id == owner_id:
+        return ResolvedHistory(target, types.InputPeerSelf(), owner_id, by_id, bot_id, True)
+    if peer_type is types.PeerChat and kind == "group":
+        if target.entry.label == CONTROL_GROUP_TITLE and by_id is not None:
+            group = TelegramOwnerGroup(client, owner_id, target.peer_id, by_id)
+            await group.resolve()
+            return ResolvedHistory(
+                target, group.peer, owner_id, by_id, bot_id, True, group.restricted_history, 1,
+            )
+        # Only the enrolled group is eligible to expose content to the model.
+        return ResolvedHistory(target, types.InputPeerChat(peer_id), owner_id, by_id, bot_id)
+    if target.access_hash is None:
+        raise CommandRuntimeError("history_reselect_dialog")
+    if peer_type is types.PeerUser and kind in {"person", "bot"} and peer_id != owner_id:
+        peer = types.InputPeerUser(peer_id, target.access_hash)
+        return ResolvedHistory(
+            target, peer, owner_id, by_id, bot_id, kind == "person" and peer_id == by_id,
+        )
+    if peer_type is types.PeerChannel and kind in {"channel", "supergroup"}:
+        peer = types.InputPeerChannel(peer_id, target.access_hash)
+        return ResolvedHistory(target, peer, owner_id, by_id, bot_id)
+    raise CommandRuntimeError("history_peer_mismatch")
+
+
+def _author(dialog: ResolvedHistory, row: Any) -> Author:
+    from telethon import utils
+    from telethon.tl import types
+
+    sender = getattr(row, "from_id", None)
+    if isinstance(sender, types.PeerUser):
+        if sender.user_id == dialog.owner_id:
+            return "ru"
+        if sender.user_id == dialog.by_id:
+            return "by"
+        if sender.user_id == dialog.bot_id:
+            return "bot"
+        return "other"
+    if sender is None:
+        peer_kind = dialog.target.entry.kind
+        if peer_kind == "channel" and getattr(row, "post", False):
+            return "channel"
+        if peer_kind == "saved" and row.out and not getattr(row, "saved_peer_id", None):
+            return "ru"
+        if peer_kind in {"person", "bot"}:
+            if row.out:
+                return "ru"
+            if dialog.target.peer_id == dialog.by_id:
+                return "by"
+            if dialog.target.peer_id == dialog.bot_id:
+                return "bot"
+            return "other"
+    if isinstance(sender, types.PeerChannel) and dialog.target.entry.kind == "channel":
+        if utils.get_peer_id(sender) == dialog.target.peer_id:
+            return "channel"
+    return "anonymous"
+
+
+def _sender_id(dialog: ResolvedHistory, row: Any, author: Author) -> int | None:
+    from telethon import utils
+
+    sender = getattr(row, "from_id", None)
+    if sender is not None:
+        return int(utils.get_peer_id(sender))
+    if author == "ru":
+        return dialog.owner_id
+    if dialog.target.entry.kind in {"person", "bot", "channel"}:
+        return dialog.target.peer_id
+    return None
+
+
+def _kind(row: Any) -> MessageKind:
+    from telethon.tl import types
+
+    if isinstance(row, types.MessageService):
+        return "service"
+    media = getattr(row, "media", None)
+    if media is None or isinstance(media, (types.MessageMediaEmpty, types.MessageMediaWebPage)):
+        return "text"
+    if isinstance(media, types.MessageMediaPhoto):
+        return "photo"
+    attachment = _file(row)
+    if attachment is not None:
+        media_kind: MessageKind = attachment[0]  # type: ignore[assignment]
+        return media_kind
+    return "media"
+
+
+def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem | None:
+    from telethon import utils
+    from telethon.tl import types
+
+    if not isinstance(row, (types.Message, types.MessageService)):
+        return None
+    target = dialog.target
+    if utils.get_peer_id(row.peer_id) != target.peer_id:
+        raise CommandRuntimeError("history_peer_mismatch")
+    if not isinstance(row.date, datetime) or row.date.utcoffset() is None:
+        raise CommandRuntimeError("history_provider_response_invalid")
+    author, kind = _author(dialog, row), _kind(row)
+    sender_id = _sender_id(dialog, row, author)
+    restricted = bool(
+        dialog.restricted or getattr(row, "noforwards", False)
+        or getattr(row, "ttl_period", None)
+        or getattr(getattr(row, "media", None), "ttl_seconds", None)
+    )
+    forwarded = getattr(row, "fwd_from", None)
+    saved_peer = getattr(row, "saved_peer_id", None)
+    share = (
+        dialog.share_text and not restricted and author in {"ru", "by"}
+        and kind != "service" and forwarded is None
+        and (saved_peer is None or utils.get_peer_id(saved_peer) == target.peer_id)
+    )
+    raw = getattr(row, "message", None) if share else None
+    content = (raw[:4096] or None) if isinstance(raw, str) else None
+    reply = getattr(row, "reply_to", None)
+    reply_id = getattr(reply, "reply_to_msg_id", None)
+    reply_peer = getattr(reply, "reply_to_peer_id", None)
+    same_peer = reply_peer is None or utils.get_peer_id(reply_peer) == target.peer_id
+    topic = getattr(reply, "reply_to_top_id", None)
+    if topic is None and getattr(reply, "forum_topic", False):
+        topic = reply_id
+    origin = getattr(forwarded, "from_id", None)
+    kind_of_origin: Literal["person", "channel", "hidden"] | None = None
+    if forwarded is not None:
+        kind_of_origin = (
+            "channel" if isinstance(origin, types.PeerChannel) else
+            "person" if isinstance(origin, types.PeerUser) else "hidden"
+        )
+    album = getattr(row, "grouped_id", None)
+    link = None
+    if target.entry.kind in {"channel", "supergroup"} and not restricted:
+        channel_id, _ = utils.resolve_id(target.peer_id)
+        link = f"https://t.me/c/{channel_id}/{row.id}"
+    author_ref = None if sender_id is None else tokens.encode({
+        "purpose": "ru-history-author-v1", "peer": target.peer_id, "sender": sender_id,
+    })
+    return HistoryItem(
+        message_ref=_ref(tokens, target, row.id), message_id=row.id, chat=target.entry,
+        sent_at=row.date.astimezone(UTC), edited_at=getattr(row, "edit_date", None),
+        direction="outgoing" if row.out else "incoming", author=author,
+        author_ref=author_ref, kind=kind,
+        signature=(getattr(row, "post_author", "") or "")[:256] or None if share else None,
+        text=content if kind == "text" else None,
+        caption=content if kind not in {"text", "service"} else None, protected=restricted,
+        reply_to=_ref(tokens, target, reply_id) if same_peer and type(reply_id) is int
+        and 0 < reply_id <= _MAX_ID else None,
+        forwarded_from=kind_of_origin, album_id=str(album) if album is not None else None,
+        link=link, topic=topic,
+    )
+
+
+def _matches(item: HistoryItem, query: HistoryQuery) -> bool:
+    return (
+        (query.from_at is None or item.sent_at >= query.from_at)
+        and (query.until is None or item.sent_at < query.until)
+        and (query.direction is None or item.direction == query.direction)
+        and (query.kind is None or item.kind == query.kind)
+        and (query.author is None or item.author == query.author)
+        and (query.topic is None or item.topic == query.topic)
+        and (query.text is None
+             or normalize(query.text) in normalize(item.text or item.caption or ""))
+    )
+
+
+async def _history_rows(
+    client: Any, peer: Any, *, offset: int, limit: int, reverse: bool = False,
+) -> tuple[list[Any], bool]:
+    from telethon.tl import functions, types
+
+    result = await client(functions.messages.GetHistoryRequest(
+        peer=peer, offset_id=offset + 1 if reverse else offset,
+        offset_date=None, add_offset=-limit if reverse else 0, limit=limit,
+        max_id=0, min_id=0, hash=0,
+    ))
+    if not isinstance(result, (types.messages.Messages, types.messages.MessagesSlice,
+                               types.messages.ChannelMessages)):
+        raise CommandRuntimeError("history_provider_response_invalid")
+    rows = result.messages
+    if len(rows) > limit:
+        raise CommandRuntimeError("history_provider_response_invalid")
+    complete = not rows or isinstance(result, types.messages.Messages)
+    return list(reversed(rows)) if reverse else rows, complete
+
+
+async def _exact(
+    client: Any, dialog: ResolvedHistory, message_id: int, tokens: RxTokens,
+) -> HistoryItem:
+    from telethon import utils
+    from telethon.tl import types
+
+    # GetMessages for non-channels uses an account-wide ID. Verify the returned peer.
+    row = await client.get_messages(dialog.peer, ids=message_id)
+    if (
+        not isinstance(row, (types.Message, types.MessageService))
+        or row.id != message_id or utils.get_peer_id(row.peer_id) != dialog.target.peer_id
+    ):
+        raise CommandRuntimeError("history_message_not_found")
+    item = _project(dialog, row, tokens)
+    assert item is not None
+    return item
+
+
+@dataclass(slots=True)
+class HistoryPosition:
+    snapshot: int
+    boundary: int
+    exhausted: bool = False
+
+
+@dataclass(slots=True)
+class HistoryStream:
+    dialog: ResolvedHistory
+    position: HistoryPosition
+    rows: list[Any]
+    ends: bool
+    index: int = 0
+
+    def head(self) -> Any | None:
+        if self.index < len(self.rows):
+            return self.rows[self.index]
+        return None
+
+    def advance(self, message_id: int) -> None:
+        self.position.boundary = message_id
+        self.index += 1
+        if self.index == len(self.rows) and self.ends:
+            self.position.exhausted = True
+
+
+def _continuation(
+    tokens: RxTokens, query: HistoryQuery, now: int,
+) -> tuple[HistoryQuery, list[HistoryTarget], list[HistoryPosition], int, int, int]:
+    assert query.cursor is not None
+    try:
+        data = tokens.decode(query.cursor)
+        if data["purpose"] != "ru-history-page-v1" or not 0 <= now - data["at"] <= _REFERENCE_TTL:
+            raise ValueError("Expired")
+        targets = [HistoryTarget.load(x) for x in data["targets"]]
+        positions = [HistoryPosition(*x) for x in data["positions"]]
+        if not 1 <= len(targets) == len(positions) <= _MAX_PEERS:
+            raise ValueError("Invalid stream count")
+        restored = HistoryQuery.model_validate({
+            **data["filter"], "peer_ref": "restored",
+            "page_size": query.page_size if "page_size" in query.model_fields_set else data["size"],
+        })
+        return restored, targets, positions, data["scanned"], data["emitted"], data["at"]
+    except (CommandRuntimeError, KeyError, TypeError, ValueError):
+        raise CommandRuntimeError("history_cursor_invalid_or_expired") from None
+
+
+async def _stream(
+    client: Any, dialog: ResolvedHistory, position: HistoryPosition, *, reverse: bool, limit: int,
+) -> HistoryStream:
+    from telethon import utils
+
+    if position.exhausted:
+        return HistoryStream(dialog, position, [], True)
+    rows, ends = await _history_rows(
+        client, dialog.peer, offset=position.boundary, reverse=reverse, limit=limit,
+    )
+    previous = position.boundary
+    bounded = []
+    for row in rows:
+        if not 0 < row.id <= _MAX_ID or (row.id <= previous if reverse else row.id >= previous):
+            raise CommandRuntimeError("history_provider_order_invalid")
+        previous = row.id
+        if row.id > position.snapshot:
+            ends = True
+            break
+        if getattr(row, "peer_id", None) is not None:
+            if utils.get_peer_id(row.peer_id) != dialog.target.peer_id:
+                raise CommandRuntimeError("history_peer_mismatch")
+        bounded.append(row)
+    if not bounded:
+        position.exhausted = True
+    return HistoryStream(dialog, position, bounded, ends)
+
+
+async def _read_history(
+    client: Any, requested: HistoryQuery, tokens: RxTokens, *,
+    owner_id: int, by_id: int | None, bot_id: int | None,
+) -> HistoryPage:
+    now, scanned, emitted, calls = int(datetime.now(UTC).timestamp()), 0, 0, 0
+    query = requested
+    positions: list[HistoryPosition] = []
+    if query.message_ref is not None:
+        try:
+            value = tokens.decode(query.message_ref)
+            target, message_id = HistoryTarget.load(value["target"]), value["id"]
+            if value["purpose"] != "ru-history-message-v1" or not 0 < message_id <= _MAX_ID:
+                raise ValueError("Wrong reference")
+        except (CommandRuntimeError, KeyError, TypeError, ValueError):
+            raise CommandRuntimeError("history_message_ref_invalid_or_expired") from None
+        dialog = await _resolve(client, target, owner_id, by_id, bot_id)
+        exact = await _exact(client, dialog, message_id, tokens)
+        return HistoryPage(
+            state="ok", items=[exact], coverage="complete", next_cursor=None,
+            scanned=1, history_rpc_count=dialog.rpc_count + 1, applied={},
+        )
+    if query.cursor:
+        query, targets, positions, scanned, emitted, now = _continuation(tokens, query, now)
+    else:
+        refs = query.peer_refs or ([query.peer_ref] if query.peer_ref else [])
+        targets = [_target_ref(ref, tokens) for ref in refs]
+        if len({target.peer_id for target in targets}) != len(targets):
+            raise CommandRuntimeError("history_duplicate_dialog")
+    author_id = None
+    if query.author_ref is not None:
+        try:
+            selected_author = tokens.decode(query.author_ref)
+            if (
+                selected_author["purpose"] != "ru-history-author-v1"
+                or len(targets) != 1 or selected_author["peer"] != targets[0].peer_id
+                or type(selected_author["sender"]) is not int
+            ):
+                raise ValueError("Author does not identify a sender in this dialog")
+            author_id = selected_author["sender"]
+        except (CommandRuntimeError, KeyError, TypeError, ValueError):
+            raise CommandRuntimeError("history_author_ref_invalid_or_expired") from None
+    reverse = query.order == "oldest_first"
+    streams = []
+    # Individual reads are deliberately bounded. Merge only as long as the next
+    # candidate of every active stream is known.
+    budget = min(_SCAN_PAGE, _SCAN_LIMIT - scanned)
+    for index, target in enumerate(targets):
+        if positions and index < len(positions) and positions[index].exhausted:
+            continue
+        dialog = await _resolve(client, target, owner_id, by_id, bot_id)
+        calls += dialog.rpc_count
+        if query.text is not None and (not dialog.share_text or dialog.restricted):
+            raise CommandRuntimeError("history_search_requires_control_dialog")
+        if index == len(positions):
+            top, _ = await _history_rows(client, dialog.peer, offset=0, limit=1)
+            calls += 1
+            snapshot = top[0].id if top else 0
+            if not 0 <= snapshot <= _MAX_ID:
+                raise CommandRuntimeError("history_provider_response_invalid")
+            boundary = 0 if reverse else snapshot + 1
+            positions.append(HistoryPosition(snapshot, boundary, not snapshot))
+        position = positions[index]
+        if not position.exhausted and budget > 0:
+            streams.append(await _stream(client, dialog, position, reverse=reverse, limit=budget))
+            calls += 1
+
+    items: list[HistoryItem] = []
+    cap = min(query.page_size, query.count - emitted)
+    while scanned < _SCAN_LIMIT and budget > 0 and len(items) < cap:
+        active = [stream for stream in streams if not stream.position.exhausted]
+        if not active or any(stream.head() is None for stream in active):
+            break
+
+        def key(stream: HistoryStream) -> tuple[datetime, int, int]:
+            row = stream.head()
+            assert row is not None
+            date = getattr(row, "date", None)
+            return (
+                date if date is not None else datetime.min.replace(tzinfo=UTC),
+                stream.dialog.target.peer_id, row.id,
+            )
+
+        selected = (min if reverse else max)(active, key=key)
+        row = selected.head()
+        assert row is not None
+        selected.advance(row.id)
+        budget -= 1
+        scanned += 1
+        item = _project(selected.dialog, row, tokens)
+        if (
+            item is not None and _matches(item, query)
+            and (author_id is None or _sender_id(selected.dialog, row, item.author) == author_id)
+        ):
+            items.append(item)
+
+    emitted += len(items)
+    pending = emitted < query.count and any(not position.exhausted for position in positions)
+    coverage: _COVERAGE = "complete"
+    cursor = None
+    if pending:
+        coverage = "scan_limit" if scanned >= _SCAN_LIMIT else "more"
+        if coverage == "more":
+            cursor = tokens.encode({
+                "purpose": "ru-history-page-v1", "at": now,
+                "targets": [target.dump() for target in targets],
+                "positions": [
+                    [position.snapshot, position.boundary, position.exhausted]
+                    for position in positions
+                ],
+                "scanned": scanned, "emitted": emitted, "size": query.page_size,
+                "filter": query.filters(),
+            })
+    state: Literal["ok", "empty", "partial"] = (
+        "partial" if pending and len(items) < cap else "ok" if items else "empty"
+    )
+    return HistoryPage(
+        state=state, items=items, next_cursor=cursor, coverage=coverage, scanned=scanned,
+        history_rpc_count=calls, applied=query.filters(),
+    )
+
+
+async def read_ru_history(
+    client: Any, query: HistoryQuery, tokens: RxTokens, *, owner_id: int,
+    by_id: int | None, bot_id: int | None,
+) -> HistoryPage:
+    from telethon.errors import RPCError  # type: ignore[import-untyped]
+
+    try:
+        return await _read_history(
+            client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+        )
+    except RPCError as error:
+        if error.message in {
+            "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID",
+            "USER_ID_INVALID", "CHAT_ADMIN_REQUIRED", "USER_NOT_PARTICIPANT",
+        }:
+            raise CommandRuntimeError("history_dialog_unavailable") from None
+        raise
