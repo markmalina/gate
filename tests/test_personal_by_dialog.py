@@ -1,6 +1,6 @@
 """Exercise owner text dialogs without a real account or Telegram send."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -27,6 +27,7 @@ from app.personal_telegram.group_contract import (
     GroupSend,
 )
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
+from app.personal_telegram.owner_dialog_history import read_owner_history
 from app.personal_telegram.rx_contract import RX_RESULT
 from app.personal_telegram.rx_operations import DialogJournalScope, RxOperations, RxTokens
 from cryptography.fernet import Fernet
@@ -72,13 +73,13 @@ class Telegram:
         )
         return types.UpdateShortSentMessage(id=51, pts=1, pts_count=1, date=NOW)
 
-    async def get_messages(self, peer, *, ids=None, min_id=0, limit=10):
+    async def get_messages(self, peer, *, ids=None, min_id=0, limit=10, offset_id=0, search=None):
         assert peer.user_id == BY
         if ids is not None:
             if ids == 51 and self.lose_readback:
                 raise TimeoutError
             return self.messages.get(ids)
-        return [msg for msg in self.messages.values() if msg.id > min_id][:limit]
+        return page(self.messages, min_id, limit, offset_id, search)
 
 
 @pytest.fixture
@@ -233,11 +234,19 @@ class GroupTelegram:
         self.messages[key] = self.message(key, OWNER, request.message, reply)
         return types.UpdateShortSentMessage(id=key, pts=1, pts_count=1, date=NOW)
 
-    async def get_messages(self, peer, *, ids=None, min_id=0, limit=10):
+    async def get_messages(self, peer, *, ids=None, min_id=0, limit=10, offset_id=0, search=None):
         assert peer.chat_id == -GROUP
         if ids is not None:
             return self.messages.get(ids)
-        return [self.messages[i] for i in sorted(self.messages, reverse=True) if i > min_id][:limit]
+        return page(self.messages, min_id, limit, offset_id, search)
+
+
+def page(messages, min_id, limit, offset_id, search):
+    return [
+        messages[i] for i in sorted(messages, reverse=True)
+        if i > min_id and (not offset_id or i < offset_id)
+        and (not search or search.casefold() in messages[i].message.casefold())
+    ][:limit]
 
 
 @pytest.mark.anyio
@@ -314,3 +323,76 @@ def test_group_catalog_is_disabled_by_default_and_owner_scoped():
         tool["securitySchemes"] == [{"type": "oauth2", "scopes": [product.PRODUCT_OWNER_SCOPE]}]
         for tool in group_tools
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("group", [False, True])
+async def test_dialog_history_pages_search_and_peer_bound_cursor(group):
+    peer = GROUP if group else BY
+    client = GroupTelegram() if group else Telegram()
+    dialog = (
+        TelegramOwnerGroup(client, OWNER, peer, BY) if group
+        else TelegramBy(client, OWNER, peer, "ConfiguredBy")
+    )
+    await dialog.resolve()
+
+    def message(i, sender, body):
+        return types.Message(
+            id=i, peer_id=types.PeerChat(-GROUP) if group else types.PeerUser(BY),
+            date=NOW, message=body, from_id=types.PeerUser(sender), out=sender == OWNER,
+        )
+
+    client.messages = {
+        11: message(11, BY, "oldest"), 12: message(12, OWNER, "control in scope"),
+        13: message(13, BY, "control reply"), 14: message(14, OWNER, "most recent before"),
+    }
+    model = GroupRead if group else ByRead
+    tokens = RxTokens(b"h" * 32, peer, "work")
+    first = await read_owner_history(dialog, model(peer_id=peer, limit=2), tokens)
+    assert first["snapshot_id"] == 14
+    assert [m["message_id"] for m in first["messages"]] == [14, 13]
+    client.messages[15] = message(15, BY, "new record")
+    second = await read_owner_history(
+        dialog, model(peer_id=peer, limit=2, cursor=first["next_cursor"]), tokens,
+    )
+    assert [m["message_id"] for m in second["messages"]] == [12, 11]
+    assert second["snapshot_id"] == 14 and second["next_cursor"] is None
+
+    matches = await read_owner_history(dialog, model(
+        peer_id=peer, search="control", sender_id=BY, kind="text",
+        start_at=NOW - timedelta(seconds=1), end_at=NOW + timedelta(seconds=1),
+    ), tokens)
+    assert [m["message_id"] for m in matches["messages"]] == [13]
+    empty = await read_owner_history(dialog, model(peer_id=peer, search="absent"), tokens)
+    assert empty["state"] == "empty" and empty["messages"] == []
+    with pytest.raises(CommandRuntimeError, match="dialog_history_cursor_invalid_or_expired"):
+        await read_owner_history(dialog, model(
+            peer_id=peer, search="different", cursor=first["next_cursor"],
+        ), tokens)
+    with pytest.raises(CommandRuntimeError, match="dialog_history_cursor_invalid_or_expired"):
+        await read_owner_history(dialog, model(peer_id=peer, cursor=first["next_cursor"]),
+                                 RxTokens(b"h" * 32, 404, "work"))
+    with pytest.raises(CommandRuntimeError, match="dialog_history_cursor_invalid_or_expired"):
+        await read_owner_history(dialog, model(peer_id=peer, cursor="expired"), tokens)
+
+
+@pytest.mark.anyio
+async def test_filtered_group_history_distinguishes_partial_and_unavailable(journal):
+    client = GroupTelegram()
+    client.messages = {i: client.message(i, OWNER, str(i)) for i in range(1, 44)}
+    client.messages[1] = client.message(1, BY, "older match")
+
+    async def with_group(action):
+        group = TelegramOwnerGroup(client, OWNER, GROUP, BY)
+        await group.resolve()
+        return await action(group)
+
+    bridge = GroupBridge(GROUP, journal, with_group)
+    query = GroupRead(peer_id=GROUP, sender_id=BY)
+    first = await bridge.call(query)
+    assert first["state"] == "partial" and first["messages"] == [] and first["next_cursor"]
+    next_page = await bridge.call(query.model_copy(update={"cursor": first["next_cursor"]}))
+    assert [m["message_id"] for m in next_page["messages"]] == [1]
+    client.chat.left = True
+    unavailable = await bridge.call(query)
+    assert unavailable["state"] == "unavailable" and unavailable["messages"] == []

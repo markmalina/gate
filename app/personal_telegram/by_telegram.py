@@ -57,15 +57,13 @@ class OwnerTelegramDialog(ABC):
     async def read(self, query: ByRead) -> dict[str, Any]:
         if query.message_id is not None:
             messages = [await self.get(query.message_id)]
-        elif query.after_id is not None:
+        else:
+            assert query.after_id is not None
             await self.get(query.after_id)
             recent = await self.client.get_messages(self.peer, min_id=query.after_id, limit=10)
             messages = [
                 m for m in recent if self.verify(m) and not m.out and m.id > query.after_id
             ][:query.limit]
-        else:
-            recent = await self.client.get_messages(self.peer, limit=query.limit)
-            messages = [m for m in recent if self.verify(m)]
         return {
             "state": "ok" if messages or query.after_id is None else "awaiting_reply",
             "peer_id": self.peer_id,
