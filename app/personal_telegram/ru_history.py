@@ -20,6 +20,7 @@ from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.rx_contract import RxInput
 from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.rx_telegram import _file
+from app.personal_telegram.saved_messages_read import is_owned_saved_message
 
 HISTORY_TOOL = "gate_personal_ru_messages"
 HISTORY_PATH = "/gate-m/personal/ru-messages"
@@ -258,7 +259,9 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
         raise CommandRuntimeError("history_peer_mismatch")
     if not isinstance(row.date, datetime) or row.date.utcoffset() is None:
         raise CommandRuntimeError("history_provider_response_invalid")
-    author, kind = _author(dialog, row), _kind(row)
+    owned_saved = target.entry.kind == "saved" and is_owned_saved_message(row, dialog.owner_id)
+    author: Author = "ru" if owned_saved else _author(dialog, row)
+    kind = _kind(row)
     sender_id = _sender_id(dialog, row, author)
     restricted = bool(
         dialog.restricted or getattr(row, "noforwards", False)
@@ -299,7 +302,7 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
     return HistoryItem(
         message_ref=_ref(tokens, target, row.id), message_id=row.id, chat=target.entry,
         sent_at=row.date.astimezone(UTC), edited_at=getattr(row, "edit_date", None),
-        direction="outgoing" if row.out else "incoming", author=author,
+        direction="outgoing" if row.out or owned_saved else "incoming", author=author,
         author_ref=author_ref, kind=kind,
         signature=(getattr(row, "post_author", "") or "")[:256] or None if share else None,
         text=content if kind == "text" else None,

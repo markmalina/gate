@@ -73,8 +73,23 @@ class SavedReadResult(BaseModel):
         raise CommandRuntimeError("saved_messages_response_invalid")
 
 
-def _project_messages(response: Any, owner_id: int, limit: int) -> list[SavedMessage]:
+def is_owned_saved_message(message: Any, owner_id: int) -> bool:
     from telethon.tl import types  # type: ignore[import-untyped]
+
+    def is_owner(peer: Any) -> bool:
+        return isinstance(peer, types.PeerUser) and bool(peer.user_id == owner_id)
+
+    return (
+        isinstance(message, types.Message)
+        and is_owner(message.peer_id)
+        and message.fwd_from is None
+        and (message.saved_peer_id is None or is_owner(message.saved_peer_id))
+        and (message.from_id is None or is_owner(message.from_id))
+    )
+
+
+def _project_messages(response: Any, owner_id: int, limit: int) -> list[SavedMessage]:
+    from telethon.tl import types
 
     messages = getattr(response, "messages", None)
     if not isinstance(messages, list) or len(messages) > limit:
@@ -89,11 +104,7 @@ def _project_messages(response: Any, owner_id: int, limit: int) -> list[SavedMes
             continue
         if not isinstance(message, types.Message) or not is_owner(message.peer_id):
             raise CommandRuntimeError("saved_messages_response_invalid")
-        owned = (
-            message.fwd_from is None
-            and (message.saved_peer_id is None or is_owner(message.saved_peer_id))
-            and (message.from_id is None or is_owner(message.from_id))
-        )
+        owned = is_owned_saved_message(message, owner_id)
         results[message.id] = SavedMessage(
             telegram_message_id=message.id,
             telegram_sent_at=message.date,
