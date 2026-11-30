@@ -1,5 +1,7 @@
 """Exercise owner text dialogs without a real account or Telegram send."""
 
+import base64
+import hashlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -8,6 +10,7 @@ import pytest
 from app.api import personal_product_mcp as product
 from app.core.config import Settings
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram import owner_media_bridge
 from app.personal_telegram.by_bridge import ByBridge, GroupBridge
 from app.personal_telegram.by_contract import BY_INPUTS, DIRECTION, ByExecute, ByRead, BySend
 from app.personal_telegram.by_telegram import TelegramBy
@@ -28,8 +31,26 @@ from app.personal_telegram.group_contract import (
 )
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.owner_dialog_history import read_owner_history
+from app.personal_telegram.owner_media_contract import (
+    OWNER_MEDIA_CHUNK,
+    OWNER_MEDIA_EXECUTE,
+    OWNER_MEDIA_FIND,
+    OWNER_MEDIA_INPUTS,
+    OWNER_MEDIA_OPEN,
+    OWNER_MEDIA_PREPARE,
+    OwnerMediaExecute,
+    OwnerMediaFind,
+    OwnerMediaOpen,
+    OwnerMediaSend,
+)
 from app.personal_telegram.rx_contract import RX_RESULT
-from app.personal_telegram.rx_operations import DialogJournalScope, RxOperations, RxTokens
+from app.personal_telegram.rx_operations import (
+    DialogJournalScope,
+    RxOperations,
+    RxTokens,
+    canonical,
+)
+from app.personal_telegram.rx_telegram import MediaDeliveryUnknown, Upload
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -396,3 +417,169 @@ async def test_filtered_group_history_distinguishes_partial_and_unavailable(jour
     client.chat.left = True
     unavailable = await bridge.call(query)
     assert unavailable["state"] == "unavailable" and unavailable["messages"] == []
+
+
+@pytest.mark.anyio
+async def test_owner_media_sha_send_repeat_and_original_download(journal, monkeypatch):
+    data = b"Owner-only attachment fixture\n"
+    sha256 = hashlib.sha256(data).hexdigest()
+    received = types.Document(
+        92, 1, b"fixture", NOW, "text/plain", len(data), 1,
+        [types.DocumentAttributeFilename("fixture.txt")],
+    )
+
+    class MediaClient(GroupTelegram):
+        async def upload_file(self, original, *, file_name):
+            assert original == data and file_name == "fixture.txt"
+            return types.InputFile(1, 1, file_name, "")
+
+        async def __call__(self, request):
+            if not isinstance(request, functions.messages.SendMediaRequest):
+                return await super().__call__(request)
+            assert request.peer.chat_id == -GROUP
+            self.sends.append(request)
+            message = self.message(61, OWNER, request.message)
+            message.media = types.MessageMediaDocument(document=received)
+            self.messages[61] = message
+            return types.UpdateShortSentMessage(id=61, pts=1, pts_count=1, date=NOW)
+
+        def iter_download(self, location, **kwargs):
+            assert location.id == 92 and kwargs["offset"] == 0
+
+            class Content:
+                async def __aiter__(self):
+                    yield data
+
+                async def close(self):
+                    pass
+
+            return Content()
+
+    client = MediaClient()
+    journal = RxOperations(
+        journal.store, RxTokens(b"m" * 32, GROUP, "work"), b"media-signing", "work",
+        DialogJournalScope(
+            "owner_dialog_media", f"chat:{GROUP}", "media_", {"ru_to_group_media": 30},
+        ),
+    )
+
+    async def with_dialog(action):
+        dialog = TelegramOwnerGroup(client, OWNER, GROUP, BY)
+        await dialog.resolve()
+        return await action(dialog)
+
+    async def read_work(_query, hosts):
+        assert hosts == ("files.oaiusercontent.com",)
+        return [Upload("fixture.txt", "text/plain", sha256, data)]
+
+    monkeypatch.setattr(owner_media_bridge, "download_work_files", read_work)
+    bridge = owner_media_bridge.OwnerMediaBridge(
+        GROUP, journal, with_dialog, ("files.oaiusercontent.com",),
+    )
+    query = OwnerMediaSend(
+        peer_id=GROUP, payload={"kind": "document", "text": "fixture caption"},
+        files=[{"file_id": "file_fixture", "download_url": "https://files.oaiusercontent.com/f?s=1"}],
+    )
+    preview = await bridge.call(OWNER_MEDIA_PREPARE, query)
+    assert preview["files"][0]["sha256"] == sha256
+    execute = OwnerMediaExecute(**query.model_dump(), approval=preview["approval"])
+
+    async def changed_work(_query, _hosts):
+        other = b"different"
+        return [Upload("fixture.txt", "text/plain", hashlib.sha256(other).hexdigest(), other)]
+
+    monkeypatch.setattr(owner_media_bridge, "download_work_files", changed_work)
+    with pytest.raises(CommandRuntimeError, match="owner_media_approval_changed"):
+        await bridge.call(OWNER_MEDIA_EXECUTE, execute)
+    assert not client.sends
+    monkeypatch.setattr(owner_media_bridge, "download_work_files", read_work)
+    receipt = await bridge.call(OWNER_MEDIA_EXECUTE, execute)
+    assert receipt["state"] == "succeeded" and receipt["telegram_message_ids"] == [61]
+    assert await bridge.call(OWNER_MEDIA_EXECUTE, execute) == receipt
+    assert len(client.sends) == 1 and client.sends[0].message == "fixture caption"
+
+    client.messages[62] = client.message(62, BY, "BY original")
+    client.messages[62].media = types.MessageMediaDocument(document=received)
+    link = await bridge.call(OWNER_MEDIA_FIND, OwnerMediaFind(peer_id=GROUP, message_id=62))
+    args = OwnerMediaOpen(peer_id=GROUP, message_id=62, attachment_ref=link["attachment_ref"])
+    result = await bridge.call(OWNER_MEDIA_OPEN, args)
+    assert result["peer_id"] == GROUP and result["filename"] == "fixture.txt"
+    block = await bridge.call(OWNER_MEDIA_CHUNK, args)
+    assert hashlib.sha256(base64.b64decode(block["base64"])).hexdigest() == sha256
+
+    reference = journal.tokens.decode(link["attachment_ref"])
+    expired = journal.tokens.cipher.encrypt_at_time(
+        canonical([journal.tokens.audience, reference]), int(NOW.timestamp()) - 3601,
+    ).decode()
+    with pytest.raises(CommandRuntimeError, match="invalid_or_expired"):
+        await bridge.call(OWNER_MEDIA_OPEN, args.model_copy(update={"attachment_ref": expired}))
+    with pytest.raises(CommandRuntimeError, match="owner_media_peer_mismatch"):
+        await bridge.call(OWNER_MEDIA_OPEN, args.model_copy(update={"peer_id": BY}))
+    client.messages[62].noforwards = True
+    with pytest.raises(CommandRuntimeError, match="rx_attachment_protected"):
+        await bridge.call(OWNER_MEDIA_OPEN, args)
+    client.messages[62].noforwards = False
+    received.id = 93
+    with pytest.raises(CommandRuntimeError, match="rx_attachment_unavailable"):
+        await bridge.call(OWNER_MEDIA_OPEN, args)
+
+
+@pytest.mark.anyio
+async def test_owner_media_keeps_partial_album_receipt_and_stops_replay(journal, monkeypatch):
+    data = b"fixture"
+    item = Upload("fixture.jpg", "image/jpeg", hashlib.sha256(data).hexdigest(), data)
+    client = GroupTelegram()
+    journal = RxOperations(
+        journal.store, RxTokens(b"m" * 32, GROUP, "work"), b"media-signing", "work",
+        DialogJournalScope(
+            "owner_dialog_media", f"chat:{GROUP}", "media_", {"ru_to_group_media": 30},
+        ),
+    )
+
+    async def with_dialog(action):
+        dialog = TelegramOwnerGroup(client, OWNER, GROUP, BY)
+        await dialog.resolve()
+        return await action(dialog)
+
+    async def read_work(_query, _hosts):
+        return [item, item]
+
+    sends = []
+
+    async def lose_one(*args):
+        sends.append(args)
+        raise MediaDeliveryUnknown([117])
+
+    monkeypatch.setattr(owner_media_bridge, "download_work_files", read_work)
+    monkeypatch.setattr(owner_media_bridge.OwnerMediaTransport, "send", lose_one)
+    bridge = owner_media_bridge.OwnerMediaBridge(GROUP, journal, with_dialog, ())
+    file = {"file_id": "file_fixture", "download_url": "https://files.oaiusercontent.com/f?s=1"}
+    query = OwnerMediaSend(
+        peer_id=GROUP, payload={"kind": "album", "items": [{"kind": "photo"}, {"kind": "photo"}]},
+        files=[file, {**file, "file_id": "file_second"}],
+    )
+    preview = await bridge.call(OWNER_MEDIA_PREPARE, query)
+    execute = OwnerMediaExecute(**query.model_dump(), approval=preview["approval"])
+    receipt = await bridge.call(OWNER_MEDIA_EXECUTE, execute)
+    assert receipt["state"] == "unknown" and receipt["telegram_acknowledged_ids"] == [117]
+    assert await bridge.call(OWNER_MEDIA_EXECUTE, execute) == receipt
+    assert len(sends) == 1
+
+
+def test_owner_media_catalog_and_viewer_bind_the_dialog_and_file():
+    settings = Settings(
+        GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
+        MCP_PUBLIC_RESOURCE_URL=product.MCP_RESOURCE,
+        GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("b" * 43),
+    )
+    assert not OWNER_MEDIA_INPUTS.keys() & {t["name"] for t in product.product_tools(settings)}
+    enabled = settings.model_copy(update={"gate_personal_owner_media_tools_enabled": True})
+    tools = {t["name"]: t for t in product.product_tools(enabled)}
+    assert OWNER_MEDIA_INPUTS.keys() <= tools.keys()
+    assert tools[OWNER_MEDIA_PREPARE]["_meta"]["openai/fileParams"] == ["files"]
+    assert tools[OWNER_MEDIA_OPEN]["_meta"]["ui"]["resourceUri"] == product.OWNER_MEDIA_UI_URI
+    assert tools[OWNER_MEDIA_CHUNK]["_meta"]["ui"]["visibility"] == ["app"]
+    html = product.saved_media_html(owner=True)
+    assert OWNER_MEDIA_CHUNK in html
+    assert "peer_id: file.peer_id" in html
+    assert "structuredContent.peer_id !== file.peer_id" in html

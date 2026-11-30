@@ -1,0 +1,181 @@
+"""Send and download files only within the verified owner dialogs."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+from uuid import UUID, uuid4
+
+from app.personal_telegram.by_bridge import ByBridge, ByCall, GroupBridge
+from app.personal_telegram.by_telegram import OwnerTelegramDialog
+from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.owner_media_contract import (
+    OWNER_MEDIA_CHUNK,
+    OwnerMediaExecute,
+    OwnerMediaFind,
+    OwnerMediaOpen,
+    OwnerMediaResult,
+    OwnerMediaSend,
+    OwnerMediaTarget,
+)
+from app.personal_telegram.rx_contract import MAX_MEDIA
+from app.personal_telegram.rx_operations import (
+    RxOperations,
+    RxTokens,
+    canonical,
+    download_work_files,
+)
+from app.personal_telegram.rx_telegram import MediaDeliveryUnknown, TelegramRx, Upload, _file
+
+
+class OwnerMediaTransport(TelegramRx):
+    """Reuse the file transport with a peer resolved and verified by the owner worker."""
+
+    def __init__(self, dialog: OwnerTelegramDialog, tokens: RxTokens):
+        self.dialog = dialog
+        self.client = dialog.client
+        self.peer = dialog.peer
+        self.encode = tokens.encode
+        self.decode = tokens.decode
+
+    async def get(self, message_id: int) -> Any:
+        return await self.dialog.get(message_id)
+
+    async def describe(self, message_id: int) -> dict[str, Any]:
+        message = await self.get(message_id)
+        return self.attachment(message)
+
+    def attachment(self, message: Any) -> dict[str, Any]:
+        if self.dialog.project(message)["protected"]:
+            raise CommandRuntimeError("owner_attachment_protected")
+        attachment = _file(message)
+        if attachment is None:
+            raise CommandRuntimeError("owner_attachment_unavailable")
+        kind, metadata, location = attachment
+        if not 0 < metadata["size"] <= MAX_MEDIA:
+            raise CommandRuntimeError("owner_attachment_size_limit")
+        return {
+            **metadata, "kind": kind, "message_id": message.id, "peer_id": self.dialog.peer_id,
+            "attachment_ref": self.encode({
+                "purpose": "attachment", "message_id": message.id, "size": metadata["size"],
+                "media_id": location.id,
+            }),
+        }
+
+    async def open_owner(self, query: OwnerMediaOpen, *, read_bytes: bool) -> dict[str, Any]:
+        if self.dialog.restricted_history:
+            raise CommandRuntimeError("owner_attachment_protected")
+        result = await self.open(query, read_bytes=read_bytes)
+        return {**result, "peer_id": self.dialog.peer_id}
+
+
+def _digest(query: OwnerMediaSend, files: list[Upload] | None = None) -> str:
+    normalized = {
+        "peer_id": query.peer_id, "payload": query.payload.model_dump(mode="json"),
+        "files": [file.model_dump(exclude={"download_url"}) for file in query.files],
+        "bytes": None if files is None else [file.public() for file in files],
+    }
+    return hashlib.sha256(canonical(normalized)).hexdigest()
+
+
+class OwnerMediaBridge:
+    def __init__(
+        self, peer_id: int, journal: RxOperations, with_telegram: ByCall, hosts: tuple[str, ...],
+    ):
+        self.peer_id = peer_id
+        self.journal = journal
+        self.with_telegram = with_telegram
+        self.hosts = hosts
+        self.direction = "ru_to_by_media" if peer_id > 0 else "ru_to_group_media"
+
+    def receipt(self, result: dict[str, Any]) -> dict[str, Any]:
+        if result["state"] == "running" or result.get("error") == "rx_delivery_unknown":
+            result = {**result, "state": "unknown", "error": "owner_media_delivery_unknown"}
+        return {**result, "peer_id": self.peer_id}
+
+    async def call(self, name: str, query: OwnerMediaTarget) -> dict[str, Any]:
+        if query.peer_id != self.peer_id:
+            raise CommandRuntimeError("owner_media_peer_mismatch")
+        tokens = self.journal.tokens
+        if isinstance(query, OwnerMediaFind):
+            attachment = await self.with_telegram(
+                lambda tg: OwnerMediaTransport(tg, tokens).describe(query.message_id),
+            )
+            return {"state": "ok", **attachment}
+        if isinstance(query, OwnerMediaOpen):
+            return await self.with_telegram(lambda tg: OwnerMediaTransport(tg, tokens).open_owner(
+                query, read_bytes=name == OWNER_MEDIA_CHUNK,
+            ))
+        if isinstance(query, OwnerMediaResult):
+            return self.receipt(await self.journal.get(UUID(hex=query.operation_id[6:])))
+        if not isinstance(query, OwnerMediaSend):
+            raise CommandRuntimeError("owner_media_invalid_arguments")
+        if isinstance(query, OwnerMediaExecute):
+            return await self.execute(query)
+        await self.with_telegram(lambda tg: tg.check_write(query.payload.reply_to))
+        files = await download_work_files(query, self.hosts)
+        operation = uuid4()
+        return {
+            "state": "prepared", "operation_id": "media_" + operation.hex,
+            "approval": tokens.encode({
+                "purpose": "owner-media", "operation": operation.hex,
+                "request": _digest(query), "digest": _digest(query, files),
+            }),
+            "peer_id": self.peer_id, "direction": self.direction,
+            "payload": query.payload.model_dump(mode="json", exclude_defaults=True),
+            "files": [file.public() for file in files],
+        }
+
+    async def execute(self, query: OwnerMediaExecute) -> dict[str, Any]:
+        from telethon.errors import RPCError  # type: ignore[import-untyped]
+
+        ticket = self.journal.tokens.decode(query.approval)
+        if ticket.get("purpose") != "owner-media" or ticket.get("request") != _digest(query):
+            raise CommandRuntimeError("owner_media_approval_changed")
+        operation = UUID(hex=ticket["operation"])
+        try:
+            return self.receipt(await self.journal.get(operation))
+        except CommandRuntimeError as exc:
+            if str(exc) != "rx_operation_not_found":
+                raise
+        files = await download_work_files(query, self.hosts)
+        if ticket.get("digest") != _digest(query, files):
+            raise CommandRuntimeError("owner_media_approval_changed")
+        kind = query.payload.kind
+        count = len(query.payload.items) if kind == "album" else 1
+        existing = await self.journal.reserve(
+            operation, ticket["digest"], self.direction, count, kind,
+        )
+        if existing is not None:
+            return self.receipt(existing)
+
+        async def send(dialog: OwnerTelegramDialog) -> list[int]:
+            await dialog.check_write(query.payload.reply_to)
+            adapter = OwnerMediaTransport(dialog, self.journal.tokens)
+            ids, _ = await adapter.send(
+                query.payload, files, self.journal.random_ids(operation, count), None,
+            )
+            return ids
+
+        state = "unknown"
+        code: str | None = "owner_media_delivery_unknown"
+        details = None
+        try:
+            ids = await self.with_telegram(send)
+            state, code = "succeeded", None
+            details = {"telegram_message_ids": ids, "files": [file.public() for file in files]}
+        except MediaDeliveryUnknown as exc:
+            details = {"telegram_acknowledged_ids": exc.acknowledged_ids}
+        except CommandRuntimeError as exc:
+            if str(exc) in ByBridge.pre_send_errors | GroupBridge.pre_send_errors:
+                state, code = "rejected", str(exc)
+        except RPCError as exc:
+            if exc.message in {
+                "CHAT_WRITE_FORBIDDEN", "CHAT_SEND_MEDIA_FORBIDDEN", "MEDIA_INVALID",
+            }:
+                state, code = "rejected", "owner_media_telegram_denied"
+        except (TimeoutError, OSError, ValueError):
+            pass
+        finally:
+            final = await self.journal.finish(operation, state=state, code=code, details=details)
+        return self.receipt(final)

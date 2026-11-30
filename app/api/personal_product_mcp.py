@@ -36,6 +36,16 @@ from app.personal_telegram.group_contract import (
     GROUP_READ,
     GROUP_RESULT,
 )
+from app.personal_telegram.owner_media_contract import (
+    OWNER_MEDIA_CHUNK,
+    OWNER_MEDIA_EXECUTE,
+    OWNER_MEDIA_FIND,
+    OWNER_MEDIA_INPUTS,
+    OWNER_MEDIA_OPEN,
+    OWNER_MEDIA_PATH,
+    OWNER_MEDIA_PREPARE,
+    OWNER_MEDIA_RESULT,
+)
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
     RX_CHUNK,
@@ -82,6 +92,7 @@ MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
 SAVED_MEDIA_PATH = "/mcp/personal/saved-media"
 SAVED_MEDIA_UI_URI = "ui://gate-m/saved-media.html"
 RX_MEDIA_UI_URI = "ui://gate-m/rx-media.html"
+OWNER_MEDIA_UI_URI = "ui://gate-m/owner-media.html"
 SAVED_MEDIA_UI_MIME = "text/html;profile=mcp-app"
 SAVED_MEDIA_CHUNK_TOOL = "gate_saved_media_view_chunk"
 PRODUCT_OWNER_SCOPE = "gate:personal:owner"
@@ -212,6 +223,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         tools.extend(by_tools())
     if settings.gate_personal_group_tools_enabled:
         tools.extend(group_tools())
+    if settings.gate_personal_owner_media_tools_enabled:
+        tools.extend(owner_media_tools())
     return tools
 
 
@@ -323,7 +336,41 @@ def rx_tools() -> list[dict[str, Any]]:
     return tools
 
 
-def saved_media_ui(rx: bool = False) -> dict[str, str]:
+def owner_media_tools() -> list[dict[str, Any]]:
+    descriptions = {
+        OWNER_MEDIA_PREPARE: (
+            "Prepare attached Work files for your exact configured BY user or private group. "
+            "The preview includes the destination and fingerprints. Show it for approval."
+        ),
+        OWNER_MEDIA_EXECUTE: "Send the exact approved attachment draft through your RU account.",
+        OWNER_MEDIA_RESULT: "Get the durable receipt of an owner media operation without sending.",
+        OWNER_MEDIA_FIND: "Find attachment metadata by exact message ID in one configured dialog.",
+        OWNER_MEDIA_OPEN: "Open the verified original attachment in Work for viewing or download.",
+        OWNER_MEDIA_CHUNK: "Read one original attachment block for the owner media viewer.",
+    }
+    tools = owner_text_tools(
+        OWNER_MEDIA_INPUTS, descriptions, prepare=OWNER_MEDIA_PREPARE, execute=OWNER_MEDIA_EXECUTE,
+    )
+    for tool in tools:
+        name = tool["name"]
+        if name in {OWNER_MEDIA_PREPARE, OWNER_MEDIA_EXECUTE}:
+            tool["_meta"] = {"openai/fileParams": ["files"]}
+            fields = tool["inputSchema"]["$defs"]["WorkFile"]["properties"]
+            for field in ("file_name", "mime_type"):
+                fields[field] = {"type": "string"}
+        if name == OWNER_MEDIA_OPEN:
+            tool["_meta"] = {"ui": {"resourceUri": OWNER_MEDIA_UI_URI}}
+        if name == OWNER_MEDIA_CHUNK:
+            tool["_meta"] = {"ui": {"visibility": ["app"]}}
+    return tools
+
+
+def saved_media_ui(rx: bool = False, *, owner: bool = False) -> dict[str, str]:
+    if owner:
+        return {
+            "uri": OWNER_MEDIA_UI_URI, "name": "Owner dialog original file",
+            "mimeType": SAVED_MEDIA_UI_MIME,
+        }
     return {
         "uri": RX_MEDIA_UI_URI if rx else SAVED_MEDIA_UI_URI,
         "name": "RX original file" if rx else "RU Saved Messages media player",
@@ -331,8 +378,20 @@ def saved_media_ui(rx: bool = False) -> dict[str, str]:
     }
 
 
-def saved_media_html(rx: bool = False) -> str:
+def saved_media_html(rx: bool = False, *, owner: bool = False) -> str:
     html = Path(__file__).with_name("saved_media_viewer.html").read_text(encoding="utf-8")
+    if owner:
+        return (
+            html.replace(SAVED_MEDIA_CHUNK_TOOL, OWNER_MEDIA_CHUNK)
+            .replace("offset, length}", "offset, peer_id: file.peer_id}")
+            .replace(
+                "block.structuredContent.size !== file.size",
+                "block.structuredContent.size !== file.size "
+                "|| block.structuredContent.peer_id !== file.peer_id",
+            )
+            .replace("const rxMode = false", "const rxMode = true")
+            .replace("RU Saved Messages media", "Owner dialog original file")
+        )
     if rx:
         return (
             html.replace(SAVED_MEDIA_CHUNK_TOOL, RX_CHUNK)
@@ -693,14 +752,19 @@ async def dialog_product_call(
 ) -> dict[str, Any]:
     is_by = name in BY_INPUTS
     is_group = name in GROUP_INPUTS
+    is_owner_media = name in OWNER_MEDIA_INPUTS
     if (
         not product_available(settings)
         or (is_by and not settings.gate_personal_by_tools_enabled)
         or (is_group and not settings.gate_personal_group_tools_enabled)
+        or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
     ):
         return _failure(request_id, "personal_product_disabled")
     models: Mapping[str, type[RxInput]]
-    if is_group:
+    if is_owner_media:
+        models, path = OWNER_MEDIA_INPUTS, OWNER_MEDIA_PATH
+        receipt_prefix, dialog = "media_", "RU owner media"
+    elif is_group:
         models, path, receipt_prefix, dialog = GROUP_INPUTS, GROUP_BRIDGE_PATH, "group_", "RU group"
     elif is_by:
         models, path, receipt_prefix, dialog = BY_INPUTS, BY_BRIDGE_PATH, "by_", "RU ↔ BY"
@@ -740,7 +804,10 @@ async def dialog_product_call(
         return _failure(request_id, "rx_worker_unavailable")
     operation_id = payload.get("operation_id")
     receipt = (
-        name in {RX_EXECUTE, RX_RESULT, BY_EXECUTE, BY_RESULT, GROUP_EXECUTE, GROUP_RESULT}
+        name in {
+            RX_EXECUTE, RX_RESULT, BY_EXECUTE, BY_RESULT, GROUP_EXECUTE, GROUP_RESULT,
+            OWNER_MEDIA_EXECUTE, OWNER_MEDIA_RESULT,
+        }
         and isinstance(operation_id, str)
         and re.fullmatch(receipt_prefix + r"[0-9a-f]{32}", operation_id) is not None
         and payload.get("state") in ("succeeded", "rejected", "unknown")
@@ -751,7 +818,7 @@ async def dialog_product_call(
             code = "rx_worker_unavailable"
         host = payload.get("work_file_host")
         if (
-            name == RX_PREPARE
+            name in {RX_PREPARE, OWNER_MEDIA_PREPARE}
             and code in {"rx_work_file_host_unconfigured", "rx_untrusted_work_file"}
             and isinstance(host, str)
             and valid_work_file_host(host)
@@ -763,15 +830,15 @@ async def dialog_product_call(
                 details={"sent": False, "work_file_host": host},
             )
         return _failure(request_id, code)
-    if name == RX_CHUNK:
+    if name in {RX_CHUNK, OWNER_MEDIA_CHUNK}:
         data = payload.pop("base64", None)
         if not isinstance(data, str):
             return _failure(request_id, "rx_attachment_unavailable")
-        result = tool_result(payload, "Original RX file block", request_id)
+        result = tool_result(payload, "Original Telegram file block", request_id)
         result["result"]["_meta"] = {"base64": data}
         return result
     payload.pop("verification", None)
     result = tool_result(payload, f"{dialog}: {payload.get('state', 'ok')}", request_id)
-    if name == RX_OPEN:
+    if name in {RX_OPEN, OWNER_MEDIA_OPEN}:
         result["result"]["_meta"] = {"media": payload}
     return result

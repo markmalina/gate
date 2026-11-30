@@ -71,8 +71,11 @@ class OwnerTelegramDialog(ABC):
         }
 
     async def check_reply(self, query: BySend) -> None:
-        if query.reply_to is not None:
-            await self.get(query.reply_to)
+        await self.check_write(query.reply_to)
+
+    async def check_write(self, reply_to: int | None) -> None:
+        if reply_to is not None:
+            await self.get(reply_to)
 
     async def send(self, query: BySend, random_id: int) -> dict[str, Any]:
         from telethon.errors import RPCError  # type: ignore[import-untyped]

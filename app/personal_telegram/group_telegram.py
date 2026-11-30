@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.personal_telegram.by_contract import BySend
 from app.personal_telegram.by_telegram import OwnerTelegramDialog
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.group_contract import GROUP_DIRECTION
@@ -65,7 +64,7 @@ class TelegramOwnerGroup(OwnerTelegramDialog):
             )
         )
 
-    async def check_reply(self, query: BySend) -> None:
+    async def check_write(self, reply_to: int | None) -> None:
         if not self.can_write:
             raise CommandRuntimeError("group_write_forbidden")
-        await super().check_reply(query)
+        await super().check_write(reply_to)

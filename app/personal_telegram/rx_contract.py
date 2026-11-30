@@ -187,19 +187,28 @@ class RxPayload(RxInput):
         return self
 
 
-class RxSend(RxInput):
-    direction: Literal["ru_to_rx", "rx_to_ru"]
+class MediaSend(RxInput):
     payload: RxPayload
     files: list[WorkFile] = Field(default_factory=list, max_length=10)
 
     @model_validator(mode="after")
-    def validate_files(self) -> "RxSend":
+    def validate_files(self) -> "MediaSend":
         kind = self.payload.kind
         needed = {"album": len(self.payload.items), "live_photo": 2}.get(
             kind,
             int(kind in FILE_KINDS),
         )
-        if len(self.files) != needed or (kind == "button" and self.direction != "ru_to_rx"):
+        if len(self.files) != needed:
+            raise ValueError("This operation does not match the supplied files or direction")
+        return self
+
+
+class RxSend(MediaSend):
+    direction: Literal["ru_to_rx", "rx_to_ru"]
+
+    @model_validator(mode="after")
+    def validate_direction(self) -> "RxSend":
+        if self.payload.kind == "button" and self.direction != "ru_to_rx":
             raise ValueError("This operation does not match the supplied files or direction")
         return self
 
