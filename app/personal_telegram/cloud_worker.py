@@ -14,6 +14,7 @@ from app.application.personal_telegram_transport import ProviderOutcome, Provide
 from app.personal_telegram.by_telegram import TelegramBy
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import LeaseToken, SqlCommandStore
+from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.local_runtime import _confirmed_message_id
 from app.personal_telegram.rx_telegram import Decode, Encode, TelegramRx
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesDispatcher
@@ -175,6 +176,9 @@ class TelethonRuntimeClient:
 
     def by(self, *, owner_id: int, peer_id: int, username: str) -> TelegramBy:
         return TelegramBy(self._client, owner_id, peer_id, username)
+
+    def owner_group(self, *, owner_id: int, peer_id: int, by_id: int) -> TelegramOwnerGroup:
+        return TelegramOwnerGroup(self._client, owner_id, peer_id, by_id)
 
     async def disconnect(self) -> None:
         await self._client.disconnect()
@@ -342,6 +346,25 @@ class RuCloudWorker:
             except RPCError as error:
                 if error.message in {"USERNAME_NOT_OCCUPIED", "USERNAME_INVALID"}:
                     raise CommandRuntimeError("by_peer_mismatch") from None
+                raise
+            return await function(dialog)
+
+        return await self._run_read(call, passthrough=(RPCError,))
+
+    async def group_once[T](
+        self, function: Callable[[TelegramOwnerGroup], Awaitable[T]], *, peer_id: int, by_id: int,
+    ) -> T:
+        from telethon.errors import RPCError
+
+        async def call(client: RuntimeClient) -> T:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("group_worker_unavailable")
+            dialog = client.owner_group(owner_id=self.expected_owner, peer_id=peer_id, by_id=by_id)
+            try:
+                await dialog.resolve()
+            except RPCError as error:
+                if error.message in {"CHAT_ID_INVALID", "PEER_ID_INVALID", "USER_NOT_PARTICIPANT"}:
+                    raise CommandRuntimeError("group_membership_unavailable") from None
                 raise
             return await function(dialog)
 

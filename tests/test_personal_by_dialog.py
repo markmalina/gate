@@ -1,4 +1,4 @@
-"""Exercise the owner BY route without a real account or Telegram send."""
+"""Exercise owner text dialogs without a real account or Telegram send."""
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -8,7 +8,7 @@ import pytest
 from app.api import personal_product_mcp as product
 from app.core.config import Settings
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
-from app.personal_telegram.by_bridge import ByBridge
+from app.personal_telegram.by_bridge import ByBridge, GroupBridge
 from app.personal_telegram.by_contract import BY_INPUTS, DIRECTION, ByExecute, ByRead, BySend
 from app.personal_telegram.by_telegram import TelegramBy
 from app.personal_telegram.command_scope import CommandRuntimeError, RuCommandScope
@@ -18,6 +18,15 @@ from app.personal_telegram.command_store import (
     RuntimeBindingRow,
     SqlCommandStore,
 )
+from app.personal_telegram.group_contract import (
+    GROUP_DIRECTION,
+    GROUP_INPUTS,
+    GroupExecute,
+    GroupRead,
+    GroupResult,
+    GroupSend,
+)
+from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.rx_contract import RX_RESULT
 from app.personal_telegram.rx_operations import DialogJournalScope, RxOperations, RxTokens
 from cryptography.fernet import Fernet
@@ -27,6 +36,7 @@ from telethon.tl import functions, types
 
 OWNER, BY = 101, 202
 NOW = datetime.now(UTC)
+GROUP = -303
 
 
 @pytest.fixture
@@ -187,3 +197,120 @@ async def test_mcp_keeps_unknown_receipt_and_disables_by_by_default(monkeypatch)
         settings, 1, RX_RESULT, {"operation_id": operation_id}, "Bearer fixture",
     )
     assert envelope["result"]["structuredContent"] == receipt
+
+
+class GroupTelegram:
+    def __init__(self):
+        self.chat = types.Chat(-GROUP, "Fixture", types.ChatPhotoEmpty(), 2, NOW, 1)
+        self.participants = [
+            types.ChatParticipantCreator(BY), types.ChatParticipant(OWNER, BY, NOW),
+        ]
+        self.messages = {
+            60: self.message(60, BY, "BY group record"),
+            59: types.Message(id=59, peer_id=types.PeerChat(404), date=NOW, message="Foreign"),
+        }
+        self.sends = []
+
+    def message(self, key, sender, value, reply_to=None):
+        reply = types.MessageReplyHeader(reply_to_msg_id=reply_to) if reply_to else None
+        return types.Message(
+            id=key, peer_id=types.PeerChat(-GROUP), from_id=types.PeerUser(sender),
+            date=NOW, message=value, out=sender == OWNER, reply_to=reply,
+        )
+
+    async def __call__(self, request):
+        if isinstance(request, functions.messages.GetFullChatRequest):
+            assert request.chat_id == -GROUP
+            return SimpleNamespace(chats=[self.chat], full_chat=types.ChatFull(
+                -GROUP, "", types.ChatParticipants(-GROUP, self.participants, 1),
+                types.PeerNotifySettings(),
+            ))
+        assert isinstance(request, functions.messages.SendMessageRequest)
+        assert request.peer.chat_id == -GROUP
+        self.sends.append(request)
+        key = 60 + len(self.sends)
+        reply = request.reply_to.reply_to_msg_id if request.reply_to else None
+        self.messages[key] = self.message(key, OWNER, request.message, reply)
+        return types.UpdateShortSentMessage(id=key, pts=1, pts_count=1, date=NOW)
+
+    async def get_messages(self, peer, *, ids=None, min_id=0, limit=10):
+        assert peer.chat_id == -GROUP
+        if ids is not None:
+            return self.messages.get(ids)
+        return [self.messages[i] for i in sorted(self.messages, reverse=True) if i > min_id][:limit]
+
+
+@pytest.mark.anyio
+async def test_group_post_read_reply_and_repeat_with_one_journal(journal):
+    client = GroupTelegram()
+
+    async def with_group(action):
+        group = TelegramOwnerGroup(client, OWNER, GROUP, BY)
+        await group.resolve()
+        return await action(group)
+
+    group_journal = RxOperations(
+        journal.store, RxTokens(b"g" * 32, GROUP, "work"), b"group-signing", "work",
+        DialogJournalScope("group_owner_text", f"chat:{GROUP}", "group_", {GROUP_DIRECTION: 2}),
+    )
+    bridge = GroupBridge(GROUP, group_journal, with_group)
+    recent = await bridge.call(GroupRead(peer_id=GROUP))
+    assert [(m["message_id"], m["sender_id"]) for m in recent["messages"]] == [(60, BY)]
+    assert recent["messages"][0]["direction"] == "by_in_group"
+    with pytest.raises(CommandRuntimeError, match="group_peer_mismatch"):
+        await bridge.call(GroupSend(peer_id=-404, text="Other group"))
+    with pytest.raises(CommandRuntimeError, match="group_message_not_found"):
+        await bridge.call(GroupSend(peer_id=GROUP, text="Other message", reply_to=59))
+
+    for text, reply_to in (("RU post", None), ("RU reply", 60)):
+        proposal = GroupSend(peer_id=GROUP, text=text, reply_to=reply_to)
+        preview = await bridge.call(proposal)
+        assert preview["to"] == "private_group"
+        op = GroupExecute(**proposal.model_dump(), approval=preview["approval"])
+        receipt = await bridge.call(op)
+        assert receipt["operation_id"] == preview["operation_id"]
+        assert receipt["state"] == "succeeded" and receipt["reply_to"] == reply_to
+        assert await bridge.call(op) == receipt
+        assert await bridge.call(GroupResult(
+            peer_id=GROUP, operation_id=receipt["operation_id"],
+        )) == receipt
+    assert [call.message for call in client.sends] == ["RU post", "RU reply"]
+    assert client.sends[1].reply_to.reply_to_msg_id == 60
+
+
+@pytest.mark.anyio
+async def test_group_membership_permissions_and_migration_fail_closed():
+    client = GroupTelegram()
+    group = TelegramOwnerGroup(client, OWNER, GROUP, BY)
+    client.chat.default_banned_rights = types.ChatBannedRights(None, send_plain=True)
+    await group.resolve()
+    with pytest.raises(CommandRuntimeError, match="group_write_forbidden"):
+        await group.send(GroupSend(peer_id=GROUP, text="Denied"), 1)
+    client.participants.append(types.ChatParticipant(404, BY, NOW))
+    with pytest.raises(CommandRuntimeError, match="group_membership_changed"):
+        await group.resolve()
+    client.chat.left = True
+    with pytest.raises(CommandRuntimeError, match="group_membership_unavailable"):
+        await group.resolve()
+    client.chat.migrated_to = types.InputChannel(404, 1)
+    with pytest.raises(CommandRuntimeError, match="group_peer_migrated"):
+        await group.resolve()
+    with pytest.raises(CommandRuntimeError, match="group_peer_type_unsupported"):
+        await TelegramOwnerGroup(client, OWNER, -1000000000404, BY).resolve()
+    assert client.sends == []
+
+
+def test_group_catalog_is_disabled_by_default_and_owner_scoped():
+    settings = Settings(
+        GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
+        MCP_PUBLIC_RESOURCE_URL=product.MCP_RESOURCE,
+        GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("b" * 43),
+    )
+    assert not GROUP_INPUTS.keys() & {tool["name"] for tool in product.product_tools(settings)}
+    enabled = settings.model_copy(update={"gate_personal_group_tools_enabled": True})
+    group_tools = [tool for tool in product.product_tools(enabled) if tool["name"] in GROUP_INPUTS]
+    assert len(group_tools) == 4
+    assert all(
+        tool["securitySchemes"] == [{"type": "oauth2", "scopes": [product.PRODUCT_OWNER_SCOPE]}]
+        for tool in group_tools
+    )
