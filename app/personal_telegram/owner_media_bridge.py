@@ -28,6 +28,15 @@ from app.personal_telegram.rx_operations import (
 )
 from app.personal_telegram.rx_telegram import MediaDeliveryUnknown, TelegramRx, Upload, _file
 
+_TELEGRAM_MEDIA_REJECTIONS = {
+    "ALBUM_PHOTOS_TOO_MANY", "CHAT_SEND_AUDIOS_FORBIDDEN", "CHAT_SEND_DOCS_FORBIDDEN",
+    "CHAT_SEND_GIFS_FORBIDDEN", "CHAT_SEND_MEDIA_FORBIDDEN", "CHAT_SEND_PHOTOS_FORBIDDEN",
+    "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN", "CHAT_SEND_STICKERS_FORBIDDEN",
+    "CHAT_SEND_VIDEOS_FORBIDDEN", "CHAT_SEND_VOICES_FORBIDDEN", "CHAT_WRITE_FORBIDDEN",
+    "DOCUMENT_INVALID", "FILE_PARTS_INVALID", "MEDIA_EMPTY", "MEDIA_INVALID",
+    "MULTI_MEDIA_TOO_LONG", "PHOTO_INVALID", "VIDEO_CONTENT_TYPE_INVALID", "VIDEO_FILE_INVALID",
+}
+
 
 class OwnerMediaTransport(TelegramRx):
     """Reuse the file transport with a peer resolved and verified by the owner worker."""
@@ -193,10 +202,9 @@ class OwnerMediaBridge:
             if str(exc) in ByBridge.pre_send_errors | GroupBridge.pre_send_errors:
                 state, code = "rejected", str(exc)
         except RPCError as exc:
-            if exc.message in {
-                "CHAT_WRITE_FORBIDDEN", "CHAT_SEND_MEDIA_FORBIDDEN", "MEDIA_INVALID",
-            }:
+            if exc.message in _TELEGRAM_MEDIA_REJECTIONS:
                 state, code = "rejected", "owner_media_telegram_denied"
+                details = {"telegram_error": exc.message}
         except (TimeoutError, OSError, ValueError):
             pass
         finally:

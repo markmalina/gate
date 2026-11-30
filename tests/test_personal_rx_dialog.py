@@ -25,7 +25,7 @@ from app.personal_telegram.rx_operations import (
     check_work_file_origin,
     digest,
 )
-from app.personal_telegram.rx_telegram import TelegramRx
+from app.personal_telegram.rx_telegram import TelegramRx, Upload, _file
 from cryptography.fernet import Fernet
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -62,6 +62,10 @@ class Telegram:
         ]
         self.requests = []
 
+    async def upload_file(self, data, *, file_name):
+        assert data
+        return types.InputFile(1, 1, file_name, "checksum")
+
     async def __call__(self, request):
         self.requests.append(request)
         if isinstance(request, functions.contacts.ResolveUsernameRequest):
@@ -90,6 +94,42 @@ class Telegram:
             if (not boundary or msg.id < boundary)
             and msg.id > min_id and (not search or search in msg.message)
         ][:limit]
+
+
+@pytest.mark.anyio
+async def test_telegram_upload_preserves_round_video_voice_and_animated_sticker():
+    dialog = TelegramRx(Telegram(), OWNER, BOT, lambda _: "token", lambda _: {})
+    clip = Upload("silent.mp4", "video/mp4", "fixture", b"mp4")
+    video = await dialog.upload("video", 2, 320, 240, clip)
+    assert video.nosound_video and video.attributes[1].supports_streaming
+    assert (video.attributes[1].w, video.attributes[1].h) == (320, 240)
+    note = await dialog.upload("video_note", 2, 240, 240, clip)
+    assert note.nosound_video and note.attributes[1].round_message
+    posted = message(504, out=True)
+    posted.media = types.MessageMediaDocument(document=types.Document(
+        81, 1, b"file", NOW, "video/mp4", 3, 1,
+        [*note.attributes, types.DocumentAttributeAnimated()],
+    ))
+    assert _file(posted)[0] == "video_note"
+    voice = await dialog.upload("voice", 2, 0, 0, Upload(
+        "sample.ogg", "application/octet-stream", "fixture", b"OggSfixture",
+    ))
+    assert voice.mime_type == "audio/ogg" and voice.attributes[1].voice
+    sticker = await dialog.upload("sticker", 0, 0, 0, Upload(
+        "sample.tgs", "application/octet-stream", "fixture", b"\x1f\x8bfixture",
+    ))
+    assert sticker.mime_type == "application/x-tgsticker"
+    assert isinstance(sticker.attributes[1], types.DocumentAttributeSticker)
+
+
+def test_album_video_dimensions_are_optional_and_keep_old_fingerprints():
+    base = {"kind": "video", "caption": "Example", "duration": 2}
+    album = RxPayload(kind="album", items=[base, {"kind": "photo"}])
+    assert album.model_dump()["items"][0] == base
+    sized = RxPayload(kind="album", items=[
+        {**base, "width": 320, "height": 240}, {"kind": "photo"},
+    ])
+    assert sized.model_dump()["items"][0] == {**base, "width": 320, "height": 240}
 
 
 @pytest.mark.anyio

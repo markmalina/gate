@@ -7,6 +7,7 @@ import mimetypes
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Any
 
 from app.personal_telegram.command_scope import CommandRuntimeError
@@ -137,13 +138,15 @@ def _file(message: Any) -> tuple[str, dict[str, Any], Any] | None:
             "application/x-tgsticker": "animated",
             "video/webm": "video",
         }.get(doc.mime_type, "static")
+    elif video is not None and video.round_message:
+        kind = "video_note"
     elif "DocumentAttributeAnimated" in attrs or doc.mime_type == "image/gif":
         kind = "animation"
     elif audio is not None:
         kind = "voice" if audio.voice else "audio"
         extra.update(_plain(audio, ("title", "performer", "duration")))
     elif video is not None:
-        kind = "video_note" if video.round_message else "video"
+        kind = "video"
     if video is not None:
         extra.update(_plain(video, ("duration", "w", "h")))
     filename_attr = attrs.get("DocumentAttributeFilename")
@@ -519,7 +522,7 @@ class TelegramRx:
         elif payload.kind == "album":
             grouped = []
             for part, file, random_id in zip(payload.items, files, random_ids, strict=True):
-                media = await self.upload(part.kind, part.duration, 0, 0, file)
+                media = await self.upload(part.kind, part.duration, part.width, part.height, file)
                 uploaded = await self.client(
                     functions.messages.UploadMediaRequest(self.peer, media)
                 )
@@ -603,10 +606,19 @@ class TelegramRx:
             attrs.append(types.DocumentAttributeAudio(duration, voice=kind == "voice"))
         if kind == "sticker":
             attrs.append(types.DocumentAttributeSticker("🙂", types.InputStickerSetEmpty()))
+        mime_type = file.mime_type
+        extension = PurePosixPath(file.filename).suffix.casefold()
+        if kind == "voice" and extension in {".ogg", ".oga", ".opus"} and (
+            file.data[:4] == b"OggS"
+        ):
+            mime_type = "audio/ogg"
+        elif kind == "sticker" and extension == ".tgs" and file.data.startswith(b"\x1f\x8b"):
+            mime_type = "application/x-tgsticker"
         return types.InputMediaUploadedDocument(
             handle,
-            file.mime_type,
+            mime_type,
             attrs,
+            nosound_video=kind in {"video", "video_note"},
             force_file=kind == "document",
         )
 
