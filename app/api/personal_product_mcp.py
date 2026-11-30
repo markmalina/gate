@@ -48,6 +48,13 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_RESULT,
 )
 from app.personal_telegram.ru_history import HISTORY_PATH, HISTORY_TOOL, HistoryPage, HistoryQuery
+from app.personal_telegram.ru_text_contract import (
+    TEXT_EXECUTE,
+    TEXT_INPUTS,
+    TEXT_PATH,
+    TEXT_PREPARE,
+    TEXT_RESULT,
+)
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
     RX_CHUNK,
@@ -273,6 +280,24 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "idempotentHint": True, "openWorldHint": False,
             },
         })
+    if settings.gate_personal_ru_text_enabled:
+        tools.extend(owner_text_tools(TEXT_INPUTS, {
+            TEXT_PREPARE: (
+                "Prepare plain text from personal Telegram RU to one explicitly selected dialog. "
+                "Use its peer_ref and the exact message_ref for replies. Reuse the request_key "
+                "for the same intent. Show the exact target, reply or topic, and text for owner "
+                "approval before execution. If the target is ambiguous, ask before proceeding."
+            ),
+            TEXT_EXECUTE: (
+                "Send an approved RU text draft once. Pass only the approval from prepare for "
+                "the owner-approved draft. On unknown delivery, only read the result. "
+                "Never prepare another send to retry the same intent."
+            ),
+            TEXT_RESULT: (
+                "Read the durable RU text operation receipt without sending anything. "
+                "For unknown delivery, reconcile only by a previously recorded Telegram ID."
+            ),
+        }, prepare=TEXT_PREPARE, execute=TEXT_EXECUTE))
     if settings.gate_personal_owner_media_tools_enabled:
         tools.extend(owner_media_tools())
     return tools
@@ -806,6 +831,7 @@ async def dialog_product_call(
     is_owner_media = name in OWNER_MEDIA_INPUTS
     is_catalog = name == DIALOGS_TOOL
     is_history = name == HISTORY_TOOL
+    is_ru_text = name in TEXT_INPUTS
     if (
         not product_available(settings)
         or (is_by and not settings.gate_personal_by_tools_enabled)
@@ -813,6 +839,7 @@ async def dialog_product_call(
         or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
         or (is_catalog and not settings.gate_personal_dialog_catalog_enabled)
         or (is_history and not settings.gate_personal_ru_history_enabled)
+        or (is_ru_text and not settings.gate_personal_ru_text_enabled)
     ):
         return _failure(request_id, "personal_product_disabled")
     models: Mapping[str, type[RxInput]]
@@ -820,6 +847,8 @@ async def dialog_product_call(
         models, path, receipt_prefix, dialog = {DIALOGS_TOOL: DialogQuery}, DIALOGS_PATH, "", "RU"
     elif is_history:
         models, path, receipt_prefix, dialog = {HISTORY_TOOL: HistoryQuery}, HISTORY_PATH, "", "RU"
+    elif is_ru_text:
+        models, path, receipt_prefix, dialog = TEXT_INPUTS, TEXT_PATH, "ru_text_", "RU"
     elif is_owner_media:
         models, path = OWNER_MEDIA_INPUTS, OWNER_MEDIA_PATH
         receipt_prefix, dialog = "media_", "RU owner media"
@@ -904,15 +933,33 @@ async def dialog_product_call(
                 f"История RU: {len(history_page.items)}. Охват: {history_page.coverage}.",
                 request_id,
             )
+    if (
+        is_ru_text and "operation_id" not in payload
+        and payload.get("error") == "ru_text_rate_limited"
+    ):
+        wait = payload.get("retry_at") or payload.get("retry_after")
+        if isinstance(wait, (str, int)):
+            field = "retry_after" if isinstance(wait, int) else "retry_at"
+            return tool_error_result(
+                request_id=request_id, code="ru_text_rate_limited",
+                message=(
+                    "Отправка приостановлена. Тот же запрос можно повторить "
+                    f"после паузы ({wait})."
+                ),
+                details={"sent": False, field: wait},
+            )
     operation_id = payload.get("operation_id")
     receipt = (
         name in {
             RX_EXECUTE, RX_RESULT, BY_EXECUTE, BY_RESULT, GROUP_EXECUTE, GROUP_RESULT,
-            OWNER_MEDIA_EXECUTE, OWNER_MEDIA_RESULT,
+            OWNER_MEDIA_EXECUTE, OWNER_MEDIA_RESULT, *TEXT_INPUTS,
         }
         and isinstance(operation_id, str)
         and re.fullmatch(receipt_prefix + r"[0-9a-f]{32}", operation_id) is not None
-        and payload.get("state") in ("succeeded", "rejected", "unknown")
+        and (
+            payload.get("state") in ("succeeded", "rejected", "unknown")
+            or (is_ru_text and payload.get("state") in ("prepared", "running", "expired"))
+        )
     )
     if "error" in payload and not receipt:
         code = payload["error"]

@@ -14,6 +14,8 @@ from app.application.personal_telegram_fence import PhysicalTelegramPeer
 from app.core.mcp_security import Principal
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 
+RU_TEXT_CAPABILITY = "ru_owner_text"
+
 
 class CommandRuntimeError(RuntimeError):
     """Only stable codes escape the worker; provider/secret text never does."""

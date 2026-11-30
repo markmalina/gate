@@ -9,7 +9,7 @@ import json
 import mimetypes
 import re
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,9 +17,9 @@ from uuid import UUID, uuid4
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
-from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
+from app.personal_telegram.command_scope import RU_TEXT_CAPABILITY, CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import (
     RuntimeBindingRow,
     RuntimeOperationRow,
@@ -171,16 +171,76 @@ class DialogJournalScope:
     direction_limits: dict[str, int]
 
 
+RU_TEXT_FLOOD_WAIT = "ru_text_flood_wait"
+RU_TEXT_SLOW_MODE = "ru_text_slow_mode"
+
+
+def text_fence_query(
+    binding_id: UUID, peer_keys: set[str], now: datetime,
+) -> Any:
+    row = RuntimeOperationRow
+    return select(row).where(
+        row.binding_id == binding_id,
+        or_(
+            and_(row.peer_key.in_(peer_keys), row.state.in_(("running", "unknown"))),
+            and_(row.available_at > now, or_(
+                row.state == "running",
+                row.error_code == RU_TEXT_FLOOD_WAIT,
+                and_(row.peer_key.in_(peer_keys), row.error_code == RU_TEXT_SLOW_MODE),
+                and_(row.capability == RU_TEXT_CAPABILITY, row.state == "succeeded"),
+                and_(row.peer_key.in_(peer_keys), row.error_code == "rx_rate_limited"),
+            )),
+        ),
+    )
+
+
+def check_text_fence(
+    rows: list[RuntimeOperationRow], peer_keys: set[str], now: datetime,
+) -> dict[str, Any] | None:
+    deadlines = []
+    for row in rows:
+        same_peer = row.peer_key in peer_keys
+        until = _utc(row.available_at)
+        if same_peer and (
+            row.state == "unknown"
+            or (row.state == "running" and until <= now
+                and (row.capability != RU_TEXT_CAPABILITY or row.attempt_id is not None))
+        ):
+            raise CommandRuntimeError("ru_text_reconciliation_required")
+        if until > now and (
+            row.state == "running"
+            or row.error_code == RU_TEXT_FLOOD_WAIT
+            or (same_peer and row.error_code in {RU_TEXT_SLOW_MODE, "rx_rate_limited"})
+            or (row.capability == RU_TEXT_CAPABILITY and row.state == "succeeded")
+        ):
+            deadlines.append(until if row.state != "running" else min(
+                until, now + timedelta(seconds=1),
+            ))
+    if not deadlines:
+        return None
+    return {"error": "ru_text_rate_limited", "retry_at": max(deadlines).isoformat()}
+
+
+def legacy_text_peer_keys(peer_key: str, rx_key: str | None = None) -> set[str]:
+    if peer_key == _PEER_KEY and rx_key is not None:
+        return {peer_key, rx_key}
+    if peer_key.startswith("chat:"):
+        chat_id = peer_key.removeprefix("chat:").removeprefix("-")
+        return {f"chat:{chat_id}", f"chat:-{chat_id}"}
+    return {peer_key}
+
+
 class RxOperations:
     def __init__(
         self, store: SqlCommandStore, tokens: RxTokens, signing_key: bytes, namespace: str,
-        dialog: DialogJournalScope | None = None,
+        dialog: DialogJournalScope | None = None, *, physical_peer_key: str | None = None,
     ):
         self.store = store
         self.tokens = tokens
         self.signing_key = signing_key
         self.namespace = namespace
         self.dialog = dialog or DialogJournalScope(_CAPABILITY, _PEER_KEY, "rx_", _LIMIT)
+        self.physical_peer_key = physical_peer_key
 
     def preview(
         self, query: RxSend, files: list[Upload], button: dict[str, str] | None
@@ -294,6 +354,12 @@ class RxOperations:
                 existing.error_code != "rx_rate_limited" or _utc(existing.available_at) > now
             ):
                 return self.receipt(existing)
+            peer_keys = legacy_text_peer_keys(self.dialog.peer_key, self.physical_peer_key)
+            text_rows = (await db.scalars(text_fence_query(binding.id, peer_keys, now).where(
+                RuntimeOperationRow.capability == RU_TEXT_CAPABILITY,
+            ))).all()
+            if check_text_fence(list(text_rows), peer_keys, now):
+                raise CommandRuntimeError("ru_text_rate_limited")
             if rows and min(_utc(row.created_at) for row in rows) + timedelta(days=1) <= now:
                 raise CommandRuntimeError("rx_acceptance_expired")
             if any(row.state in {"running", "unknown"} for row in rows):

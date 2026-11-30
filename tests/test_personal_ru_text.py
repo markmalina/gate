@@ -1,0 +1,441 @@
+"""The Stage 4 send path with Telegram TL fixtures and a disposable journal."""
+
+import asyncio
+import base64
+from datetime import timedelta
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from app.api import personal_product_mcp as product
+from app.core.config import Settings
+from app.personal_telegram import product_bridge
+from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
+from app.personal_telegram.command_store import CommandPayloadCipher, RuntimeOperationRow
+from app.personal_telegram.dialog_catalog import BY_LABEL, CONTROL_GROUP_TITLE, SAVED_LABEL
+from app.personal_telegram.ru_text_bridge import RuTextBridge
+from app.personal_telegram.ru_text_contract import (
+    TEXT_EXECUTE,
+    TEXT_PATH,
+    TEXT_PREPARE,
+    TEXT_RESULT,
+    TextExecute,
+    TextPrepare,
+    TextResult,
+)
+from app.personal_telegram.ru_text_journal import RuTextJournal
+from app.personal_telegram.ru_text_telegram import TelegramRuText
+from app.personal_telegram.rx_operations import DialogJournalScope, RxOperations, RxTokens
+from fastapi import FastAPI
+from pydantic import SecretStr
+from telethon import utils
+from telethon.errors import ChatWriteForbiddenError, FloodWaitError, SlowModeWaitError
+from telethon.tl import functions, types
+
+from test_personal_by_dialog import journal as journal_fixture
+from test_personal_command_grants_postgres import pg_grants as pg_grants_fixture
+from test_personal_ru_history import BOT, BY, GROUP, NOW, OWNER, FakeTelegram, message, read, target
+
+journal = journal_fixture  # pytest fixture registration
+pg_grants = pg_grants_fixture
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+class Telegram(FakeTelegram):
+    def __init__(self):
+        super().__init__(
+            message(11, types.PeerUser(BY), sender=types.PeerUser(BY)),
+            message(12, types.PeerChat(GROUP), sender=types.PeerUser(BY)),
+        )
+        self.sent = []
+        self.entered = asyncio.Event()
+        self.proceed = asyncio.Event()
+        self.proceed.set()
+        self.failure = None
+        self.readback_lost = False
+        self.lose_receipt = False
+
+    async def get_entity(self, peer):
+        self.calls.append(("entity", peer))
+        return types.User(peer.user_id, bot=peer.user_id == BOT)
+
+    async def __call__(self, request):
+        if not isinstance(request, functions.messages.SendMessageRequest):
+            return await super().__call__(request)
+        self.sent.append(request)
+        self.entered.set()
+        await self.proceed.wait()
+        if self.failure is not None:
+            raise self.failure(request)
+        peer = utils.get_peer(self.peer_id(request.peer))
+        number = 100 + len(self.sent)
+        reply = None
+        if request.reply_to:
+            reply = types.MessageReplyHeader(reply_to_msg_id=request.reply_to.reply_to_msg_id)
+        self.rows.append(message(number, peer, text=request.message, out=True, reply_to=reply))
+        if self.lose_receipt:
+            return types.Updates(
+                [types.UpdateMessageID(number, request.random_id + 1)], [], [], NOW, 1
+            )
+        return types.UpdateShortSentMessage(number, 1, 1, NOW)
+
+    async def get_messages(self, peer, *, ids):
+        if self.readback_lost and ids >= 100:
+            raise TimeoutError
+        return await super().get_messages(peer, ids=ids)
+
+    async def run(self, action):
+        return await action(TelegramRuText(self, owner_id=OWNER, by_id=BY, group_id=-GROUP))
+
+
+def bridge(store, telegram):
+    return RuTextBridge(
+        RuTextJournal(store, RxTokens(b"a" * 32, OWNER, "owner"), b"stable", "owner"),
+        RxTokens(b"k" * 32, OWNER, "owner"),
+        telegram.run,
+        rx_id=BOT,
+    )
+
+
+def prepare(key, peer=None, kind="person", label=BY_LABEL, **extra):
+    destination = types.PeerUser(BY) if peer is None else peer
+    return TextPrepare(
+        request_key=key,
+        peer_ref=target(destination, kind, label),
+        text=extra.pop("text", "Синтетический текст RU"),
+        **extra,
+    )
+
+
+@pytest.mark.anyio
+async def test_reply_uses_same_history_reference_and_one_receipt(journal):
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    group = types.PeerChat(GROUP)
+    source = (await read(tg, peer_ref=target(group, "group", CONTROL_GROUP_TITLE))).items[0]
+    draft = await ru.call(
+        prepare(
+            "same-intent",
+            group,
+            "group",
+            CONTROL_GROUP_TITLE,
+            reply_to=source.message_ref,
+        )
+    )
+    repeated = await ru.call(
+        prepare(
+            "same-intent",
+            group,
+            "group",
+            CONTROL_GROUP_TITLE,
+            reply_to=source.message_ref,
+        )
+    )
+    assert draft["operation_id"] == repeated["operation_id"]
+    assert (draft["account"], draft["label"], draft["reply_to"]) == ("RU", CONTROL_GROUP_TITLE, 12)
+
+    calls = len(tg.calls)
+    with pytest.raises(CommandRuntimeError, match="ru_text_reply_peer_mismatch"):
+        await ru.call(prepare("wrong-chat", reply_to=source.message_ref))
+    with pytest.raises(CommandRuntimeError, match="request_key_payload_conflict"):
+        await ru.call(prepare("same-intent"))
+    assert len(tg.calls) == calls
+
+    receipt = await ru.call(TextExecute(approval=draft["approval"]))
+    assert receipt["state"] == "succeeded"
+    assert receipt["telegram_message_ids"] == [101]
+    assert receipt["telegram_sent_at"] == NOW.isoformat()
+    assert receipt["reply_to"] == 12
+    assert tg.sent[0].peer == types.InputPeerChat(GROUP)
+    assert tg.sent[0].reply_to.reply_to_msg_id == 12
+    assert tg.sent[0].message == draft["text"]
+    assert await ru.call(TextExecute(approval=repeated["approval"])) == receipt
+    restarted = bridge(journal.store, tg)
+    assert await restarted.call(TextResult(operation_id=draft["operation_id"])) == receipt
+    assert len(tg.sent) == 1
+
+
+@pytest.mark.anyio
+async def test_changed_control_group_membership_blocks_prepared_draft(journal):
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    draft = await ru.call(
+        prepare(
+            "membership",
+            types.PeerChat(GROUP),
+            "group",
+            CONTROL_GROUP_TITLE,
+        )
+    )
+    tg.only_owners = False
+    receipt = await ru.call(TextExecute(approval=draft["approval"]))
+    assert receipt["state"] == "rejected"
+    assert receipt["error"] == "group_membership_changed" and not tg.sent
+
+
+@pytest.mark.anyio
+async def test_selected_bot_is_verified_and_only_the_exact_peer_is_sent_to(journal):
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    bot = types.PeerUser(BOT)
+    with pytest.raises(CommandRuntimeError, match="ru_text_peer_unavailable"):
+        await ru.call(prepare("wrong-kind", bot, "person", None))
+    prepared = await ru.call(prepare("bot", bot, "bot", None))
+    receipt = await ru.call(TextExecute(approval=prepared["approval"]))
+    assert receipt["peer_kind"] == "bot" and receipt["telegram_message_ids"] == [101]
+    assert len(tg.sent) == 1 and tg.sent[0].peer.user_id == BOT
+
+
+@pytest.mark.anyio
+async def test_postgres_concurrent_execute_and_release_do_not_duplicate(pg_grants):
+    from app.personal_telegram.command_store import SqlCommandStore
+
+    store = SqlCommandStore(
+        pg_grants.sessions,
+        scope=pg_grants.scope,
+        payload_cipher=CommandPayloadCipher(pg_grants.key),
+    )
+    tg = Telegram()
+    ru = bridge(store, tg)
+    draft = await ru.call(prepare("parallel"))
+    call = TextExecute(approval=draft["approval"])
+
+    # The normal runtime shares this lease with every other RU tool.
+    token = await store.acquire_owner(now=utc_now(), ttl=timedelta(seconds=30))
+
+    async def run(action):
+        try:
+            return await tg.run(action)
+        finally:
+            await store.release_disconnected_owner(token)
+
+    ru.with_telegram = run
+    tg.proceed.clear()
+    running = asyncio.create_task(ru.call(call))
+    try:
+        await asyncio.wait_for(tg.entered.wait(), timeout=5)
+        replay = await asyncio.wait_for(ru.call(call), timeout=5)
+        assert replay["operation_id"] == draft["operation_id"] and replay["state"] == "running"
+        assert (await ru.call(TextResult(operation_id=draft["operation_id"])))["state"] == "running"
+    finally:
+        tg.proceed.set()
+        receipt = await running
+    assert receipt["state"] == "succeeded" and len(tg.sent) == 1
+    ru.with_telegram = tg.run
+    second_intent = await ru.call(prepare("distinct-intent"))
+    assert second_intent["operation_id"] != draft["operation_id"]
+    rate = await ru.call(TextExecute(approval=second_intent["approval"]))
+    assert rate["error"] == "ru_text_rate_limited" and "retry_at" in rate
+    assert len(tg.sent) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["transport", "readback", "mapping", "telegram_denied"])
+async def test_unknown_and_rejected_outcomes_have_no_automatic_resend(journal, failure):
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    draft = await ru.call(prepare("ambiguous"))
+    if failure == "transport":
+        tg.failure = lambda _: TimeoutError()
+    elif failure == "readback":
+        tg.readback_lost = True
+    elif failure == "mapping":
+        tg.lose_receipt = True
+    else:
+        tg.failure = ChatWriteForbiddenError
+    execute = TextExecute(approval=draft["approval"])
+    result = await ru.call(execute)
+    rejected = failure == "telegram_denied"
+    assert result["state"] == ("rejected" if rejected else "unknown")
+    assert result["error"] == (
+        "ru_text_write_forbidden" if rejected else "ru_text_delivery_unknown"
+    )
+    assert result["telegram_message_ids"] == []
+    assert await ru.call(execute) == result
+    assert await ru.call(TextResult(operation_id=draft["operation_id"])) == result
+    another = await ru.call(prepare("another"))
+    if not rejected:
+        with pytest.raises(CommandRuntimeError, match="ru_text_reconciliation_required"):
+            await ru.call(TextExecute(approval=another["approval"]))
+    assert len(tg.sent) == 1
+    tg.readback_lost = False
+    recovered = await ru.call(TextResult(operation_id=draft["operation_id"], reconcile=True))
+    if failure == "readback":
+        assert recovered["state"] == "succeeded" and recovered["telegram_message_ids"] == [101]
+    else:
+        assert recovered == result
+    assert len(tg.sent) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["rx_quiz", "group_album"])
+async def test_unknown_on_old_capabilities_survives_new_route(journal, scenario):
+    from uuid import uuid4
+
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    if scenario == "rx_quiz":
+        legacy = RxOperations(journal.store, journal.tokens, b"x", "legacy")
+        old = ("ru_to_rx", "quiz")
+        request = prepare("guarded", types.PeerUser(BOT), "bot", None)
+    else:
+        legacy = RxOperations(
+            journal.store,
+            journal.tokens,
+            b"x",
+            "legacy",
+            DialogJournalScope("owner_dialog_media", f"chat:-{GROUP}", "media_", {"album": 2}),
+        )
+        old = ("album", "album")
+        request = prepare("guarded", types.PeerChat(GROUP), "group", CONTROL_GROUP_TITLE)
+    operation = uuid4()
+    await legacy.reserve(operation, "f" * 64, old[0], 1, old[1])
+    original = await legacy.finish(operation, state="unknown", code="legacy_delivery_unknown")
+    prepared = await ru.call(request)
+    with pytest.raises(CommandRuntimeError, match="ru_text_reconciliation_required"):
+        await ru.call(TextExecute(approval=prepared["approval"]))
+    assert await legacy.get(operation) == original
+    assert not tg.sent
+    other = await ru.call(prepare("different"))
+    assert (await ru.call(TextExecute(approval=other["approval"])))["state"] == "succeeded"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("wait", [FloodWaitError, SlowModeWaitError])
+async def test_rate_pause_survives_restart_and_has_correct_scope(journal, wait):
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    draft = await ru.call(prepare("wait"))
+    tg.failure = lambda request: wait(request, capture=30)
+    receipt = await ru.call(TextExecute(approval=draft["approval"]))
+    assert receipt["state"] == "rejected" and receipt["retry_at"]
+    assert receipt["error"] == (
+        "ru_text_flood_wait" if wait is FloodWaitError else "ru_text_slow_mode"
+    )
+    ru = bridge(journal.store, tg)
+    same = await ru.call(prepare("next"))
+    assert (await ru.call(TextExecute(approval=same["approval"])))[
+        "error"
+    ] == "ru_text_rate_limited"
+    tg.failure = None
+    saved = await ru.call(prepare("other", types.PeerUser(OWNER), "saved", SAVED_LABEL))
+    other = await ru.call(TextExecute(approval=saved["approval"]))
+    if wait is FloodWaitError:
+        assert other["error"] == "ru_text_rate_limited" and len(tg.sent) == 1
+    else:
+        assert other["state"] == "succeeded" and len(tg.sent) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("armed", [False, True])
+async def test_expired_dispatch_after_restart_is_fenced_by_attempt_checkpoint(journal, armed):
+    from uuid import UUID
+
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    draft = await ru.call(prepare("interrupted"))
+    operation = UUID(hex=draft["operation_id"].removeprefix("ru_text_"))
+    row = await ru.journal.lookup(operation)
+    await ru.journal.claim(operation, row.fingerprint, ru.rx_key)
+    if armed:
+        await ru.journal.arm(operation, ru.journal.random_ids(operation, 1)[0])
+    async with journal.store.sessions.begin() as db:
+        row = await db.get(RuntimeOperationRow, operation)
+        row.available_at = utc_now() - timedelta(seconds=1)
+    ru = bridge(journal.store, tg)
+    receipt = await ru.call(TextResult(operation_id=draft["operation_id"]))
+    assert receipt["state"] == ("unknown" if armed else "rejected")
+    assert await ru.call(TextExecute(approval=draft["approval"])) == receipt
+    assert not tg.sent
+
+
+@pytest.mark.anyio
+async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch):
+    telegram = Telegram()
+    settings = Settings(
+        GATE_ENV="production",
+        GATE_MCP_ENABLED=True,
+        MCP_PUBLIC_RESOURCE_URL=product.MCP_RESOURCE,
+        GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("q" * 43),
+        MCP_AUTH_MODE="oauth",
+    )
+    names = {entry["name"]: entry for entry in product.product_tools(settings)}
+    assert names[TEXT_EXECUTE]["annotations"]["openWorldHint"]
+    assert set(names) >= {TEXT_PREPARE, TEXT_EXECUTE, TEXT_RESULT}
+
+    async def authorize(**kwargs):
+        assert kwargs["authorization"] == "Bearer fixture"
+        assert kwargs["required_scope"] == product.PRODUCT_OWNER_SCOPE
+        return SimpleNamespace()
+
+    async def check_binding():
+        return None
+
+    async def run(action, **kwargs):
+        return await telegram.run(action)
+
+    class StoreProxy:
+        def __getattr__(self, name):
+            return getattr(journal.store, name)
+
+        def _principal(self, *_):
+            return "owner"
+
+    state_journal = SimpleNamespace(
+        for_client=lambda _: None,
+        store=StoreProxy(),
+        check_binding=check_binding,
+        _read_worker=lambda *_: SimpleNamespace(ru_text_once=run),
+    )
+    config = SimpleNamespace(
+        bridge_token=SecretStr("q" * 43),
+        ru_text_enabled=True,
+        oauth_settings=lambda: None,
+        oauth_owner_subject=None,
+        expected_provider_owner=OWNER,
+        by_peer_id=BY,
+        rx_bot_id=BOT,
+        group_peer_id=-GROUP,
+        key=lambda purpose: base64.urlsafe_b64encode(
+            b"k" * 32 if purpose == "dialog-catalog" else b"a" * 32,
+        ),
+    )
+    monkeypatch.setattr(product_bridge, "authenticate_mcp_oauth", authorize)
+    app = FastAPI()
+    app.include_router(product_bridge.router)
+    app.state.personal_product = product_bridge.ProductRuntime(
+        state_journal, config, asyncio.Event(), {}
+    )
+    args = prepare("wire").model_dump(exclude_none=True)
+    headers = {product.BRIDGE_HEADER: "q" * 43, "Authorization": "Bearer fixture"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://ru"
+    ) as client:
+        denied = await client.post(TEXT_PATH, json={"tool": TEXT_PREPARE, "arguments": args})
+        assert denied.status_code == 403
+        draft = (
+            await client.post(
+                TEXT_PATH,
+                json={"tool": TEXT_PREPARE, "arguments": args},
+                headers=headers,
+            )
+        ).json()
+        result = (
+            await client.post(
+                TEXT_PATH,
+                json={"tool": TEXT_EXECUTE, "arguments": {"approval": draft["approval"]}},
+                headers=headers,
+            )
+        ).json()
+        stored = (
+            await client.post(
+                TEXT_PATH,
+                json={"tool": TEXT_RESULT, "arguments": {"operation_id": draft["operation_id"]}},
+                headers=headers,
+            )
+        ).json()
+    assert stored == result and result["state"] == "succeeded" and len(telegram.sent) == 1

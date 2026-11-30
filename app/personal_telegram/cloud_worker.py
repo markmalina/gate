@@ -18,6 +18,7 @@ from app.personal_telegram.dialog_catalog import DialogPage, DialogQuery, read_d
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.local_runtime import _confirmed_message_id
 from app.personal_telegram.ru_history import HistoryPage, HistoryQuery, read_ru_history
+from app.personal_telegram.ru_text_telegram import TelegramRuText
 from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.rx_telegram import Decode, Encode, TelegramRx
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesDispatcher
@@ -190,6 +191,9 @@ class TelethonRuntimeClient:
         finally:
             await chunks.close()
 
+    def ru_text(self, *, owner_id: int, by_id: int | None, group_id: int | None) -> TelegramRuText:
+        return TelegramRuText(self._client, owner_id=owner_id, by_id=by_id, group_id=group_id)
+
     def rx(self, *, owner_id: int, bot_id: int, encode: Encode, decode: Decode) -> TelegramRx:
         return TelegramRx(self._client, owner_id, bot_id, encode, decode)
 
@@ -354,6 +358,20 @@ class RuCloudWorker:
             return await client.read_ru_history(
                 query, tokens, owner_id=self.expected_owner, by_id=by_id, bot_id=bot_id,
             )
+
+        return await self._run_read(call, passthrough=(RPCError,))
+
+    async def ru_text_once[T](
+        self, action: Callable[[TelegramRuText], Awaitable[T]], *,
+        by_id: int | None, group_id: int | None,
+    ) -> T:
+        from telethon.errors import RPCError
+
+        async def call(client: RuntimeClient) -> T:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("ru_text_worker_unavailable")
+            telegram = client.ru_text(owner_id=self.expected_owner, by_id=by_id, group_id=group_id)
+            return await action(telegram)
 
         return await self._run_read(call, passthrough=(RPCError,))
 
