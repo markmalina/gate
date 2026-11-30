@@ -38,6 +38,7 @@ from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.personal_product_mcp import (
+    OWNER_MEDIA_UI_LEGACY_URI,
     OWNER_MEDIA_UI_URI,
     PRODUCT_SCOPES,
     RX_MEDIA_UI_URI,
@@ -323,12 +324,15 @@ async def mcp_endpoint(
         params = payload.get("params")
         uris = [SAVED_MEDIA_UI_URI, RX_MEDIA_UI_URI]
         if settings.gate_personal_owner_media_tools_enabled:
-            uris.append(OWNER_MEDIA_UI_URI)
-        if not isinstance(params, dict) or params.get("uri") not in uris:
+            uris.extend((OWNER_MEDIA_UI_URI, OWNER_MEDIA_UI_LEGACY_URI))
+        uri = params.get("uri") if isinstance(params, dict) else None
+        if uri not in uris:
             return _jsonrpc_error(request_id=request_id, code=-32002, message="Resource not found")
-        rx = params.get("uri") == RX_MEDIA_UI_URI
-        owner = params.get("uri") == OWNER_MEDIA_UI_URI
+        rx = uri == RX_MEDIA_UI_URI
+        owner = uri in (OWNER_MEDIA_UI_URI, OWNER_MEDIA_UI_LEGACY_URI)
         resource = saved_media_ui(rx=rx, owner=owner)
+        if uri == OWNER_MEDIA_UI_LEGACY_URI:
+            resource["uri"] = uri
         del resource["name"]
         return _jsonrpc_result(
             request_id=request_id,

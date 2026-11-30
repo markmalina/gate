@@ -92,7 +92,8 @@ MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
 SAVED_MEDIA_PATH = "/mcp/personal/saved-media"
 SAVED_MEDIA_UI_URI = "ui://gate-m/saved-media.html"
 RX_MEDIA_UI_URI = "ui://gate-m/rx-media.html"
-OWNER_MEDIA_UI_URI = "ui://gate-m/owner-media.html"
+OWNER_MEDIA_UI_LEGACY_URI = "ui://gate-m/owner-media.html"
+OWNER_MEDIA_UI_URI = "ui://gate-m/owner-media-v2.html"
 SAVED_MEDIA_UI_MIME = "text/html;profile=mcp-app"
 SAVED_MEDIA_CHUNK_TOOL = "gate_saved_media_view_chunk"
 PRODUCT_OWNER_SCOPE = "gate:personal:owner"
@@ -390,6 +391,7 @@ def saved_media_html(rx: bool = False, *, owner: bool = False) -> str:
                 "|| block.structuredContent.peer_id !== file.peer_id",
             )
             .replace("const rxMode = false", "const rxMode = true")
+            .replace("const ownerMode = false", "const ownerMode = true")
             .replace("RU Saved Messages media", "Owner dialog original file")
         )
     if rx:
