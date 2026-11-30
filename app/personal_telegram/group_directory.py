@@ -274,8 +274,8 @@ async def _common_groups(
     chats = result.chats
     ids = [row.id for row in chats]
     if (
-        len(ids) > limit + 1 or ids != sorted(ids, reverse=True)
-        or (ids and state["offset"] and ids[0] >= state["offset"])
+        len(ids) > limit + 1
+        or (state["offset"] and any(chat_id >= state["offset"] for chat_id in ids))
     ):
         return _page(state, tokens, 1, coverage="telegram_changed")
     rows = chats[:limit]
@@ -313,7 +313,10 @@ async def _common_groups(
         isinstance(result, types.messages.ChatsSlice) and result.count > state["scanned"]
     )
     if has_more:
-        if not rows or (len(chats) > limit and ids[limit - 1] == ids[limit]):
+        # Ordering matters only when the last raw ID must anchor another page.
+        if ids != sorted(ids, reverse=True):
+            coverage = "telegram_changed"
+        elif not rows or (len(chats) > limit and ids[limit - 1] == ids[limit]):
             coverage = "provider_limited"
         elif state["scanned"] >= MAX_SCAN:
             coverage = "scan_limit"

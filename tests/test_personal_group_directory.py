@@ -217,6 +217,25 @@ async def test_common_groups_page_uses_exact_catalog_person_and_redacted_group_t
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_common_groups_projects_unordered_pages_without_unsafe_continuation(complete):
+    rows = [chat(GROUP - 1, title="private title"), chat(GROUP)]
+    result = types.messages.Chats(rows) if complete else types.messages.ChatsSlice(3, rows)
+    telegram = Telegram(
+        result,
+        basic(types.ChatParticipantCreator(BY), types.ChatParticipant(RU, BY, NOW)),
+    )
+    page = await read(
+        telegram, COMMON_GROUPS_TOOL, peer_ref=peer_ref("person", BY, ACCESS_HASH), page_size=2,
+    )
+    assert [item.label for item in page.items] == [None, CONTROL_GROUP_TITLE]
+    assert page.coverage == ("complete" if complete else "telegram_changed")
+    assert page.next_cursor is None
+    assert page.directory_rpc_count == 2
+    assert "private title" not in page.model_dump_json()
+
+
+@pytest.mark.anyio
 async def test_common_group_title_is_disclosed_only_for_verified_owner_membership():
     telegram = Telegram(
         types.messages.Chats([chat(GROUP)]),
