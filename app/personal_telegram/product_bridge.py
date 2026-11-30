@@ -62,7 +62,13 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_PATH,
     OwnerMediaTarget,
 )
-from app.personal_telegram.ru_history import HISTORY_PATH, HISTORY_TOOL, HistoryQuery
+from app.personal_telegram.ru_history import (
+    HISTORY_PATH,
+    HISTORY_TOOL,
+    INBOX_TOOL,
+    HistoryQuery,
+    InboxQuery,
+)
 from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
     TEXT_INPUTS,
@@ -541,7 +547,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
         BY_BRIDGE_PATH: BY_INPUTS, GROUP_BRIDGE_PATH: GROUP_INPUTS, RX_BRIDGE_PATH: RX_INPUTS,
         OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
         DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
-        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery},
+        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery},
         TEXT_PATH: TEXT_INPUTS,
     }
     models = catalogs[request.url.path]
@@ -580,7 +586,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 except FloodWaitError as exc:
                     return {"error": "dialog_catalog_rate_limited", "retry_after": exc.seconds}
                 return page.model_dump(mode="json")
-            if isinstance(query, HistoryQuery):
+            if isinstance(query, (HistoryQuery, InboxQuery)):
                 tokens = RxTokens(
                     base64.urlsafe_b64decode(config.key("dialog-catalog")),
                     config.expected_provider_owner, namespace,

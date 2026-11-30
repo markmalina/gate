@@ -9,11 +9,19 @@ from app.core.config import Settings
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.dialog_catalog import BY_LABEL, CONTROL_GROUP_TITLE, SAVED_LABEL
-from app.personal_telegram.ru_history import HISTORY_TOOL, HistoryQuery, read_ru_history
+from app.personal_telegram.ru_history import (
+    HISTORY_TOOL,
+    INBOX_TOOL,
+    HistoryQuery,
+    InboxQuery,
+    read_ru_history,
+    read_ru_inbox,
+)
 from app.personal_telegram.rx_operations import RxTokens
 from jsonschema import Draft202012Validator
 from pydantic import SecretStr, ValidationError
 from telethon import utils
+from telethon.errors import ChannelPrivateError
 from telethon.tl import functions, types
 
 OWNER, BY, BOT, GROUP = 101, 102, 103, 200
@@ -102,6 +110,109 @@ async def read(telegram, **arguments):
     return await read_ru_history(
         telegram, HistoryQuery(**arguments), tokens(), owner_id=OWNER, by_id=BY, bot_id=BOT,
     )
+
+
+async def inbox(telegram, **arguments):
+    return await read_ru_inbox(
+        telegram, InboxQuery(**arguments), tokens(), owner_id=OWNER, by_id=BY, bot_id=BOT,
+    )
+
+
+def test_inbox_defaults_to_local_day_and_requires_a_fixed_selection():
+    now = datetime(2026, 11, 29, 22, tzinfo=UTC)
+    assert InboxQuery(peer_ref="ref").history_query(now).from_at == (
+        datetime(2026, 11, 29, 21, tzinfo=UTC)
+    )
+    assert InboxQuery(peer_ref="ref", timezone="Asia/Tokyo").history_query(now).from_at == (
+        datetime(2026, 11, 29, 15, tzinfo=UTC)
+    )
+    for arguments in ({}, {"cursor": "x", "count": 5}, {"peer_ref": "x", "timezone": "invalid"}):
+        with pytest.raises(ValidationError):
+            InboxQuery(**arguments)
+
+
+@pytest.mark.anyio
+async def test_inbox_snapshot_and_fresh_boundary_only_include_selected_incoming():
+    group, by, unselected = types.PeerChat(GROUP), types.PeerUser(BY), types.PeerUser(800)
+    selected = [target(group, "group", CONTROL_GROUP_TITLE), target(by, "person", BY_LABEL)]
+    telegram = FakeTelegram(
+        message(3, group, sender=by),
+        message(4, group, sender=by),
+        message(5, by, out=True),
+        message(6, unselected, sender=unselected),
+        message(7, by, sender=by, date=NOW - timedelta(seconds=1)),
+    )
+    first = await inbox(
+        telegram, peer_refs=selected, from_at=NOW - timedelta(hours=1),
+        until=NOW + timedelta(hours=1), page_size=1,
+    )
+    assert first.state == "partial" and first.coverage == "more"
+    assert [item.message_id for item in first.items] == [4]
+    assert first.items[0].peer_ref == selected[0]
+    assert first.items[0].text == "Stage 2 control"
+    telegram.rows.append(message(8, group, sender=by))
+    second = await inbox(telegram, cursor=first.next_cursor, page_size=10)
+    assert [item.message_id for item in second.items] == [3, 7]
+    assert [item.peer_ref for item in second.items] == selected
+    assert second.snapshot_at == first.snapshot_at
+    assert (second.from_at, second.until) == (first.from_at, first.until)
+    assert second.state == "ok" and second.matched == 3 and second.next_cursor is None
+    fresh = await inbox(
+        telegram, peer_refs=selected, after_message_ref=first.items[0].message_ref,
+    )
+    assert [item.message_id for item in fresh.items] == [8]
+    assert fresh.from_at == NOW and fresh.state == "ok"
+    assert fresh.after_message_ref == first.items[0].message_ref
+    assert fresh.snapshot_at >= first.snapshot_at
+    with pytest.raises(CommandRuntimeError, match="inbox_boundary_outside_selection"):
+        await inbox(
+            telegram, peer_ref=selected[1], after_message_ref=first.items[0].message_ref,
+        )
+    with pytest.raises(CommandRuntimeError, match="history_cursor_invalid_or_expired"):
+        await read(telegram, cursor=first.next_cursor)
+
+
+@pytest.mark.anyio
+async def test_inbox_distinguishes_empty_partial_and_no_access_with_channel_link():
+    channel = types.PeerChannel(300)
+    denied = types.PeerChannel(400)
+    channel_ref, denied_ref = (target(peer, "channel") for peer in (channel, denied))
+
+    class RestrictedTelegram(FakeTelegram):
+        async def __call__(self, request):
+            if self.peer_id(request.peer) == utils.get_peer_id(denied):
+                self.calls.append(request)
+                raise ChannelPrivateError(request)
+            return await super().__call__(request)
+
+    telegram = RestrictedTelegram(message(9, channel, post=True, text="Private channel text"))
+    window = {"from_at": NOW - timedelta(hours=1), "until": NOW + timedelta(hours=1)}
+    result = await inbox(telegram, peer_refs=[denied_ref, channel_ref], **window)
+    assert result.state == "partial" and result.next_cursor is None
+    assert [source.coverage for source in result.sources] == ["no_access", "complete"]
+    assert result.sources[0].reason == "history_dialog_unavailable"
+    assert result.history_rpc_count == len(telegram.calls) == 3
+    assert result.items[0].link == "https://t.me/c/300/9" and result.items[0].text is None
+    assert result.items[0].peer_ref == channel_ref
+    no_access = await inbox(telegram, peer_ref=denied_ref, **window)
+    assert no_access.state == "no_access" and not no_access.items
+    empty = await inbox(
+        telegram, peer_ref=channel_ref, from_at=NOW + timedelta(minutes=1),
+        until=NOW + timedelta(hours=1),
+    )
+    assert empty.state == "empty" and empty.coverage == "complete"
+
+
+@pytest.mark.anyio
+async def test_inbox_count_limit_is_explicit():
+    peer = types.PeerUser(BY)
+    telegram = FakeTelegram(message(1, peer), message(2, peer))
+    result = await inbox(
+        telegram, peer_ref=target(peer, "person"), from_at=NOW - timedelta(hours=1),
+        until=NOW + timedelta(hours=1), count=1,
+    )
+    assert result.state == "partial" and result.coverage == "count_limit"
+    assert result.next_cursor is None and result.sources[0].coverage == "partial"
 
 
 @pytest.mark.anyio
@@ -327,19 +438,33 @@ async def test_sparse_matches_show_partial_and_advance():
 
 
 @pytest.mark.anyio
-async def test_gate_advertises_owner_read_scope_and_forwards_only_cursor(monkeypatch):
+@pytest.mark.parametrize("tool", [HISTORY_TOOL, INBOX_TOOL])
+async def test_gate_advertises_owner_read_scope_and_forwards_only_cursor(monkeypatch, tool):
     settings = Settings(
         GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
         MCP_PUBLIC_RESOURCE_URL=product.MCP_RESOURCE,
         GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("f" * 43),
     )
     enabled = {tool["name"]: tool for tool in product.product_tools(settings)}
-    assert enabled[HISTORY_TOOL]["annotations"]["readOnlyHint"]
-    validator = Draft202012Validator(enabled[HISTORY_TOOL]["outputSchema"])
+    assert enabled[tool]["annotations"]["readOnlyHint"]
+    validator = Draft202012Validator(enabled[tool]["outputSchema"])
     reply = {
         "state": "empty", "coverage": "complete", "items": [], "next_cursor": None,
         "scanned": 0, "history_rpc_count": 1, "applied": {},
     }
+    if tool == INBOX_TOOL:
+        del reply["applied"]
+        reply.update({
+            "sources": [
+                {"chat": {"kind": "person", "folder": "main", "label": None},
+                 "peer_ref": "ref", "coverage": "complete"},
+            ],
+            "from_at": NOW.isoformat(),
+            "until": (NOW + timedelta(hours=1)).isoformat(),
+            "snapshot_at": (NOW + timedelta(hours=1)).isoformat(),
+            "timezone": "Europe/Moscow",
+            "matched": 0,
+        })
     calls, scopes = [], []
     owner = SimpleNamespace(workspace_id="mark-personal", account_ids=[TELEGRAM_MARK_RU_ACCOUNT_ID])
 
@@ -366,15 +491,15 @@ async def test_gate_advertises_owner_read_scope_and_forwards_only_cursor(monkeyp
     monkeypatch.setattr(product, "authenticate_mcp_oauth", authorize)
     monkeypatch.setattr(product.httpx, "AsyncClient", Client)
     result = await product.dialog_product_call(
-        settings, 1, HISTORY_TOOL, {"cursor": "opaque"}, "Bearer fixture",
+        settings, 1, tool, {"cursor": "opaque"}, "Bearer fixture",
     )
     validator.validate(result["result"]["structuredContent"])
     assert calls == [(product.BRIDGE_ORIGIN + "/gate-m/personal/ru-messages",
-                      {"tool": HISTORY_TOOL, "arguments": {"cursor": "opaque"}})]
+                      {"tool": tool, "arguments": {"cursor": "opaque"}})]
     assert scopes == [product.PRODUCT_OWNER_SCOPE]
     owner.account_ids.clear()
     result = await product.dialog_product_call(
-        settings, 2, HISTORY_TOOL, {"cursor": "opaque"}, "Bearer fixture",
+        settings, 2, tool, {"cursor": "opaque"}, "Bearer fixture",
     )
     assert result["result"]["structuredContent"]["error"] == "ru_scope_denied"
     assert len(calls) == 1
@@ -399,7 +524,8 @@ async def test_count_thirty_and_hard_scan_limit():
 
 
 @pytest.mark.anyio
-async def test_ru_bridge_uses_same_owner_bound_reference_and_checks_both_credentials(monkeypatch):
+@pytest.mark.parametrize("tool", [HISTORY_TOOL, INBOX_TOOL])
+async def test_ru_bridge_uses_owner_bound_reference_and_checks_both_credentials(monkeypatch, tool):
     import asyncio
     import base64
 
@@ -409,8 +535,8 @@ async def test_ru_bridge_uses_same_owner_bound_reference_and_checks_both_credent
     from fastapi import FastAPI
 
     calls = []
-    peer = types.PeerUser(OWNER)
-    telegram = FakeTelegram(message(9, peer, out=True))
+    peer = types.PeerUser(OWNER if tool == HISTORY_TOOL else BY)
+    telegram = FakeTelegram(message(9, peer, out=tool == HISTORY_TOOL))
 
     async def authorize(**kwargs):
         calls.append("oauth")
@@ -422,7 +548,8 @@ async def test_ru_bridge_uses_same_owner_bound_reference_and_checks_both_credent
         calls.append("binding")
 
     async def read_once(query, codec, *, by_id, bot_id):
-        return await read_ru_history(
+        read_command = read_ru_inbox if isinstance(query, InboxQuery) else read_ru_history
+        return await read_command(
             telegram, query, codec, owner_id=OWNER, by_id=by_id, bot_id=bot_id,
         )
 
@@ -449,7 +576,14 @@ async def test_ru_bridge_uses_same_owner_bound_reference_and_checks_both_credent
     app.state.personal_product = product_bridge.ProductRuntime(
         journal, config, asyncio.Event(), {},
     )
-    args = {"tool": HISTORY_TOOL, "arguments": {"peer_ref": target(peer, "saved")}}
+    args = {"tool": tool, "arguments": {
+        "peer_ref": target(peer, "saved" if tool == HISTORY_TOOL else "person"),
+    }}
+    if tool == INBOX_TOOL:
+        args["arguments"].update({
+            "from": (NOW - timedelta(minutes=1)).isoformat(),
+            "until": (NOW + timedelta(minutes=1)).isoformat(),
+        })
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="https://ru") as client:
         denied = await client.post(HISTORY_PATH, json=args)
