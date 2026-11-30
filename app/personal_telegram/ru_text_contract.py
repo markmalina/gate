@@ -1,5 +1,7 @@
 """Owner commands for sending plain text through an exact RU Telegram dialog."""
 
+from typing import Annotated
+
 from pydantic import Field, model_validator
 
 from app.personal_telegram.rx_contract import RxInput
@@ -8,6 +10,7 @@ TEXT_PATH = "/gate-m/personal/ru-text"
 TEXT_PREPARE = "gate_personal_ru_text_prepare"
 TEXT_EXECUTE = "gate_personal_ru_text_execute"
 TEXT_RESULT = "gate_personal_ru_text_result"
+FORWARD_PREPARE = "gate_personal_ru_forward_prepare"
 
 
 class TextPrepare(RxInput):
@@ -24,6 +27,14 @@ class TextPrepare(RxInput):
         return self
 
 
+class ForwardPrepare(RxInput):
+    request_key: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,96}$")
+    peer_ref: str = Field(min_length=1, max_length=1600)
+    message_refs: list[Annotated[str, Field(min_length=1, max_length=3200)]] = Field(
+        min_length=1, max_length=10,
+    )
+
+
 class TextExecute(RxInput):
     approval: str = Field(min_length=64, max_length=1400)
 
@@ -35,6 +46,7 @@ class TextResult(RxInput):
 
 TEXT_INPUTS: dict[str, type[RxInput]] = {
     TEXT_PREPARE: TextPrepare,
+    FORWARD_PREPARE: ForwardPrepare,
     TEXT_EXECUTE: TextExecute,
     TEXT_RESULT: TextResult,
 }

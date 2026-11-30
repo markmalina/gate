@@ -554,16 +554,20 @@ async def _history_rows(
     return list(reversed(rows)) if reverse else rows, complete
 
 
-async def exact_message(client: Any, dialog: ResolvedHistory, message_id: int) -> Any:
+def matches_message(dialog: ResolvedHistory, row: Any, message_id: int) -> bool:
     from telethon import utils
     from telethon.tl import types
 
+    return (
+        isinstance(row, (types.Message, types.MessageService))
+        and row.id == message_id and utils.get_peer_id(row.peer_id) == dialog.target.peer_id
+    )
+
+
+async def exact_message(client: Any, dialog: ResolvedHistory, message_id: int) -> Any:
     # GetMessages for non-channels uses an account-wide ID. Verify the returned peer.
     row = await client.get_messages(dialog.peer, ids=message_id)
-    if (
-        not isinstance(row, (types.Message, types.MessageService))
-        or row.id != message_id or utils.get_peer_id(row.peer_id) != dialog.target.peer_id
-    ):
+    if not matches_message(dialog, row, message_id):
         raise CommandRuntimeError("history_message_not_found")
     return row
 

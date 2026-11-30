@@ -80,6 +80,7 @@ from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
     TEXT_INPUTS,
     TEXT_PATH,
+    ForwardPrepare,
     TextExecute,
     TextPrepare,
     TextResult,
@@ -633,7 +634,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 except FloodWaitError as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.seconds}
                 return page_history.model_dump(mode="json")
-            if isinstance(query, (TextPrepare, TextExecute, TextResult)):
+            if isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult)):
                 def tokens_for(purpose: str) -> RxTokens:
                     return RxTokens(
                         base64.urlsafe_b64decode(config.key(purpose)),
