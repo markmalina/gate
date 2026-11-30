@@ -36,7 +36,8 @@ class OwnerMediaSend(MediaSend, OwnerMediaTarget):
 
 
 class OwnerMediaExecute(OwnerMediaSend):
-    approval: str = Field(min_length=64, max_length=1400)
+    # The encrypted approval can contain the displayed metadata of ten attachments.
+    approval: str = Field(min_length=64, max_length=22000)
 
 
 class OwnerMediaFind(OwnerMediaTarget):

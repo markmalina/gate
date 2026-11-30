@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -69,13 +70,27 @@ class OwnerMediaTransport(TelegramRx):
         return {**result, "peer_id": self.dialog.peer_id}
 
 
-def _digest(query: OwnerMediaSend, files: list[Upload] | None = None) -> str:
+def _digest(
+    query: OwnerMediaSend, files: list[Upload] | None = None, *, legacy: bool = False,
+) -> str:
     normalized = {
         "peer_id": query.peer_id, "payload": query.payload.model_dump(mode="json"),
-        "files": [file.model_dump(exclude={"download_url"}) for file in query.files],
         "bytes": None if files is None else [file.public() for file in files],
     }
+    if legacy:
+        normalized["files"] = [file.model_dump(exclude={"download_url"}) for file in query.files]
     return hashlib.sha256(canonical(normalized)).hexdigest()
+
+
+def _bind_approved_metadata(files: list[Upload], approved: list[dict[str, Any]]) -> list[Upload]:
+    if len(files) != len(approved):
+        raise CommandRuntimeError("owner_media_approval_changed")
+    bound = []
+    for file, preview in zip(files, approved, strict=True):
+        if file.sha256 != preview["sha256"] or len(file.data) != preview["size"]:
+            raise CommandRuntimeError("owner_media_approval_changed")
+        bound.append(replace(file, filename=preview["filename"], mime_type=preview["mime_type"]))
+    return bound
 
 
 class OwnerMediaBridge:
@@ -114,23 +129,28 @@ class OwnerMediaBridge:
             return await self.execute(query)
         await self.with_telegram(lambda tg: tg.check_write(query.payload.reply_to))
         files = await download_work_files(query, self.hosts)
+        manifest = [file.public() for file in files]
         operation = uuid4()
         return {
             "state": "prepared", "operation_id": "media_" + operation.hex,
             "approval": tokens.encode({
-                "purpose": "owner-media", "operation": operation.hex,
-                "request": _digest(query), "digest": _digest(query, files),
+                "purpose": "owner-media-v2", "operation": operation.hex,
+                "request": _digest(query), "digest": _digest(query, files), "files": manifest,
             }),
             "peer_id": self.peer_id, "direction": self.direction,
             "payload": query.payload.model_dump(mode="json", exclude_defaults=True),
-            "files": [file.public() for file in files],
+            "files": manifest,
         }
 
     async def execute(self, query: OwnerMediaExecute) -> dict[str, Any]:
         from telethon.errors import RPCError  # type: ignore[import-untyped]
 
         ticket = self.journal.tokens.decode(query.approval)
-        if ticket.get("purpose") != "owner-media" or ticket.get("request") != _digest(query):
+        purpose = ticket.get("purpose")
+        legacy = purpose == "owner-media"
+        if purpose not in {"owner-media", "owner-media-v2"} or (
+            ticket.get("request") != _digest(query, legacy=legacy)
+        ):
             raise CommandRuntimeError("owner_media_approval_changed")
         operation = UUID(hex=ticket["operation"])
         try:
@@ -139,7 +159,10 @@ class OwnerMediaBridge:
             if str(exc) != "rx_operation_not_found":
                 raise
         files = await download_work_files(query, self.hosts)
-        if ticket.get("digest") != _digest(query, files):
+        if not legacy:
+            # Work can issue new file references and optional metadata on each call.
+            files = _bind_approved_metadata(files, ticket["files"])
+        if ticket.get("digest") != _digest(query, files, legacy=legacy):
             raise CommandRuntimeError("owner_media_approval_changed")
         kind = query.payload.kind
         count = len(query.payload.items) if kind == "album" else 1
