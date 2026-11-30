@@ -56,11 +56,9 @@ class TelegramRuText:
         self.by_id = by_id
         self.group_id = group_id
 
-    async def check(self, draft: TextDraft) -> tuple[ResolvedHistory, int | None]:
+    async def check_destination(self, target: HistoryTarget) -> tuple[ResolvedHistory, bool]:
         from telethon import utils
-        from telethon.tl import functions, types
-
-        target = draft.target
+        from telethon.tl import types
         kind = target.entry.kind
         if kind == "group" and (
             target.peer_id == self.group_id or target.entry.label == CONTROL_GROUP_TITLE
@@ -107,6 +105,12 @@ class TelegramRuText:
                     raise CommandRuntimeError("ru_text_peer_unavailable")
                 forum = bool(getattr(entity, "forum", False))
 
+        return dialog, forum
+
+    async def check(self, draft: TextDraft) -> tuple[ResolvedHistory, int | None]:
+        from telethon.tl import functions, types
+
+        dialog, forum = await self.check_destination(draft.target)
         if draft.anchor is None:
             return dialog, None
         source = await exact_message(self.client, dialog, draft.anchor)

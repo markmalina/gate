@@ -35,12 +35,28 @@ class RuTextJournal(RxOperations):
         )
 
     def public(self, row: RuntimeOperationRow) -> dict[str, Any]:
-        return {
+        data = self.meta(row)
+        receipt = {
             "operation_id": "ru_text_" + row.id.hex,
             "state": row.state,
             "error": row.error_code,
-            **self.meta(row)["receipt"],
+            **data["receipt"],
         }
+        if receipt.get("action") == "forward":
+            items = []
+            for element in data["elements"]:
+                confirmed_at = element.get("confirmed_at")
+                items.append({
+                    "source_message_id": element["source_message_id"],
+                    "state": "succeeded" if confirmed_at else row.state,
+                    "telegram_message_id": element.get("provider_message_id"),
+                    "telegram_sent_at": confirmed_at,
+                })
+            receipt["items"] = items
+            receipt["telegram_message_ids"] = [
+                item["telegram_message_id"] for item in items if item["state"] == "succeeded"
+            ]
+        return receipt
 
     async def lookup(self, operation: UUID) -> RuntimeOperationRow | None:
         async with self.store.sessions() as db:
@@ -108,7 +124,7 @@ class RuTextJournal(RxOperations):
             row.available_at = now + _DISPATCH_TTL
             return row, None
 
-    async def arm(self, operation: UUID, random_id: int) -> None:
+    async def arm(self, operation: UUID, random_id: int | list[int]) -> None:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
                 self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
@@ -120,10 +136,14 @@ class RuTextJournal(RxOperations):
                 raise CommandRuntimeError("ru_text_approval_expired")
             row.attempt_id = operation
             data = self.meta(row)
-            data["random_id"] = random_id
+            if isinstance(random_id, list):
+                for element, key in zip(data["elements"], random_id, strict=True):
+                    element["random_id"] = key
+            else:
+                data["random_id"] = random_id
             row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
 
-    async def checkpoint(self, operation: UUID, message_id: int) -> None:
+    async def checkpoint(self, operation: UUID, message_id: int | dict[int, int]) -> None:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
                 self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
@@ -131,7 +151,13 @@ class RuTextJournal(RxOperations):
             if row is None or row.state not in {"running", "unknown"} or row.attempt_id is None:
                 raise CommandRuntimeError("ru_text_operation_not_found")
             data = self.meta(row)
-            data["provider_message_id"] = message_id
+            if isinstance(message_id, dict):
+                for element in data["elements"]:
+                    identifier = message_id.get(element["random_id"])
+                    if identifier is not None:
+                        element["provider_message_id"] = identifier
+            else:
+                data["provider_message_id"] = message_id
             row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
 
     async def result(self, operation: UUID) -> dict[str, Any]:
@@ -158,6 +184,7 @@ class RuTextJournal(RxOperations):
         self, operation: UUID, *, state: str, code: str | None = None,
         telegram_id: int | None = None, sent_at: datetime | None = None,
         wait_code: str | None = None, wait_seconds: int | None = None,
+        forward_confirmed: dict[int, datetime] | None = None,
     ) -> dict[str, Any]:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
@@ -170,12 +197,31 @@ class RuTextJournal(RxOperations):
             metadata = self.meta(row)
             receipt = metadata["receipt"]
             now = utc_now()
-            if row.state == "unknown" and state == "succeeded" and sent_at is not None:
+            if row.state == "unknown" and (sent_at is not None or forward_confirmed is not None):
                 if (
                     row.error_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}
                     and _utc(row.available_at) > now
                 ):
                     return self.public(row)
+            if forward_confirmed is not None:
+                for element in metadata["elements"]:
+                    confirmed = forward_confirmed.get(element.get("provider_message_id"))
+                    if confirmed is not None:
+                        element["confirmed_at"] = confirmed.isoformat()
+                if all(element.get("confirmed_at") for element in metadata["elements"]):
+                    identifiers = [
+                        element["provider_message_id"] for element in metadata["elements"]
+                    ]
+                    if identifiers == sorted(identifiers):
+                        state, code = "succeeded", None
+                        row.telegram_sent_at = max(
+                            datetime.fromisoformat(element["confirmed_at"])
+                            for element in metadata["elements"]
+                        )
+                        row.receipt_ref = f"telegram_{identifiers[0]}"
+                        wait_code = wait_seconds = None
+                    else:
+                        state, code = "unknown", "ru_forward_order_unconfirmed"
             if telegram_id is not None:
                 metadata["provider_message_id"] = telegram_id
             if sent_at is not None and telegram_id is not None:

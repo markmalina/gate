@@ -15,6 +15,7 @@ from app.personal_telegram.command_store import CommandPayloadCipher, RuntimeOpe
 from app.personal_telegram.dialog_catalog import BY_LABEL, CONTROL_GROUP_TITLE, SAVED_LABEL
 from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
+    FORWARD_PREPARE,
     TEXT_EXECUTE,
     TEXT_PATH,
     TEXT_PREPARE,
@@ -354,8 +355,18 @@ async def test_expired_dispatch_after_restart_is_fenced_by_attempt_checkpoint(jo
 
 
 @pytest.mark.anyio
-async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch):
-    telegram = Telegram()
+@pytest.mark.parametrize("is_forward", [False, True])
+async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch, is_forward):
+    if is_forward:
+        from test_personal_ru_forward import ForwardTelegram, draft_for
+
+        telegram = ForwardTelegram()
+        query = await draft_for(telegram, [13], key="wire")
+        prepare_name = FORWARD_PREPARE
+    else:
+        telegram = Telegram()
+        query = prepare("wire")
+        prepare_name = TEXT_PREPARE
     settings = Settings(
         GATE_ENV="production",
         GATE_MCP_ENABLED=True,
@@ -365,7 +376,7 @@ async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch):
     )
     names = {entry["name"]: entry for entry in product.product_tools(settings)}
     assert names[TEXT_EXECUTE]["annotations"]["openWorldHint"]
-    assert set(names) >= {TEXT_PREPARE, TEXT_EXECUTE, TEXT_RESULT}
+    assert set(names) >= {TEXT_PREPARE, TEXT_EXECUTE, TEXT_RESULT, FORWARD_PREPARE}
 
     async def authorize(**kwargs):
         assert kwargs["authorization"] == "Bearer fixture"
@@ -410,17 +421,17 @@ async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch):
     app.state.personal_product = product_bridge.ProductRuntime(
         state_journal, config, asyncio.Event(), {}
     )
-    args = prepare("wire").model_dump(exclude_none=True)
+    args = query.model_dump(exclude_none=True)
     headers = {product.BRIDGE_HEADER: "q" * 43, "Authorization": "Bearer fixture"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://ru"
     ) as client:
-        denied = await client.post(TEXT_PATH, json={"tool": TEXT_PREPARE, "arguments": args})
+        denied = await client.post(TEXT_PATH, json={"tool": prepare_name, "arguments": args})
         assert denied.status_code == 403
         draft = (
             await client.post(
                 TEXT_PATH,
-                json={"tool": TEXT_PREPARE, "arguments": args},
+                json={"tool": prepare_name, "arguments": args},
                 headers=headers,
             )
         ).json()
@@ -438,4 +449,9 @@ async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch):
                 headers=headers,
             )
         ).json()
-    assert stored == result and result["state"] == "succeeded" and len(telegram.sent) == 1
+    assert stored == result and result["state"] == "succeeded"
+    if is_forward:
+        assert result["action"] == "forward" and len(telegram.forwards) == 1
+        assert not telegram.sent
+    else:
+        assert len(telegram.sent) == 1

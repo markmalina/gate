@@ -71,6 +71,7 @@ from app.personal_telegram.ru_history import (
     InboxQuery,
 )
 from app.personal_telegram.ru_text_contract import (
+    FORWARD_PREPARE,
     TEXT_EXECUTE,
     TEXT_INPUTS,
     TEXT_PATH,
@@ -341,16 +342,23 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "for the same intent. Show the exact target, reply or topic, and text for owner "
                 "approval before execution. If the target is ambiguous, ask before proceeding."
             ),
+            FORWARD_PREPARE: (
+                "Prepare a native forward of one to ten selected text messages from one RU "
+                "dialog. Pass exact message_refs in the requested order and a selected "
+                "destination peer_ref. Reuse request_key for the same intent. Show the "
+                "selected source messages and exact destination for owner approval. Use "
+                "gate_personal_ru_text_execute and gate_personal_ru_text_result for this draft."
+            ),
             TEXT_EXECUTE: (
-                "Send an approved RU text draft once. Pass only the approval from prepare for "
+                "Send an approved RU text, reply or forward draft once. Pass the approval for "
                 "the owner-approved draft. On unknown delivery, only read the result. "
                 "Never prepare another send to retry the same intent."
             ),
             TEXT_RESULT: (
-                "Read the durable RU text operation receipt without sending anything. "
-                "For unknown delivery, reconcile only by a previously recorded Telegram ID."
+                "Read the durable RU text, reply or forward receipt without sending anything. "
+                "For unknown delivery, reconcile only by previously recorded Telegram IDs."
             ),
-        }, prepare=TEXT_PREPARE, execute=TEXT_EXECUTE))
+        }, prepare={TEXT_PREPARE, FORWARD_PREPARE}, execute=TEXT_EXECUTE))
     if settings.gate_personal_owner_media_tools_enabled:
         tools.extend(owner_media_tools())
     return tools
@@ -397,8 +405,10 @@ def group_tools() -> list[dict[str, Any]]:
 
 
 def owner_text_tools[T: RxInput](
-    models: dict[str, type[T]], descriptions: dict[str, str], *, prepare: str, execute: str,
+    models: dict[str, type[T]], descriptions: dict[str, str], *,
+    prepare: str | set[str], execute: str,
 ) -> list[dict[str, Any]]:
+    prepare_names = {prepare} if isinstance(prepare, str) else prepare
     return [
         {
             "name": name,
@@ -408,7 +418,7 @@ def owner_text_tools[T: RxInput](
             "annotations": {
                 "readOnlyHint": name != execute,
                 "destructiveHint": False,
-                "idempotentHint": name != prepare,
+                "idempotentHint": name not in prepare_names,
                 "openWorldHint": name == execute,
             },
         }
@@ -1161,7 +1171,19 @@ async def dialog_product_call(
         result["result"]["_meta"] = {"base64": data}
         return result
     payload.pop("verification", None)
-    result = tool_result(payload, f"{dialog}: {payload.get('state', 'ok')}", request_id)
+    receipt_summary = f"{dialog}: {payload.get('state', 'ok')}"
+    if receipt and is_ru_text and payload.get("action") == "forward":
+        if payload["state"] == "prepared":
+            receipt_summary = "Черновик нативной пересылки из Telegram RU готов."
+        else:
+            delivered = payload.get("telegram_message_ids")
+            items = payload.get("items")
+            if not isinstance(delivered, list) or not isinstance(items, list):
+                return _failure(request_id, "ru_forward_receipt_invalid")
+            receipt_summary = f"Пересылка RU. Подтверждено {len(delivered)} из {len(items)}."
+            if payload["state"] == "unknown":
+                receipt_summary += " Исход операции требует сверки. Повторная отправка остановлена."
+    result = tool_result(payload, receipt_summary, request_id)
     if name in {RX_OPEN, OWNER_MEDIA_OPEN}:
         result["result"]["_meta"] = {"media": payload}
     return result
