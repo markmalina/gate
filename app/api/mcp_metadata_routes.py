@@ -15,7 +15,7 @@ from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
 from app.personal_telegram.by_contract import BY_INPUTS
 from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS
-from app.personal_telegram.ru_history import HISTORY_TOOL
+from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
 from app.personal_telegram.ru_text_contract import TEXT_INPUTS
 from app.personal_telegram.group_contract import GROUP_INPUTS
 from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
@@ -221,7 +221,7 @@ def _personal_commands(settings: Settings) -> JsonObject:
                 *([DIALOGS_TOOL] if settings.gate_personal_dialog_catalog_enabled else []),
                 *(GROUP_DIRECTORY_INPUTS if settings.gate_personal_dialog_catalog_enabled else ()),
                 *(
-                    (HISTORY_TOOL, *CHANNEL_INPUTS)
+                    (HISTORY_TOOL, INBOX_TOOL, *CHANNEL_INPUTS)
                     if settings.gate_personal_ru_history_enabled else ()
                 ),
                 *(TEXT_INPUTS if settings.gate_personal_ru_text_enabled else ()),

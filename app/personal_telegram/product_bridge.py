@@ -68,7 +68,14 @@ from app.personal_telegram.owner_media_contract import (
     OwnerMediaTarget,
 )
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
-from app.personal_telegram.ru_history import HISTORY_PATH, HISTORY_TOOL, ChannelGrant, HistoryQuery
+from app.personal_telegram.ru_history import (
+    HISTORY_PATH,
+    HISTORY_TOOL,
+    INBOX_TOOL,
+    ChannelGrant,
+    HistoryQuery,
+    InboxQuery,
+)
 from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
     TEXT_INPUTS,
@@ -550,7 +557,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
         OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
         DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
         GROUP_DIRECTORY_PATH: GROUP_DIRECTORY_INPUTS,
-        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery, **CHANNEL_INPUTS},
+        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS},
         TEXT_PATH: TEXT_INPUTS,
     }
     models = catalogs[request.url.path]
@@ -614,7 +621,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 except FloodWaitError as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.seconds}
                 return channels.model_dump(mode="json")
-            if isinstance(query, HistoryQuery):
+            if isinstance(query, (HistoryQuery, InboxQuery)):
                 tokens = RxTokens(
                     base64.urlsafe_b64decode(config.key("dialog-catalog")),
                     config.expected_provider_owner, namespace,

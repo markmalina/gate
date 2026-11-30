@@ -27,7 +27,10 @@ from app.personal_telegram.ru_history import (
     ChannelGrant,
     HistoryPage,
     HistoryQuery,
+    InboxPage,
+    InboxQuery,
     read_ru_history,
+    read_ru_inbox,
 )
 from app.personal_telegram.ru_text_telegram import TelegramRuText
 from app.personal_telegram.rx_operations import RxTokens
@@ -196,9 +199,13 @@ class TelethonRuntimeClient:
         )
 
     async def read_ru_history(
-        self, query: HistoryQuery, tokens: RxTokens, *, owner_id: int,
+        self, query: HistoryQuery | InboxQuery, tokens: RxTokens, *, owner_id: int,
         by_id: int | None, bot_id: int | None,
-    ) -> HistoryPage:
+    ) -> HistoryPage | InboxPage:
+        if isinstance(query, InboxQuery):
+            return await read_ru_inbox(
+                self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+            )
         return await read_ru_history(
             self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
         )
@@ -406,11 +413,12 @@ class RuCloudWorker:
         return await self._run_read(call, passthrough=(RPCError,))
 
     async def read_ru_history_once(
-        self, query: HistoryQuery, tokens: RxTokens, *, by_id: int | None, bot_id: int | None,
-    ) -> HistoryPage:
+        self, query: HistoryQuery | InboxQuery, tokens: RxTokens, *,
+        by_id: int | None, bot_id: int | None,
+    ) -> HistoryPage | InboxPage:
         from telethon.errors import RPCError
 
-        async def call(client: RuntimeClient) -> HistoryPage:
+        async def call(client: RuntimeClient) -> HistoryPage | InboxPage:
             if not isinstance(client, TelethonRuntimeClient):
                 raise CommandRuntimeError("history_worker_unavailable")
             return await client.read_ru_history(
