@@ -876,7 +876,8 @@ async def _read_history(
             continue
         item = _project(selected.dialog, row, tokens)
         if (
-            item is not None and _matches(item, query)
+            item is not None and (not subscription or item.kind != "service")
+            and _matches(item, query)
             and (author_id is None or _sender_id(selected.dialog, row, item.author) == author_id)
             and (
                 inbox is None or inbox.after is None

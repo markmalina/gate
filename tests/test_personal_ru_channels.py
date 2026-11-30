@@ -96,7 +96,11 @@ async def test_summary_period_count_and_verifiable_sources_for_allowed_control_p
             media=types.MessageMediaPhoto(),
         ),
         message(4, CONTROL, date=NOW + timedelta(minutes=6), text="not-a-broadcast-post"),
-        message(5, CONTROL, post=True, date=END, text="exclusive-boundary"),
+        types.MessageService(
+            5, CONTROL, date=NOW + timedelta(minutes=7), post=True,
+            action=types.MessageActionPinMessage(),
+        ),
+        message(6, CONTROL, post=True, date=END, text="exclusive-boundary"),
     )
     page = await read(telegram, summary(), grant=control_grant())
     result, = page.items
