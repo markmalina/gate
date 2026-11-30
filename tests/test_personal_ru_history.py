@@ -234,6 +234,25 @@ async def test_saved_forwards_and_other_saved_subdialogs_are_redacted():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("own_saved_peer", [False, True])
+async def test_self_saved_message_without_out_flag_is_searchable_as_outgoing(own_saved_peer):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(
+        message(
+            4, peer, out=False, text="Hello World", saved_peer_id=peer if own_saved_peer else None,
+        ),
+        message(3, peer, out=False, text="Hello World", saved_peer_id=types.PeerUser(BY)),
+    )
+    page = await read(
+        telegram, peer_ref=target(peer, "saved"), text="Hello World",
+        direction="outgoing", author="ru",
+    )
+    assert [(item.message_id, item.direction, item.author, item.text) for item in page.items] == [
+        (4, "outgoing", "ru", "Hello World"),
+    ]
+
+
+@pytest.mark.anyio
 async def test_multiple_peers_merge_stable_ties_and_cursor_rejects_other_owner():
     saved, by = types.PeerUser(OWNER), types.PeerUser(BY)
     telegram = FakeTelegram(
