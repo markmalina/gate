@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from hashlib import sha256
 from math import ceil
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AliasChoices, AwareDatetime, Field, model_validator
+from pydantic import AliasChoices, AwareDatetime, Field, PrivateAttr, model_validator
 
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.dialog_catalog import (
@@ -156,7 +157,28 @@ class HistoryItem(RxInput):
     topic: int | None = None
 
 
+class ChannelGrant(RxInput):
+    """Server-only grant for exact synthetic posts in one private broadcast channel."""
+
+    channel_id: int = Field(gt=0, lt=2**63)
+    expires_at: AwareDatetime
+    post_hashes: dict[int, str] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def valid_posts(self) -> ChannelGrant:
+        if any(
+            not 0 < key <= _MAX_ID or len(value) != 64
+            or any(char not in "0123456789abcdef" for char in value)
+            for key, value in self.post_hashes.items()
+        ):
+            raise ValueError("Expected exact post IDs and lowercase SHA-256 digests")
+        return self
+
+
 class HistoryPage(RxInput):
+    _count_limited: bool = PrivateAttr(default=False)
+    _channel_text_reason: str = PrivateAttr(default="content_not_granted")
+
     state: Literal["ok", "empty", "partial"]
     items: list[HistoryItem] = Field(max_length=20)
     next_cursor: str | None = Field(max_length=18000)
@@ -220,6 +242,8 @@ class ResolvedHistory:
     share_text: bool = False
     restricted: bool = False
     rpc_count: int = 0
+    channel_grant: ChannelGrant | None = None
+    channel_text_reason: str = "content_not_granted"
 
 
 def target_from_peer_ref(ref: str, tokens: RxTokens) -> HistoryTarget:
@@ -294,6 +318,56 @@ async def _resolve(
         peer = types.InputPeerChannel(peer_id, target.access_hash)
         return ResolvedHistory(target, peer, owner_id, by_id, bot_id)
     raise CommandRuntimeError("history_peer_mismatch")
+
+
+async def _resolve_subscription(
+    client: Any, target: HistoryTarget, owner_id: int, by_id: int | None,
+    bot_id: int | None, grant: ChannelGrant | None,
+) -> ResolvedHistory:
+    from telethon.tl import functions, types
+
+    if target.entry.kind != "channel":
+        raise CommandRuntimeError("channel_selection_required")
+    resolved = await _resolve(client, target, owner_id, by_id, bot_id)
+    peer = resolved.peer
+    result = await client(functions.channels.GetFullChannelRequest(
+        types.InputChannel(peer.channel_id, peer.access_hash),
+    ))
+    if not isinstance(result, types.messages.ChatFull):
+        raise CommandRuntimeError("history_provider_response_invalid")
+    channel = next(
+        (chat for chat in result.chats if isinstance(chat, types.Channel)
+         and chat.id == peer.channel_id),
+        None,
+    )
+    if (
+        channel is None or not channel.broadcast or channel.left or channel.min
+        or channel.megagroup or channel.gigagroup or channel.restricted
+        or not isinstance(result.full_chat, types.ChannelFull)
+        or result.full_chat.id != peer.channel_id
+    ):
+        raise CommandRuntimeError("history_dialog_unavailable")
+    restricted = bool(channel.noforwards)
+    calls = 1
+    reason = "content_not_granted"
+    active_grant = None
+    if (
+        grant is not None and grant.channel_id == peer.channel_id
+        and datetime.now(UTC) < grant.expires_at and not restricted
+        and not channel.username and not any(u.active for u in channel.usernames or [])
+        and result.full_chat.participants_count == 2
+    ):
+        sponsored = await client(functions.messages.GetSponsoredMessagesRequest(peer))
+        calls += 1
+        if isinstance(sponsored, types.messages.SponsoredMessagesEmpty):
+            active_grant = grant
+        else:
+            # The official client is the display surface when sponsorship is present.
+            reason = "official_telegram_required"
+    return ResolvedHistory(
+        target, peer, owner_id, by_id, bot_id, restricted=restricted, rpc_count=calls,
+        channel_grant=active_grant, channel_text_reason=reason,
+    )
 
 
 def _author(dialog: ResolvedHistory, row: Any) -> Author:
@@ -386,6 +460,19 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
         and kind != "service" and forwarded is None
         and (saved_peer is None or utils.get_peer_id(saved_peer) == target.peer_id)
     )
+    grant = dialog.channel_grant
+    if (
+        grant is not None and datetime.now(UTC) < grant.expires_at
+        and not restricted and forwarded is None and saved_peer is None
+        and getattr(row, "post", False) and author in {"ru", "by", "channel"}
+        and kind != "service"
+    ):
+        expected = grant.post_hashes.get(row.id)
+        body = getattr(row, "message", None)
+        share = (
+            expected is not None and isinstance(body, str)
+            and sha256(body.encode("utf-8")).hexdigest() == expected
+        )
     raw = getattr(row, "message", None) if share else None
     content = (raw[:4096] or None) if isinstance(raw, str) else None
     reply = getattr(row, "reply_to", None)
@@ -415,7 +502,8 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
         sent_at=row.date.astimezone(UTC), edited_at=getattr(row, "edit_date", None),
         direction="outgoing" if row.out or owned_saved else "incoming", author=author,
         author_ref=author_ref, kind=kind,
-        signature=(getattr(row, "post_author", "") or "")[:256] or None if share else None,
+        signature=(getattr(row, "post_author", "") or "")[:256] or None
+        if share and grant is None else None,
         text=content if kind == "text" else None,
         caption=content if kind not in {"text", "service"} else None, protected=restricted,
         reply_to=_ref(tokens, target, reply_id) if same_peer and type(reply_id) is int
@@ -542,12 +630,11 @@ class InboxScan:
 
 
 def _continuation(
-    tokens: RxTokens, query: HistoryQuery, now: int, inbox: InboxScan | None,
+    tokens: RxTokens, query: HistoryQuery, now: int, purpose: str, inbox: InboxScan | None,
 ) -> tuple[HistoryQuery, list[HistoryTarget], list[HistoryPosition], int, int, int]:
     assert query.cursor is not None
     try:
         data = tokens.decode(query.cursor)
-        purpose = "ru-history-page-v1" if inbox is None else "ru-inbox-page-v1"
         if data["purpose"] != purpose or not 0 <= now - data["at"] <= _REFERENCE_TTL:
             raise ValueError("Expired")
         targets = [HistoryTarget.load(x) for x in data["targets"]]
@@ -570,14 +657,17 @@ def _continuation(
 async def _stream(
     client: Any, dialog: ResolvedHistory, position: HistoryPosition, *,
     query: HistoryQuery, reverse: bool, limit: int,
+    first_rows: tuple[list[Any], bool] | None = None,
 ) -> HistoryStream:
     from telethon import utils
 
     if position.exhausted:
         return HistoryStream(dialog, position, [], True)
-    rows, ends = await _history_rows(
-        client, dialog.peer, offset=position.boundary, reverse=reverse, limit=limit,
-    )
+    if first_rows is None:
+        first_rows = await _history_rows(
+            client, dialog.peer, offset=position.boundary, reverse=reverse, limit=limit,
+        )
+    rows, ends = first_rows
     previous = position.boundary
     bounded = []
     for row in rows:
@@ -609,9 +699,14 @@ async def _stream(
 async def _read_history(
     client: Any, requested: HistoryQuery, tokens: RxTokens, *,
     owner_id: int, by_id: int | None, bot_id: int | None, inbox: InboxScan | None = None,
+    subscription: bool = False, channel_grant: ChannelGrant | None = None,
 ) -> HistoryPage:
     from telethon.errors import RPCError
 
+    if subscription:
+        purpose = "ru-channel-history-v1"
+    else:
+        purpose = "ru-history-page-v1" if inbox is None else "ru-inbox-page-v1"
     now, scanned, emitted, calls = int(datetime.now(UTC).timestamp()), 0, 0, 0
     query = requested
     positions: list[HistoryPosition] = []
@@ -625,7 +720,9 @@ async def _read_history(
             scanned=1, history_rpc_count=dialog.rpc_count + 1, applied={},
         )
     if query.cursor:
-        query, targets, positions, scanned, emitted, now = _continuation(tokens, query, now, inbox)
+        query, targets, positions, scanned, emitted, now = _continuation(
+            tokens, query, now, purpose, inbox,
+        )
     else:
         refs = query.peer_refs or ([query.peer_ref] if query.peer_ref else [])
         targets = [target_from_peer_ref(ref, tokens) for ref in refs]
@@ -669,8 +766,11 @@ async def _read_history(
             author_id = selected_author["sender"]
         except (CommandRuntimeError, KeyError, TypeError, ValueError):
             raise CommandRuntimeError("history_author_ref_invalid_or_expired") from None
+    if subscription and len(targets) != 1:
+        raise CommandRuntimeError("channel_selection_required")
     reverse = query.order == "oldest_first"
     streams = []
+    channel_text_reason = "content_not_granted"
     # Individual reads are deliberately bounded. Merge only as long as the next
     # candidate of every active stream is known.
     budget = min(_SCAN_PAGE, _SCAN_LIMIT - scanned)
@@ -678,7 +778,13 @@ async def _read_history(
         if index < len(positions) and positions[index].exhausted:
             continue
         try:
-            if boundary_dialog is not None and target == boundary_dialog.target:
+            if subscription:
+                dialog = await _resolve_subscription(
+                    client, target, owner_id, by_id, bot_id, channel_grant,
+                )
+                calls += dialog.rpc_count
+                channel_text_reason = dialog.channel_text_reason
+            elif boundary_dialog is not None and target == boundary_dialog.target:
                 dialog = boundary_dialog
             else:
                 # Control basic groups check membership before scanning any messages.
@@ -690,11 +796,18 @@ async def _read_history(
                 dialog = await _resolve(client, target, owner_id, by_id, bot_id)
             if query.text is not None and (not dialog.share_text or dialog.restricted):
                 raise CommandRuntimeError("history_search_requires_control_dialog")
+            first_rows = None
             if index == len(positions):
                 calls += 1
-                top, _ = await _history_rows(
-                    client, dialog.peer, offset=0, limit=1, date=_telegram_date(query.until),
+                # Subscription queries reuse the first history response as the snapshot anchor.
+                initial = await _history_rows(
+                    client, dialog.peer, offset=0,
+                    limit=budget if subscription and not reverse else 1,
+                    date=_telegram_date(query.until),
                 )
+                top, _ = initial
+                if subscription and not reverse:
+                    first_rows = initial
                 snapshot = top[0].id if top else 0
                 if not 0 <= snapshot <= _MAX_ID:
                     raise CommandRuntimeError("history_provider_response_invalid")
@@ -710,9 +823,11 @@ async def _read_history(
                 positions.append(HistoryPosition(snapshot, boundary, exhausted))
             position = positions[index]
             if not position.exhausted and budget > 0:
-                calls += 1
+                if first_rows is None:
+                    calls += 1
                 streams.append(await _stream(
                     client, dialog, position, query=query, reverse=reverse, limit=budget,
+                    first_rows=first_rows,
                 ))
         except (RPCError, CommandRuntimeError) as error:
             if sources is None:
@@ -757,9 +872,12 @@ async def _read_history(
         selected.advance(row.id)
         budget -= 1
         scanned += 1
+        if subscription and not getattr(row, "post", False):
+            continue
         item = _project(selected.dialog, row, tokens)
         if (
-            item is not None and _matches(item, query)
+            item is not None and (not subscription or item.kind != "service")
+            and _matches(item, query)
             and (author_id is None or _sender_id(selected.dialog, row, item.author) == author_id)
             and (
                 inbox is None or inbox.after is None
@@ -771,7 +889,8 @@ async def _read_history(
                 inbox.item_refs.append(source_refs[selected.dialog.target.peer_id])
 
     emitted += len(items)
-    pending = emitted < query.count and any(not position.exhausted for position in positions)
+    remaining = any(not position.exhausted for position in positions)
+    pending = emitted < query.count and remaining
     coverage: _COVERAGE = "complete"
     cursor = None
     if inbox is not None and sources is not None:
@@ -785,7 +904,7 @@ async def _read_history(
         coverage = "scan_limit" if scanned >= _SCAN_LIMIT else "more"
         if coverage == "more":
             data = {
-                "purpose": "ru-history-page-v1" if inbox is None else "ru-inbox-page-v1",
+                "purpose": purpose,
                 "at": now,
                 "targets": [target.dump() for target in targets],
                 "positions": [
@@ -801,21 +920,26 @@ async def _read_history(
     state: Literal["ok", "empty", "partial"] = (
         "partial" if pending and len(items) < cap else "ok" if items else "empty"
     )
-    return HistoryPage(
+    page = HistoryPage(
         state=state, items=items, next_cursor=cursor, coverage=coverage, scanned=scanned,
         history_rpc_count=calls, applied=query.filters(),
     )
+    page._count_limited = not pending and remaining
+    page._channel_text_reason = channel_text_reason
+    return page
 
 
 async def read_ru_history(
     client: Any, query: HistoryQuery, tokens: RxTokens, *, owner_id: int,
-    by_id: int | None, bot_id: int | None,
+    by_id: int | None, bot_id: int | None, subscription: bool = False,
+    channel_grant: ChannelGrant | None = None,
 ) -> HistoryPage:
     from telethon.errors import RPCError
 
     try:
         return await _read_history(
             client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+            subscription=subscription, channel_grant=channel_grant,
         )
     except RPCError as error:
         if _is_access_error(error):

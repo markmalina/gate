@@ -37,6 +37,14 @@ from app.personal_telegram.group_contract import (
     GROUP_READ,
     GROUP_RESULT,
 )
+from app.personal_telegram.group_directory import (
+    COMMON_GROUPS_TOOL,
+    GROUP_DIRECTORY_INPUTS,
+    GROUP_DIRECTORY_PATH,
+    MEMBERS_TOOL,
+    GroupDirectoryPage,
+    GroupLookup,
+)
 from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_CHUNK,
     OWNER_MEDIA_EXECUTE,
@@ -46,6 +54,12 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_PATH,
     OWNER_MEDIA_PREPARE,
     OWNER_MEDIA_RESULT,
+)
+from app.personal_telegram.ru_channels import (
+    CHANNEL_INPUTS,
+    CHANNEL_POSTS_TOOL,
+    CHANNEL_SUMMARY_TOOL,
+    ChannelPage,
 )
 from app.personal_telegram.ru_history import (
     HISTORY_PATH,
@@ -264,6 +278,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "idempotentHint": True, "openWorldHint": False,
             },
         })
+        tools.extend(group_directory_tools())
     if settings.gate_personal_ru_history_enabled:
         output = HistoryPage.model_json_schema()
         definitions = output.pop("$defs")
@@ -317,6 +332,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "idempotentHint": True, "openWorldHint": False,
             },
         })
+        tools.extend(channel_tools())
     if settings.gate_personal_ru_text_enabled:
         tools.extend(owner_text_tools(TEXT_INPUTS, {
             TEXT_PREPARE: (
@@ -860,6 +876,68 @@ async def download_saved_media(
     )
 
 
+def group_directory_tools() -> list[dict[str, Any]]:
+    output = GroupDirectoryPage.model_json_schema()
+    definitions = output.pop("$defs")
+    descriptions = {
+        MEMBERS_TOOL: "Read members of an exact RU group or supergroup from the dialog catalog.",
+        COMMON_GROUPS_TOOL: "Read groups the personal RU account shares with a selected person.",
+    }
+    return [{
+        "name": name,
+        "description": (
+            descriptions[name] + " Use the catalog peer_ref on the first page; use next_cursor "
+            "on later pages. Telegram may limit coverage. Only enrolled labels are visible. "
+            "This tool reads metadata and cannot send Telegram messages."
+        ),
+        "inputSchema": GroupLookup.model_json_schema(),
+        "outputSchema": {
+            "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+        },
+        "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+        "annotations": {
+            "readOnlyHint": True, "destructiveHint": False,
+            "idempotentHint": True, "openWorldHint": False,
+        },
+    } for name in GROUP_DIRECTORY_INPUTS]
+
+
+def channel_tools() -> list[dict[str, Any]]:
+    output = ChannelPage.model_json_schema()
+    definitions = output.pop("$defs")
+    descriptions = {
+        CHANNEL_POSTS_TOOL: (
+            "Read the latest posts for one to three explicitly selected RU broadcast "
+            "subscriptions. Get the peer_refs from the dialog catalog. Results are grouped "
+            "by channel."
+        ),
+        CHANNEL_SUMMARY_TOOL: (
+            "Get sources for a summary of one selected RU channel. Pass its catalog peer_ref "
+            "and an inclusive from and exclusive until with UTC offsets. Compose the summary "
+            "only from sources with text_status available. State the requested period, observed "
+            "coverage and post count. Cite each finding with its post link or message ID. "
+            "For hidden text, report text_status and available metadata, and use the official "
+            "Telegram link when present. Do not infer content from metadata."
+        ),
+    }
+    return [{
+        "name": name,
+        "description": (
+            descriptions[name] + " Pass only next_cursor as cursor to continue. "
+            "This tool never sends or marks posts read."
+        ),
+        "inputSchema": model.model_json_schema(),
+        "outputSchema": {
+            "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+        },
+        "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+        "annotations": {
+            "readOnlyHint": True, "destructiveHint": False,
+            "idempotentHint": True, "openWorldHint": False,
+        },
+    } for name, model in CHANNEL_INPUTS.items()]
+
+
 async def dialog_product_call(
     settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
 ) -> dict[str, Any]:
@@ -867,14 +945,16 @@ async def dialog_product_call(
     is_group = name in GROUP_INPUTS
     is_owner_media = name in OWNER_MEDIA_INPUTS
     is_catalog = name == DIALOGS_TOOL
-    is_history = name in {HISTORY_TOOL, INBOX_TOOL}
+    is_directory = name in GROUP_DIRECTORY_INPUTS
+    is_channel = name in CHANNEL_INPUTS
+    is_history = name in {HISTORY_TOOL, INBOX_TOOL} or is_channel
     is_ru_text = name in TEXT_INPUTS
     if (
         not product_available(settings)
         or (is_by and not settings.gate_personal_by_tools_enabled)
         or (is_group and not settings.gate_personal_group_tools_enabled)
         or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
-        or (is_catalog and not settings.gate_personal_dialog_catalog_enabled)
+        or ((is_catalog or is_directory) and not settings.gate_personal_dialog_catalog_enabled)
         or (is_history and not settings.gate_personal_ru_history_enabled)
         or (is_ru_text and not settings.gate_personal_ru_text_enabled)
     ):
@@ -882,8 +962,11 @@ async def dialog_product_call(
     models: Mapping[str, type[RxInput]]
     if is_catalog:
         models, path, receipt_prefix, dialog = {DIALOGS_TOOL: DialogQuery}, DIALOGS_PATH, "", "RU"
+    elif is_directory:
+        models, path = GROUP_DIRECTORY_INPUTS, GROUP_DIRECTORY_PATH
+        receipt_prefix, dialog = "", "RU"
     elif is_history:
-        models = {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery}
+        models = {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS}
         path, receipt_prefix, dialog = HISTORY_PATH, "", "RU"
     elif is_ru_text:
         models, path, receipt_prefix, dialog = TEXT_INPUTS, TEXT_PATH, "ru_text_", "RU"
@@ -952,6 +1035,32 @@ async def dialog_product_call(
                 else f"Каталог RU: {len(page.items)}. Охват: {page.coverage}."
             )
             return tool_result(page.model_dump(mode="json"), text, request_id)
+    if is_directory:
+        if payload.get("error") == "group_directory_rate_limited":
+            wait = payload.get("retry_after")
+            if type(wait) is int and wait > 0:
+                return tool_error_result(
+                    request_id=request_id, code="group_directory_rate_limited",
+                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    details={"sent": False, "retry_after": wait},
+                )
+        if "error" not in payload:
+            try:
+                directory_page = GroupDirectoryPage.model_validate(payload)
+            except ValidationError:
+                return _failure(request_id, "group_directory_response_invalid")
+            states = {
+                "ok": f"Найдено на странице: {len(directory_page.items)}.",
+                "empty": "Список пуст.",
+                "participants_hidden": "Telegram скрыл список участников.",
+                "access_denied": "У RU нет доступа к запрошенному списку.",
+                "group_migrated": "Группа перенесена. Выберите возвращённую супергруппу.",
+            }
+            return tool_result(
+                directory_page.model_dump(mode="json"),
+                f"{states[directory_page.state]} Охват: {directory_page.coverage}.",
+                request_id,
+            )
     if is_history:
         if payload.get("error") == "history_rate_limited":
             wait = payload.get("retry_after")
@@ -979,6 +1088,16 @@ async def dialog_product_call(
                     "no_access": "Нет доступа к выбранным диалогам RU.",
                 }
                 return tool_result(inbox.model_dump(mode="json"), summary[inbox.state], request_id)
+            if is_channel:
+                try:
+                    channel_page = ChannelPage.model_validate(payload)
+                except ValidationError:
+                    return _failure(request_id, "channel_response_invalid")
+                return tool_result(
+                    channel_page.model_dump(mode="json"),
+                    f"Постов в просмотренной выборке RU: {channel_page.post_count}.",
+                    request_id,
+                )
             try:
                 history_page = HistoryPage.model_validate(payload)
             except ValidationError:

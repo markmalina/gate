@@ -56,16 +56,23 @@ from app.personal_telegram.command_store import (
 )
 from app.personal_telegram.dialog_catalog import DIALOGS_PATH, DIALOGS_TOOL, DialogQuery
 from app.personal_telegram.group_contract import GROUP_BRIDGE_PATH, GROUP_DIRECTION, GROUP_INPUTS
+from app.personal_telegram.group_directory import (
+    GROUP_DIRECTORY_INPUTS,
+    GROUP_DIRECTORY_PATH,
+    GroupLookup,
+)
 from app.personal_telegram.owner_media_bridge import OwnerMediaBridge
 from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_INPUTS,
     OWNER_MEDIA_PATH,
     OwnerMediaTarget,
 )
+from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
 from app.personal_telegram.ru_history import (
     HISTORY_PATH,
     HISTORY_TOOL,
     INBOX_TOOL,
+    ChannelGrant,
     HistoryQuery,
     InboxQuery,
 )
@@ -148,6 +155,7 @@ class ProductSettings(S3StageSettings):
     dialog_catalog_enabled: bool = True
     ru_history_enabled: bool = True
     ru_text_enabled: bool = True
+    ru_channel_grant: ChannelGrant | None = None
 
     @property
     def rx_file_hosts(self) -> tuple[str, ...]:
@@ -519,6 +527,7 @@ async def bridge(request: Request) -> dict[str, Any]:
 @router.post(TEXT_PATH, include_in_schema=False)
 @router.post(HISTORY_PATH, include_in_schema=False)
 @router.post(DIALOGS_PATH, include_in_schema=False)
+@router.post(GROUP_DIRECTORY_PATH, include_in_schema=False)
 @router.post(OWNER_MEDIA_PATH, include_in_schema=False)
 @router.post(GROUP_BRIDGE_PATH, include_in_schema=False)
 @router.post(BY_BRIDGE_PATH, include_in_schema=False)
@@ -536,9 +545,9 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
     payload = await read_mcp_payload(request, limit=72 * 1024)
     name = payload.get("tool")
     is_group = request.url.path == GROUP_BRIDGE_PATH
-    is_catalog = request.url.path == DIALOGS_PATH
     if (
-        (is_catalog and not config.dialog_catalog_enabled)
+        (request.url.path in {DIALOGS_PATH, GROUP_DIRECTORY_PATH}
+         and not config.dialog_catalog_enabled)
         or (request.url.path == HISTORY_PATH and not config.ru_history_enabled)
         or (request.url.path == TEXT_PATH and not config.ru_text_enabled)
     ):
@@ -547,7 +556,8 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
         BY_BRIDGE_PATH: BY_INPUTS, GROUP_BRIDGE_PATH: GROUP_INPUTS, RX_BRIDGE_PATH: RX_INPUTS,
         OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
         DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
-        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery},
+        GROUP_DIRECTORY_PATH: GROUP_DIRECTORY_INPUTS,
+        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS},
         TEXT_PATH: TEXT_INPUTS,
     }
     models = catalogs[request.url.path]
@@ -586,6 +596,31 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 except FloodWaitError as exc:
                     return {"error": "dialog_catalog_rate_limited", "retry_after": exc.seconds}
                 return page.model_dump(mode="json")
+            if isinstance(query, GroupLookup):
+                tokens = RxTokens(
+                    base64.urlsafe_b64decode(config.key("dialog-catalog")),
+                    config.expected_provider_owner, namespace,
+                )
+                try:
+                    directory_page = await worker.read_group_directory_once(
+                        name, query, tokens, by_id=config.by_peer_id,
+                    )
+                except FloodWaitError as exc:
+                    return {"error": "group_directory_rate_limited", "retry_after": exc.seconds}
+                return directory_page.model_dump(mode="json")
+            if isinstance(query, (ChannelPostsQuery, ChannelSummaryQuery)):
+                tokens = RxTokens(
+                    base64.urlsafe_b64decode(config.key("dialog-catalog")),
+                    config.expected_provider_owner, namespace,
+                )
+                try:
+                    channels = await worker.read_ru_channels_once(
+                        query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+                        channel_grant=config.ru_channel_grant,
+                    )
+                except FloodWaitError as exc:
+                    return {"error": "history_rate_limited", "retry_after": exc.seconds}
+                return channels.model_dump(mode="json")
             if isinstance(query, (HistoryQuery, InboxQuery)):
                 tokens = RxTokens(
                     base64.urlsafe_b64decode(config.key("dialog-catalog")),

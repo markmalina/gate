@@ -57,7 +57,7 @@ class DialogQuery(RxInput):
 
 class CatalogEntry(RxInput):
     kind: DialogKind
-    folder: Folder
+    folder: Folder | None
     label: str | None = Field(max_length=128)
 
     @field_validator("label")
@@ -211,23 +211,22 @@ def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, A
     raise CommandRuntimeError("dialog_cursor_invalid_or_expired")
 
 
-def _peer_card(
-    peer_id: int, entry: dict[str, Any], tokens: RxTokens, as_of: int,
+def make_dialog_card(
+    peer_id: int, entry: CatalogEntry, tokens: RxTokens, as_of: int, *,
     access_hash: int | None = None,
 ) -> DialogCard:
+    fields = entry.model_dump()
     return DialogCard(
-        **entry, peer_ref=tokens.encode({
-            "purpose": "ru-dialog-peer-v1", "peer": peer_id, "entry": entry, "as_of": as_of,
-            "access_hash": access_hash,
+        **fields, peer_ref=tokens.encode({
+            "purpose": "ru-dialog-peer-v1", "peer": peer_id, "entry": fields,
+            "as_of": as_of, "access_hash": access_hash,
         }),
     )
 
 
-def decode_dialog_ref(
-    reference: str, tokens: RxTokens, now: int,
-) -> tuple[int, CatalogEntry, int | None, int]:
+def read_dialog_peer(peer_ref: str, tokens: RxTokens, now: int) -> dict[str, Any]:
     try:
-        ref = tokens.decode(reference)
+        ref = tokens.decode(peer_ref)
         access_hash = ref.get("access_hash")
         if (
             ref.get("purpose") == "ru-dialog-peer-v1"
@@ -235,22 +234,42 @@ def decode_dialog_ref(
             and (access_hash is None or type(access_hash) is int)
             and 0 <= now - ref["as_of"] <= SNAPSHOT_SECONDS
         ):
-            entry = CatalogEntry.model_validate(ref["entry"])
-            return ref["peer"], entry, access_hash, ref["as_of"]
+            CatalogEntry.model_validate(ref["entry"])
+            return ref
     except (CommandRuntimeError, KeyError, TypeError, ValidationError):
         pass
     raise CommandRuntimeError("dialog_peer_ref_invalid_or_expired")
 
 
+def decode_dialog_ref(
+    reference: str, tokens: RxTokens, now: int,
+) -> tuple[int, CatalogEntry, int | None, int]:
+    ref = read_dialog_peer(reference, tokens, now)
+    entry = CatalogEntry.model_validate(ref["entry"])
+    return ref["peer"], entry, ref.get("access_hash"), ref["as_of"]
+
+
 def _select(query: DialogQuery, tokens: RxTokens, now: int) -> DialogPage:
     assert query.peer_ref is not None
-    _, entry, _, as_of = decode_dialog_ref(query.peer_ref, tokens, now)
+    ref = read_dialog_peer(query.peer_ref, tokens, now)
     return DialogPage(
-        state="selected", as_of=datetime.fromtimestamp(as_of, UTC),
-        coverage="complete",
-        items=[DialogCard(**entry.model_dump(), peer_ref=query.peer_ref)],
+        state="selected", as_of=datetime.fromtimestamp(ref["as_of"], UTC),
+        coverage="complete", items=[DialogCard(**ref["entry"], peer_ref=query.peer_ref)],
         next_cursor=None, scanned=0, catalog_rpc_count=0,
     )
+
+
+def dialog_access_hash(entity: Any) -> int | None:
+    from telethon import utils
+    from telethon.tl import types
+
+    try:
+        peer = utils.get_input_peer(entity)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(peer, (types.InputPeerUser, types.InputPeerChannel)):
+        return int(peer.access_hash)
+    return None
 
 
 async def _scan(
@@ -305,13 +324,7 @@ async def _scan(
             else:
                 label = CONTROL_GROUP_TITLE
         entry = CatalogEntry(kind=kind, folder=state["folder"], label=label)
-        access_hash = None
-        if kind in {"person", "bot", "channel", "supergroup"}:
-            try:
-                access_hash = utils.get_input_peer(entity).access_hash
-            except (TypeError, ValueError):
-                pass
-        state["pending"].append([peer_id, entry.model_dump(), access_hash])
+        state["pending"].append([peer_id, entry.model_dump(), dialog_access_hash(entity)])
     state["seen"] = sorted(seen)
     state["scanned"] += min(len(response.dialogs), limit)
     if isinstance(response, types.messages.DialogsSlice) and len(response.dialogs) >= limit:
@@ -330,6 +343,15 @@ async def _scan(
     else:
         state["exhausted"] = True
     return calls
+
+
+def _pending_card(row: list[Any], tokens: RxTokens, as_of: int) -> DialogCard:
+    peer_id, fields, *hashes = row
+    entry = CatalogEntry.model_validate({
+        key: value for key, value in fields.items() if key != "access_hash"
+    })
+    access_hash = hashes[0] if hashes else fields.get("access_hash")
+    return make_dialog_card(peer_id, entry, tokens, as_of, access_hash=access_hash)
 
 
 async def read_dialog_catalog(
@@ -353,10 +375,7 @@ async def read_dialog_catalog(
         coverage = "complete"
     return DialogPage(
         state="ok", as_of=datetime.fromtimestamp(state["as_of"], UTC), coverage=coverage,
-        items=[
-            _peer_card(peer, entry, tokens, state["as_of"], hashes[0] if hashes else None)
-            for peer, entry, *hashes in pending
-        ],
+        items=[_pending_card(row, tokens, state["as_of"]) for row in pending],
         next_cursor=tokens.encode(state) if has_next else None,
         scanned=state["scanned"], catalog_rpc_count=calls,
     )
