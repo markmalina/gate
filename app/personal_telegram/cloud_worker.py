@@ -22,6 +22,13 @@ from app.personal_telegram.group_directory import (
 )
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.local_runtime import _confirmed_message_id
+from app.personal_telegram.ru_channels import ChannelPage, ChannelQuery, read_ru_channels
+from app.personal_telegram.ru_history import (
+    ChannelGrant,
+    HistoryPage,
+    HistoryQuery,
+    read_ru_history,
+)
 from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.rx_telegram import Decode, Encode, TelegramRx
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesDispatcher
@@ -176,6 +183,23 @@ class TelethonRuntimeClient:
     ) -> GroupDirectoryPage:
         return await read_group_directory(
             self._client, tool, query, tokens, owner_id=owner_id, by_id=by_id,
+        )
+
+    async def read_ru_channels(
+        self, query: ChannelQuery, tokens: RxTokens, *, owner_id: int,
+        by_id: int | None, bot_id: int | None, channel_grant: ChannelGrant | None,
+    ) -> ChannelPage:
+        return await read_ru_channels(
+            self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+            channel_grant=channel_grant,
+        )
+
+    async def read_ru_history(
+        self, query: HistoryQuery, tokens: RxTokens, *, owner_id: int,
+        by_id: int | None, bot_id: int | None,
+    ) -> HistoryPage:
+        return await read_ru_history(
+            self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
         )
 
     @asynccontextmanager
@@ -357,6 +381,36 @@ class RuCloudWorker:
                 raise CommandRuntimeError("group_directory_worker_unavailable")
             return await client.read_group_directory(
                 tool, query, tokens, owner_id=self.expected_owner, by_id=by_id,
+            )
+
+        return await self._run_read(call, passthrough=(RPCError,))
+
+    async def read_ru_channels_once(
+        self, query: ChannelQuery, tokens: RxTokens, *, by_id: int | None, bot_id: int | None,
+        channel_grant: ChannelGrant | None,
+    ) -> ChannelPage:
+        from telethon.errors import RPCError
+
+        async def call(client: RuntimeClient) -> ChannelPage:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("history_worker_unavailable")
+            return await client.read_ru_channels(
+                query, tokens, owner_id=self.expected_owner, by_id=by_id, bot_id=bot_id,
+                channel_grant=channel_grant,
+            )
+
+        return await self._run_read(call, passthrough=(RPCError,))
+
+    async def read_ru_history_once(
+        self, query: HistoryQuery, tokens: RxTokens, *, by_id: int | None, bot_id: int | None,
+    ) -> HistoryPage:
+        from telethon.errors import RPCError
+
+        async def call(client: RuntimeClient) -> HistoryPage:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("history_worker_unavailable")
+            return await client.read_ru_history(
+                query, tokens, owner_id=self.expected_owner, by_id=by_id, bot_id=bot_id,
             )
 
         return await self._run_read(call, passthrough=(RPCError,))

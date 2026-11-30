@@ -227,9 +227,11 @@ def make_dialog_card(
 def read_dialog_peer(peer_ref: str, tokens: RxTokens, now: int) -> dict[str, Any]:
     try:
         ref = tokens.decode(peer_ref)
+        access_hash = ref.get("access_hash")
         if (
             ref.get("purpose") == "ru-dialog-peer-v1"
             and type(ref.get("peer")) is int
+            and (access_hash is None or type(access_hash) is int)
             and 0 <= now - ref["as_of"] <= SNAPSHOT_SECONDS
         ):
             CatalogEntry.model_validate(ref["entry"])
@@ -237,6 +239,14 @@ def read_dialog_peer(peer_ref: str, tokens: RxTokens, now: int) -> dict[str, Any
     except (CommandRuntimeError, KeyError, TypeError, ValidationError):
         pass
     raise CommandRuntimeError("dialog_peer_ref_invalid_or_expired")
+
+
+def decode_dialog_ref(
+    reference: str, tokens: RxTokens, now: int,
+) -> tuple[int, CatalogEntry, int | None, int]:
+    ref = read_dialog_peer(reference, tokens, now)
+    entry = CatalogEntry.model_validate(ref["entry"])
+    return ref["peer"], entry, ref.get("access_hash"), ref["as_of"]
 
 
 def _select(query: DialogQuery, tokens: RxTokens, now: int) -> DialogPage:
@@ -314,9 +324,7 @@ async def _scan(
             else:
                 label = CONTROL_GROUP_TITLE
         entry = CatalogEntry(kind=kind, folder=state["folder"], label=label)
-        state["pending"].append([peer_id, {
-            **entry.model_dump(), "access_hash": dialog_access_hash(entity),
-        }])
+        state["pending"].append([peer_id, entry.model_dump(), dialog_access_hash(entity)])
     state["seen"] = sorted(seen)
     state["scanned"] += min(len(response.dialogs), limit)
     if isinstance(response, types.messages.DialogsSlice) and len(response.dialogs) >= limit:
@@ -338,12 +346,12 @@ async def _scan(
 
 
 def _pending_card(row: list[Any], tokens: RxTokens, as_of: int) -> DialogCard:
-    peer_id, fields = row
-    # Existing catalog cursors have the same row shape without access_hash.
+    peer_id, fields, *hashes = row
     entry = CatalogEntry.model_validate({
         key: value for key, value in fields.items() if key != "access_hash"
     })
-    return make_dialog_card(peer_id, entry, tokens, as_of, access_hash=fields.get("access_hash"))
+    access_hash = hashes[0] if hashes else fields.get("access_hash")
+    return make_dialog_card(peer_id, entry, tokens, as_of, access_hash=access_hash)
 
 
 async def read_dialog_catalog(

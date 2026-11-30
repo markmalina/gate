@@ -55,6 +55,13 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_PREPARE,
     OWNER_MEDIA_RESULT,
 )
+from app.personal_telegram.ru_channels import (
+    CHANNEL_INPUTS,
+    CHANNEL_POSTS_TOOL,
+    CHANNEL_SUMMARY_TOOL,
+    ChannelPage,
+)
+from app.personal_telegram.ru_history import HISTORY_PATH, HISTORY_TOOL, HistoryPage, HistoryQuery
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
     RX_CHUNK,
@@ -257,6 +264,31 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             },
         })
         tools.extend(group_directory_tools())
+    if settings.gate_personal_ru_history_enabled:
+        output = HistoryPage.model_json_schema()
+        definitions = output.pop("$defs")
+        tools.append({
+            "name": HISTORY_TOOL,
+            "description": (
+                "Read bounded history or one exact message in selected Telegram RU dialogs. "
+                "Pass one peer_ref, two or three explicitly selected peer_refs, one "
+                "message_ref, or the last next_cursor. Use cursor alone for more. "
+                "Dates require a UTC offset. The start is inclusive and the end exclusive. "
+                "Filter a single dialog by an author_ref from a previous result if needed. "
+                "Text search covers enrolled owner controls. Other peers return metadata "
+                "and authorized navigation links. Never marks messages read or sends."
+            ),
+            "inputSchema": HistoryQuery.model_json_schema(),
+            "outputSchema": {
+                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
+        tools.extend(channel_tools())
     if settings.gate_personal_owner_media_tools_enabled:
         tools.extend(owner_media_tools())
     return tools
@@ -808,6 +840,42 @@ def group_directory_tools() -> list[dict[str, Any]]:
     } for name in GROUP_DIRECTORY_INPUTS]
 
 
+def channel_tools() -> list[dict[str, Any]]:
+    output = ChannelPage.model_json_schema()
+    definitions = output.pop("$defs")
+    descriptions = {
+        CHANNEL_POSTS_TOOL: (
+            "Read the latest posts for one to three explicitly selected RU broadcast "
+            "subscriptions. Get the peer_refs from the dialog catalog. Results are grouped "
+            "by channel."
+        ),
+        CHANNEL_SUMMARY_TOOL: (
+            "Get sources for a summary of one selected RU channel. Pass its catalog peer_ref "
+            "and an inclusive from and exclusive until with UTC offsets. Compose the summary "
+            "only from sources with text_status available. State the requested period, observed "
+            "coverage and post count. Cite each finding with its post link or message ID. "
+            "For hidden text, report text_status and available metadata, and use the official "
+            "Telegram link when present. Do not infer content from metadata."
+        ),
+    }
+    return [{
+        "name": name,
+        "description": (
+            descriptions[name] + " Pass only next_cursor as cursor to continue. "
+            "This tool never sends or marks posts read."
+        ),
+        "inputSchema": model.model_json_schema(),
+        "outputSchema": {
+            "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+        },
+        "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+        "annotations": {
+            "readOnlyHint": True, "destructiveHint": False,
+            "idempotentHint": True, "openWorldHint": False,
+        },
+    } for name, model in CHANNEL_INPUTS.items()]
+
+
 async def dialog_product_call(
     settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
 ) -> dict[str, Any]:
@@ -816,12 +884,15 @@ async def dialog_product_call(
     is_owner_media = name in OWNER_MEDIA_INPUTS
     is_catalog = name == DIALOGS_TOOL
     is_directory = name in GROUP_DIRECTORY_INPUTS
+    is_channel = name in CHANNEL_INPUTS
+    is_history = name == HISTORY_TOOL or is_channel
     if (
         not product_available(settings)
         or (is_by and not settings.gate_personal_by_tools_enabled)
         or (is_group and not settings.gate_personal_group_tools_enabled)
         or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
         or ((is_catalog or is_directory) and not settings.gate_personal_dialog_catalog_enabled)
+        or (is_history and not settings.gate_personal_ru_history_enabled)
     ):
         return _failure(request_id, "personal_product_disabled")
     models: Mapping[str, type[RxInput]]
@@ -829,6 +900,9 @@ async def dialog_product_call(
         models, path, receipt_prefix, dialog = {DIALOGS_TOOL: DialogQuery}, DIALOGS_PATH, "", "RU"
     elif is_directory:
         models, path = GROUP_DIRECTORY_INPUTS, GROUP_DIRECTORY_PATH
+        receipt_prefix, dialog = "", "RU"
+    elif is_history:
+        models, path = {HISTORY_TOOL: HistoryQuery, **CHANNEL_INPUTS}, HISTORY_PATH
         receipt_prefix, dialog = "", "RU"
     elif is_owner_media:
         models, path = OWNER_MEDIA_INPUTS, OWNER_MEDIA_PATH
@@ -863,7 +937,12 @@ async def dialog_product_call(
                     "Authorization": authorization,
                     BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
                 },
-                json={"tool": name, "arguments": query.model_dump(mode="json")},
+                json={
+                    "tool": name,
+                    "arguments": query.model_dump(
+                        mode="json", exclude_unset=is_catalog or is_history,
+                    ),
+                },
             )
             response.raise_for_status()
             payload = response.json()
@@ -914,6 +993,35 @@ async def dialog_product_call(
             return tool_result(
                 directory_page.model_dump(mode="json"),
                 f"{states[directory_page.state]} Охват: {directory_page.coverage}.",
+                request_id,
+            )
+    if is_history:
+        if payload.get("error") == "history_rate_limited":
+            wait = payload.get("retry_after")
+            if type(wait) is int and wait > 0:
+                return tool_error_result(
+                    request_id=request_id, code="history_rate_limited",
+                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    details={"sent": False, "retry_after": wait},
+                )
+        if "error" not in payload:
+            if is_channel:
+                try:
+                    channel_page = ChannelPage.model_validate(payload)
+                except ValidationError:
+                    return _failure(request_id, "channel_response_invalid")
+                return tool_result(
+                    channel_page.model_dump(mode="json"),
+                    f"Постов в просмотренной выборке RU: {channel_page.post_count}.",
+                    request_id,
+                )
+            try:
+                history_page = HistoryPage.model_validate(payload)
+            except ValidationError:
+                return _failure(request_id, "history_response_invalid")
+            return tool_result(
+                history_page.model_dump(mode="json"),
+                f"История RU: {len(history_page.items)}. Охват: {history_page.coverage}.",
                 request_id,
             )
     operation_id = payload.get("operation_id")
