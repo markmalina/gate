@@ -492,9 +492,26 @@ async def test_owner_media_sha_send_repeat_and_original_download(journal, monkey
     with pytest.raises(CommandRuntimeError, match="owner_media_approval_changed"):
         await bridge.call(OWNER_MEDIA_EXECUTE, execute)
     assert not client.sends
-    monkeypatch.setattr(owner_media_bridge, "download_work_files", read_work)
-    receipt = await bridge.call(OWNER_MEDIA_EXECUTE, execute)
+
+    async def refreshed_work(_query, _hosts):
+        return [Upload("work.bin", "application/octet-stream", sha256, data)]
+
+    # Work may re-issue the signed URL, file ID and optional transport metadata.
+    refreshed = OwnerMediaExecute(
+        peer_id=GROUP, payload=query.payload, approval=preview["approval"],
+        files=[{
+            "file_id": "file_refreshed", "download_url": "https://files.oaiusercontent.com/f?s=2",
+        }],
+    )
+    monkeypatch.setattr(owner_media_bridge, "download_work_files", refreshed_work)
+    with pytest.raises(CommandRuntimeError, match="owner_media_approval_changed"):
+        await bridge.call(OWNER_MEDIA_EXECUTE, refreshed.model_copy(
+            update={"payload": query.payload.model_copy(update={"text": "changed caption"})},
+        ))
+    assert not client.sends
+    receipt = await bridge.call(OWNER_MEDIA_EXECUTE, refreshed)
     assert receipt["state"] == "succeeded" and receipt["telegram_message_ids"] == [61]
+    assert receipt["files"] == preview["files"]
     assert await bridge.call(OWNER_MEDIA_EXECUTE, execute) == receipt
     assert len(client.sends) == 1 and client.sends[0].message == "fixture caption"
 
