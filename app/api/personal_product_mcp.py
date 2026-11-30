@@ -222,7 +222,11 @@ def by_tools() -> list[dict[str, Any]]:
             "Use its exact numeric peer ID. Show the draft and obtain consent before executing."
         ),
         BY_EXECUTE: "Send the approved RU to BY text using the exact draft and approval token.",
-        BY_READ: "Read the exact message ID or check for a reply after an ID in your BY dialog.",
+        BY_READ: (
+            "Read an exact message or check for a reply after an ID in your BY dialog. "
+            "With neither ID, list or search a fixed history snapshot and use the returned "
+            "cursor with the same filters for the next page."
+        ),
         BY_RESULT: "Read the existing RU to BY operation receipt without sending a message.",
     }
     return owner_text_tools(BY_INPUTS, descriptions, prepare=BY_PREPARE, execute=BY_EXECUTE)
@@ -240,8 +244,9 @@ def group_tools() -> list[dict[str, Any]]:
             "Use the exact draft and approval token."
         ),
         GROUP_READ: (
-            "Read the latest messages, an exact message ID, or the BY reply after an ID "
-            "in the configured private group."
+            "Read an exact message or check for a BY reply after an ID in the private group. "
+            "With neither ID, list or search a fixed history snapshot and use the returned "
+            "cursor with the same filters for the next page."
         ),
         GROUP_RESULT: "Read the existing RU group operation receipt without sending a message.",
     }

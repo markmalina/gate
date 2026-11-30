@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from app.personal_telegram.by_contract import ByExecute, ByRead, ByResult, BySend, ByTarget
 
@@ -25,12 +25,6 @@ class GroupExecute(ByExecute):
 
 class GroupRead(ByRead):
     peer_id: GroupId
-
-    @model_validator(mode="after")
-    def one_anchor(self) -> "GroupRead":
-        if self.message_id is not None and self.after_id is not None:
-            raise ValueError("Choose either message_id or after_id")
-        return self
 
 
 class GroupResult(ByResult):

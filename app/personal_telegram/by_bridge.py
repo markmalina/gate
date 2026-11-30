@@ -11,6 +11,7 @@ from app.personal_telegram.by_contract import DIRECTION, ByExecute, ByRead, ByRe
 from app.personal_telegram.by_telegram import OwnerTelegramDialog
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.group_contract import GROUP_DIRECTION
+from app.personal_telegram.owner_dialog_history import read_owner_history
 from app.personal_telegram.rx_operations import RxOperations, canonical
 
 
@@ -40,7 +41,19 @@ class ByBridge:
         if query.peer_id != self.peer_id:
             raise CommandRuntimeError(f"{self.error_prefix}_peer_mismatch")
         if isinstance(query, ByRead):
-            return await self.with_telegram(lambda tg: tg.read(query))
+            if query.message_id is not None or query.after_id is not None:
+                return await self.with_telegram(lambda tg: tg.read(query))
+            try:
+                return await self.with_telegram(
+                    lambda tg: read_owner_history(tg, query, self.journal.tokens),
+                )
+            except CommandRuntimeError as exc:
+                if str(exc) not in self.pre_send_errors:
+                    raise
+                return {
+                    "state": "unavailable", "reason": str(exc), "peer_id": self.peer_id,
+                    "messages": [], "next_cursor": None, "snapshot_id": None,
+                }
         if isinstance(query, ByResult):
             reference = query.operation_id.removeprefix(self.journal.dialog.operation_prefix)
             receipt = await self.journal.get(UUID(hex=reference))
