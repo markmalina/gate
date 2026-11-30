@@ -14,7 +14,10 @@ from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import APIRouter, FastAPI, HTTPException, Request
+from jwt import InvalidTokenError
+from jwt import decode as decode_jwt
 from pydantic import Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import SettingsConfigDict
 from sqlalchemy import select
@@ -45,10 +48,16 @@ from app.personal_telegram.by_contract import (
     BySend,
 )
 from app.personal_telegram.by_telegram import OwnerTelegramDialog
-from app.personal_telegram.cloud_worker import RuCloudWorker, TelethonRuntimeClient, WorkerExit
+from app.personal_telegram.cloud_worker import (
+    RuCloudWorker,
+    RuntimeClient,
+    TelethonRuntimeClient,
+    WorkerExit,
+)
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_service import _result
 from app.personal_telegram.command_store import (
+    LeaseToken,
     RuntimeBindingRow,
     RuntimeOperationRow,
     _operation_permit,
@@ -68,6 +77,8 @@ from app.personal_telegram.owner_media_contract import (
     OwnerMediaTarget,
 )
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
+from app.personal_telegram.ru_event_store import EVENT_BRIDGE_PATH, EventStore
+from app.personal_telegram.ru_events import RuEvents
 from app.personal_telegram.ru_history import (
     HISTORY_PATH,
     HISTORY_TOOL,
@@ -157,6 +168,12 @@ class ProductSettings(S3StageSettings):
     ru_history_enabled: bool = True
     ru_text_enabled: bool = True
     ru_channel_grant: ChannelGrant | None = None
+    ru_events_enabled: bool = False
+    ru_events_channel_enabled: bool = False
+    ru_events_max_subscriptions: int = Field(default=1, ge=1, le=8)
+    ru_events_oauth_introspection_url: str = ""
+    ru_events_oauth_introspection_client: str = ""
+    ru_events_oauth_introspection_secret: SecretStr = SecretStr("")
 
     @property
     def rx_file_hosts(self) -> tuple[str, ...]:
@@ -198,6 +215,8 @@ class ProductSettings(S3StageSettings):
 
 
 class ProductJournal(S3StageJournal):
+    shared_worker: RuCloudWorker | None = None
+
     def authorize_product_scope(self, principal: Principal, operation_scope: str) -> Principal:
         if operation_scope in principal.scopes:
             return principal
@@ -302,15 +321,23 @@ class ProductJournal(S3StageJournal):
         )
 
     def _read_worker(
-        self, config: ProductSettings, environment: Mapping[str, str]
+        self, config: ProductSettings, environment: Mapping[str, str], *, updates: bool = False,
     ) -> RuCloudWorker:
+        if self.shared_worker is not None:
+            return self.shared_worker
         runtime, application = enrolled_runtime(self, config, environment)
+
+        def create_client(session: Any) -> TelethonRuntimeClient:
+            if updates:
+                return TelethonRuntimeClient(session, application, receive_updates=True)
+            return TelethonRuntimeClient(session, application)
+
         return RuCloudWorker(
             store=self.store,
             cipher=runtime.cipher(),
             session_generation=1,
             expected_provider_user_id=runtime.expected_provider_owner,
-            client_factory=lambda session: TelethonRuntimeClient(session, application),
+            client_factory=create_client,
             enabled=True,
             startup_timeout=7,
             disconnect_timeout=3,
@@ -349,6 +376,21 @@ async def serve_queue(
                 )
 
                 async def managed_worker(worker: RuCloudWorker, seconds: float) -> WorkerExit:
+                    shared_worker = journal.shared_worker
+                    if shared_worker is not None:
+                        dispatcher = worker.saved_messages
+                        assert dispatcher is not None
+
+                        async def dispatch(client: RuntimeClient, token: LeaseToken) -> None:
+                            await dispatcher.dispatch_once(
+                                worker.store, token, verified_owner_id=worker.expected_owner,
+                                send=client.send_saved_message, verify=client.verify_saved_message,
+                                clock=worker.clock, stop=stop,
+                            )
+
+                        async with asyncio.timeout(min(seconds, 15)):
+                            await shared_worker.shared_call(dispatch)
+                        return WorkerExit("dispatched")
                     attempt_stop = asyncio.Event()
 
                     async def follow_shutdown() -> None:
@@ -407,6 +449,94 @@ class ProductRuntime:
     config: ProductSettings
     wake: asyncio.Event
     environment: Mapping[str, str]
+    events: RuEvents | None = None
+
+
+async def _event_owner(config: ProductSettings, journal: ProductJournal, bearer: str) -> str:
+    principal = await authenticate_mcp_oauth(
+        authorization=bearer, settings=config.oauth_settings(), required_scope=PRODUCT_OWNER_SCOPE,
+    )
+    if config.oauth_owner_subject is not None:
+        if principal.subject != config.oauth_owner_subject:
+            raise CommandRuntimeError("ru_event_scope_denied")
+        principal = replace(principal, subject=journal.scope.owner_subject)
+    journal.for_client(principal)
+    return journal.store._principal(principal, PRODUCT_OWNER_SCOPE)
+
+
+async def _product_events(
+    journal: ProductJournal, config: ProductSettings, environment: Mapping[str, str],
+) -> RuEvents:
+    endpoint = urlsplit(config.ru_events_oauth_introspection_url)
+    if (
+        endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+        or endpoint.password is not None or endpoint.fragment
+        or not config.ru_events_oauth_introspection_client
+        or not config.ru_events_oauth_introspection_secret.get_secret_value()
+    ):
+        raise CommandRuntimeError("ru_events_oauth_revocation_check_unconfigured")
+    event_store = EventStore(
+        journal.store, config.key("ru-events"),
+        max_subscriptions=config.ru_events_max_subscriptions,
+    )
+    await event_store.check_schema()
+
+    worker = journal._read_worker(config, environment, updates=True)
+    worker.shared_mode = True
+    journal.shared_worker = worker
+
+    async def grant_is_active(bearer: str) -> bool:
+        try:
+            namespace = await _event_owner(config, journal, bearer)
+        except (McpOAuthError, CommandRuntimeError):
+            return False
+        if namespace != journal.client_namespace:
+            return False
+        token = bearer.split(None, 1)[-1]
+        try:
+            claims = decode_jwt(token, options={"verify_signature": False})
+            credential = (
+                config.ru_events_oauth_introspection_client,
+                config.ru_events_oauth_introspection_secret.get_secret_value(),
+            )
+            async with httpx.AsyncClient(
+                timeout=4, follow_redirects=False, trust_env=False,
+            ) as http:
+                result = await http.post(
+                    endpoint.geturl(), auth=credential,
+                    data={"token": token, "token_type_hint": "access_token"},
+                )
+                result.raise_for_status()
+                status = result.json()
+        except (httpx.HTTPError, InvalidTokenError, ValueError):
+            raise CommandRuntimeError("ru_event_grant_check_unavailable") from None
+        if not isinstance(status, dict) or type(status.get("active")) is not bool:
+            raise CommandRuntimeError("ru_event_grant_check_unavailable")
+        return status["active"] is True and status.get("sub", claims["sub"]) == claims["sub"]
+
+    return RuEvents(
+        worker=worker, store=event_store,
+        tokens=lambda ns: RxTokens(
+            base64.urlsafe_b64decode(config.key("dialog-catalog")),
+            config.expected_provider_owner, ns,
+        ),
+        namespace=journal.client_namespace, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+        group_peer_id=config.group_peer_id,
+        channel_grant=config.ru_channel_grant if config.ru_events_channel_enabled else None,
+        grant_is_active=grant_is_active,
+    )
+
+
+async def _serve_events(events: RuEvents, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await events.worker.run_shared(stop, events.configure, events.follow)
+        except (CommandRuntimeError, OSError, SQLAlchemyError, TimeoutError):
+            LOG.warning("Gate M shared RU connection unavailable")
+        try:
+            await asyncio.wait_for(stop.wait(), 5)
+        except TimeoutError:
+            pass
 
 
 def load_product_settings(environment: Mapping[str, str]) -> ProductSettings:
@@ -436,18 +566,55 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
             await journal.check_binding()
         stop = asyncio.Event()
         wake = asyncio.Event()
-        app.state.personal_product = ProductRuntime(journal, config, wake, environment)
+        events = None
+        if config.ru_events_enabled:
+            try:
+                events = await _product_events(journal, config, environment)
+            except CommandRuntimeError as exc:
+                LOG.error("RU Events setup failed: %s", exc)
+            except SQLAlchemyError:
+                LOG.error("RU Events schema unavailable")
+        app.state.personal_product = ProductRuntime(journal, config, wake, environment, events)
+        event_task = asyncio.create_task(_serve_events(events, stop)) if events else None
         task = asyncio.create_task(serve_queue(journal, config, environment, stop, wake))
         try:
             yield
         finally:
             stop.set()
             wake.set()
+            if event_task is not None:
+                await event_task
             try:
                 async with asyncio.timeout(30):
                     await task
             except TimeoutError:
                 LOG.warning("Gate M RU worker shutdown timed out")
+
+
+@router.post(EVENT_BRIDGE_PATH, include_in_schema=False)
+async def event_bridge(request: Request) -> dict[str, Any]:
+    state = getattr(request.app.state, "personal_product", None)
+    if not isinstance(state, ProductRuntime) or state.events is None:
+        raise HTTPException(404)
+    config = state.config
+    provided = request.headers.get(BRIDGE_HEADER, "")
+    if not valid_bridge_token(provided) or not hmac.compare_digest(
+        provided, config.bridge_token.get_secret_value(),
+    ):
+        raise HTTPException(403)
+    payload = await read_mcp_payload(request, limit=16 * 1024)
+    method = payload.get("method")
+    if method not in ("events/list", "events/subscribe", "events/unsubscribe"):
+        raise HTTPException(422)
+    bearer = request.headers.get("Authorization", "")
+    try:
+        async with asyncio.timeout(25):
+            namespace = await _event_owner(config, state.journal, bearer)
+            return await state.events.handle(method, payload.get("params"), namespace, bearer)
+    except (McpOAuthError, CommandRuntimeError):
+        return {"error": "ru_event_scope_denied"}
+    except (SQLAlchemyError, OSError, TimeoutError):
+        return {"error": "ru_event_service_unavailable"}
 
 
 @router.post(BRIDGE_PATH, include_in_schema=False)

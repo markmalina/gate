@@ -37,6 +37,7 @@ from app.api.mcp_results import jsonrpc_result as _jsonrpc_result
 from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
+from app.api.personal_event_mcp import EVENT_METHODS, event_mcp_call, events_available
 from app.api.personal_product_mcp import (
     OWNER_MEDIA_UI_LEGACY_URI,
     OWNER_MEDIA_UI_URI,
@@ -281,8 +282,13 @@ async def mcp_endpoint(
                 "capabilities": {
                     "tools": {},
                     **({"resources": {}} if product_available(settings) else {}),
+                    **({"events": {}} if events_available(settings) else {}),
                 },
             },
+        )
+    if isinstance(method, str) and method in EVENT_METHODS and events_available(settings):
+        return await event_mcp_call(
+            settings, request_id, method, payload.get("params"), authorization,
         )
     if method == "tools/list":
         if not oauth_discovery:

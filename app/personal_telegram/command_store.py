@@ -417,6 +417,10 @@ class SqlCommandStore:
                 row.last_verified_at = now
                 row.last_verified_generation = token.generation
 
+    async def check_owner(self, token: LeaseToken, *, now: datetime) -> None:
+        async with self.sessions.begin() as session:
+            self._require_owner(await self._binding(session), token, now)
+
     async def release_disconnected_owner(self, token: LeaseToken) -> None:
         """Trusted worker calls ONLY after disconnect completed successfully."""
         async with self.sessions.begin() as session:

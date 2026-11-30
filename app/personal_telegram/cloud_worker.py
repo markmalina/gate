@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -27,8 +27,12 @@ from app.personal_telegram.ru_history import (
     ChannelGrant,
     HistoryPage,
     HistoryQuery,
+    HistoryTarget,
     InboxPage,
     InboxQuery,
+    ResolvedHistory,
+    _resolve,
+    _resolve_subscription,
     read_ru_history,
     read_ru_inbox,
 )
@@ -82,7 +86,9 @@ class TelegramApplication:
 class TelethonRuntimeClient:
     """Private client port for owner verification and dispatch to its own Saved Messages."""
 
-    def __init__(self, session: Any, application: TelegramApplication) -> None:
+    def __init__(
+        self, session: Any, application: TelegramApplication, *, receive_updates: bool = False,
+    ) -> None:
         application.validate()
         from telethon import TelegramClient  # type: ignore[import-untyped]
 
@@ -90,8 +96,9 @@ class TelethonRuntimeClient:
             session,
             application.api_id,
             application.api_hash,
-            receive_updates=False,
-            catch_up=False,
+            receive_updates=receive_updates,
+            sequential_updates=receive_updates,
+            catch_up=receive_updates,
             auto_reconnect=False,
             request_retries=0,
             connection_retries=1,
@@ -101,6 +108,35 @@ class TelethonRuntimeClient:
 
     async def connect(self) -> None:
         await self._client.connect()
+
+    def listen(self, handler: Callable[[Any], Awaitable[None]]) -> None:
+        from telethon.events import NewMessage  # type: ignore[import-untyped]
+
+        async def on_message(event: Any) -> None:
+            await handler(event.message)
+
+        self._client.add_event_handler(on_message, NewMessage(incoming=True))
+
+    def bind_update_state(
+        self, positions: list[tuple[int, Any]], channels: dict[int, int],
+        save: Callable[[int, Any], Awaitable[None]],
+    ) -> None:
+        self._client.session.bind_update_state(positions, channels, save)
+
+    async def resolve_event_target(
+        self, target: HistoryTarget, *, owner_id: int, by_id: int | None, bot_id: int | None,
+        grant: ChannelGrant | None,
+    ) -> ResolvedHistory:
+        if target.entry.kind == "channel":
+            return await _resolve_subscription(self._client, target, owner_id, by_id, bot_id, grant)
+        return await _resolve(self._client, target, owner_id, by_id, bot_id)
+
+    async def event_history(
+        self, dialog: ResolvedHistory, *, after: int, limit: int, latest: bool = False,
+    ) -> list[Any]:
+        return [message async for message in self._client.iter_messages(
+            dialog.peer, min_id=after, limit=limit, reverse=not latest,
+        )]
 
     async def is_user_authorized(self) -> bool:
         return bool(await self._client.is_user_authorized())
@@ -290,6 +326,9 @@ class RuCloudWorker:
         self.startup_timeout = startup_timeout
         self.disconnect_timeout = disconnect_timeout
         self.clock = clock
+        self._shared: tuple[RuntimeClient, LeaseToken] | None = None
+        self._shared_lock = asyncio.Lock()
+        self.shared_mode = False
 
     async def run_until(self, stop: asyncio.Event) -> WorkerExit:
         if not self.enabled:
@@ -507,6 +546,16 @@ class RuCloudWorker:
     ) -> T:
         if not self.enabled or self.saved_messages is not None:
             raise CommandRuntimeError("saved_messages_read_disabled")
+        if self.shared_mode:
+            try:
+                async with asyncio.timeout(self.startup_timeout):
+                    return await self.shared_call(lambda client, _: operation(client))
+            except CommandRuntimeError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, passthrough):
+                    raise
+                raise CommandRuntimeError("saved_messages_read_unavailable") from None
         token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
         client: RuntimeClient | None = None
         try:
@@ -538,6 +587,61 @@ class RuCloudWorker:
         )
         await self.store.renew_owner(token, now=self.clock(), ttl=self.ttl, health="connecting")
         return session
+
+    async def shared_call[T](
+        self, operation: Callable[[RuntimeClient, LeaseToken], Awaitable[T]],
+    ) -> T:
+        async with self._shared_lock:
+            state = self._shared
+            if state is None or not state[0].is_connected():
+                raise CommandRuntimeError("telegram_connection_unavailable")
+            client, token = state
+            await self.store.check_owner(token, now=self.clock())
+            result = await operation(client, token)
+            await self.store.check_owner(token, now=self.clock())
+            return result
+
+    async def run_shared(
+        self, stop: asyncio.Event,
+        configure: Callable[[RuntimeClient, LeaseToken], Awaitable[None]],
+        follow: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
+        client: RuntimeClient | None = None
+        follow_task: asyncio.Task[None] | None = None
+        try:
+            async with asyncio.timeout(self.startup_timeout):
+                client = self.client_factory(await self._open_session(token))
+                await configure(client, token)
+                await self._connect_verified(client)
+                await self.store.renew_owner(
+                    token, now=self.clock(), ttl=self.ttl, health="ready", verified=True,
+                )
+            self._shared = client, token
+            follow_task = asyncio.create_task(follow())
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), self.heartbeat)
+                except TimeoutError:
+                    if follow_task.done():
+                        await follow_task
+                        raise CommandRuntimeError("telegram_updates_stopped") from None
+                    if not client.is_connected():
+                        raise CommandRuntimeError("telegram_connection_lost") from None
+                    await self.store.renew_owner(
+                        token, now=self.clock(), ttl=self.ttl, health="ready",
+                    )
+        finally:
+            self._shared = None
+            if follow_task is not None:
+                follow_task.cancel()
+            try:
+                async with self._shared_lock:
+                    if not await self._disconnect_and_release(client, token):
+                        raise CommandRuntimeError("session_disconnect_unconfirmed")
+            finally:
+                if follow_task is not None:
+                    await asyncio.gather(follow_task, return_exceptions=True)
 
     async def _connect_verified(self, client: RuntimeClient) -> None:
         await client.connect()
