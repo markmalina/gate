@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     gate_personal_group_tools_enabled: bool = Field(
         default=False, validation_alias="GATE_PERSONAL_GROUP_TOOLS_ENABLED"
     )
+    gate_personal_dialog_catalog_enabled: bool = Field(
+        default=True, validation_alias="GATE_PERSONAL_DIALOG_CATALOG_ENABLED"
+    )
     gate_personal_owner_media_tools_enabled: bool = Field(
         default=False, validation_alias="GATE_PERSONAL_OWNER_MEDIA_TOOLS_ENABLED"
     )
