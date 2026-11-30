@@ -8,8 +8,14 @@ const script = html.split("<script>")[1].split("</script>")[0];
 const original = Buffer.from("%PDF-1.7\nGate media regression fixture\n");
 const filename = "Контрольный файл.pdf";
 const signedUrl = "https://files.oaiusercontent.com/file?sig=a%2fb%2B&se=1";
+const originalBlock = {
+  structuredContent: { offset: 0, size: original.length },
+  _meta: { base64: original.toString("base64") },
+};
 
-async function card({ host = {}, openai, respondDownload } = {}) {
+async function card({
+  host = {}, openai, respondDownload, block = originalBlock, rpcError, webCrypto = crypto, browserURL = URL,
+} = {}) {
   const elements = Object.fromEntries(["status", "player", "open", "save"].map((id) => [id, {
     addEventListener(name, callback) { this[name] = callback; },
   }]));
@@ -19,16 +25,15 @@ async function card({ host = {}, openai, respondDownload } = {}) {
     postMessage(request) {
       if (!request.id) return;
       requests.push(request);
-      const reply = (result) => window.message({ source: parent, data: {
-        jsonrpc: "2.0", id: request.id, result,
+      const reply = (result, error) => window.message({ source: parent, data: {
+        jsonrpc: "2.0", id: request.id, result, error,
       } });
       switch (request.method) {
         case "ui/initialize":
           reply({ hostCapabilities: host });
           break;
         case "tools/call":
-          reply({ structuredContent: { offset: 0, size: original.length },
-            _meta: { base64: original.toString("base64") } });
+          reply(block, rpcError);
           break;
         default:
           reply(respondDownload?.());
@@ -37,7 +42,7 @@ async function card({ host = {}, openai, respondDownload } = {}) {
   };
   runInNewContext(script.replace("const rxMode = false", "const rxMode = true")
     .replace("const ownerMode = false", "const ownerMode = true"), {
-    window, parent, setTimeout, clearTimeout, Blob, File, URL, Uint8Array, atob, crypto,
+    window, parent, setTimeout, clearTimeout, Blob, File, URL: browserURL, Uint8Array, atob, crypto: webCrypto,
     ResizeObserver: class { observe() {} },
     FileReader: class {
       async readAsDataURL(blob) {
@@ -127,4 +132,36 @@ test("failed upload, refused URL, and failed link opening have distinct results"
   assert.equal(requests.at(-1).params.url, signedUrl);
   assert.match(status.textContent, /не открыл ссылку/);
   assert.equal(uploads, 2);
+});
+
+test("PDF remains downloadable when the client cannot hash or create a preview URL", async () => {
+  class DocumentURL extends URL {
+    static createObjectURL() { throw new Error("blob URL unavailable"); }
+  }
+  const { open, save, status, requests } = await card({
+    host: { downloadFile: {} }, webCrypto: null, browserURL: DocumentURL,
+  });
+  assert.equal(open.hidden, true);
+  assert.equal(save.hidden, false);
+  assert.match(status.textContent, /SHA-256 недоступен/);
+  await save.click();
+  const { method, params } = requests.at(-1);
+  assert.equal(method, "ui/download-file");
+  assert.deepEqual(Buffer.from(params.contents[0].resource.blob, "base64"), original);
+});
+
+test("the card distinguishes a rejected request, missing bytes and invalid bytes", async () => {
+  for (const [response, expected] of [
+    [{ rpcError: { code: -32000, message: "host refused" } }, /отклонил запрос/],
+    [{ block: { ...originalBlock, isError: true,
+      structuredContent: { error: "rx_worker_unavailable" } } }, /RU-исполнителем/],
+    [{ block: { structuredContent: originalBlock.structuredContent } }, /не содержит байтов/],
+    [{ block: { ...originalBlock, _meta: { base64: "?" } } }, /байты оригинала не прошли проверку/],
+  ]) {
+    const { open, save, status } = await card({ host: { downloadFile: {} }, ...response });
+    assert.equal(open.disabled, false);
+    assert.notEqual(open.hidden, true);
+    assert.notEqual(save.hidden, false);
+    assert.match(status.textContent, expected);
+  }
 });
