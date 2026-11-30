@@ -45,6 +45,7 @@ class OwnerMediaTransport(TelegramRx):
         self.dialog = dialog
         self.client = dialog.client
         self.peer = dialog.peer
+        self.tokens = tokens
         self.encode = tokens.encode
         self.decode = tokens.decode
 
@@ -75,7 +76,11 @@ class OwnerMediaTransport(TelegramRx):
     async def open_owner(self, query: OwnerMediaOpen, *, read_bytes: bool) -> dict[str, Any]:
         if self.dialog.restricted_history:
             raise CommandRuntimeError("owner_attachment_protected")
-        result = await self.open(query, read_bytes=read_bytes)
+        if read_bytes:
+            ref = self.tokens.decode_owner_attachment(query.attachment_ref)
+            result = await self._open_attachment(query, ref, read_bytes=True)
+        else:
+            result = await self.open(query, read_bytes=False)
         return {**result, "peer_id": self.dialog.peer_id}
 
 
