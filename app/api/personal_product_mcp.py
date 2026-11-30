@@ -28,6 +28,7 @@ from app.personal_telegram.by_contract import (
     BY_RESULT,
 )
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.dialog_catalog import DIALOGS_PATH, DIALOGS_TOOL, DialogPage, DialogQuery
 from app.personal_telegram.group_contract import (
     GROUP_BRIDGE_PATH,
     GROUP_EXECUTE,
@@ -224,6 +225,29 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         tools.extend(by_tools())
     if settings.gate_personal_group_tools_enabled:
         tools.extend(group_tools())
+    if settings.gate_personal_dialog_catalog_enabled:
+        output = DialogPage.model_json_schema()
+        definitions = output.pop("$defs")
+        tools.append({
+            "name": DIALOGS_TOOL,
+            "description": (
+                "Find or list personal Telegram RU dialogs by name, kind and folder. "
+                "Supports Saved Messages, people, bots, groups, supergroups and channels. "
+                "If several candidates match, ask which one. Select an exact candidate "
+                "with its peer_ref. For 'more' or 'ещё', pass only the last next_cursor. "
+                "Empty partial pages may have a next_cursor. Only enrolled control labels "
+                "are visible here. This call reads dialog metadata and never opens messages."
+            ),
+            "inputSchema": DialogQuery.model_json_schema(),
+            "outputSchema": {
+                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
     if settings.gate_personal_owner_media_tools_enabled:
         tools.extend(owner_media_tools())
     return tools
@@ -755,15 +779,19 @@ async def dialog_product_call(
     is_by = name in BY_INPUTS
     is_group = name in GROUP_INPUTS
     is_owner_media = name in OWNER_MEDIA_INPUTS
+    is_catalog = name == DIALOGS_TOOL
     if (
         not product_available(settings)
         or (is_by and not settings.gate_personal_by_tools_enabled)
         or (is_group and not settings.gate_personal_group_tools_enabled)
         or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
+        or (is_catalog and not settings.gate_personal_dialog_catalog_enabled)
     ):
         return _failure(request_id, "personal_product_disabled")
     models: Mapping[str, type[RxInput]]
-    if is_owner_media:
+    if is_catalog:
+        models, path, receipt_prefix, dialog = {DIALOGS_TOOL: DialogQuery}, DIALOGS_PATH, "", "RU"
+    elif is_owner_media:
         models, path = OWNER_MEDIA_INPUTS, OWNER_MEDIA_PATH
         receipt_prefix, dialog = "media_", "RU owner media"
     elif is_group:
@@ -804,6 +832,25 @@ async def dialog_product_call(
         return _failure(request_id, "rx_worker_unavailable")
     if not isinstance(payload, dict):
         return _failure(request_id, "rx_worker_unavailable")
+    if is_catalog:
+        if payload.get("error") == "dialog_catalog_rate_limited":
+            wait = payload.get("retry_after")
+            if type(wait) is int and wait > 0:
+                return tool_error_result(
+                    request_id=request_id, code="dialog_catalog_rate_limited",
+                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    details={"sent": False, "retry_after": wait},
+                )
+        if "error" not in payload:
+            try:
+                page = DialogPage.model_validate(payload)
+            except ValidationError:
+                return _failure(request_id, "dialog_catalog_response_invalid")
+            text = (
+                "Цель RU выбрана." if page.state == "selected"
+                else f"Каталог RU: {len(page.items)}. Охват: {page.coverage}."
+            )
+            return tool_result(page.model_dump(mode="json"), text, request_id)
     operation_id = payload.get("operation_id")
     receipt = (
         name in {

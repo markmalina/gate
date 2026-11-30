@@ -14,8 +14,10 @@ from app.application.personal_telegram_transport import ProviderOutcome, Provide
 from app.personal_telegram.by_telegram import TelegramBy
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import LeaseToken, SqlCommandStore
+from app.personal_telegram.dialog_catalog import DialogPage, DialogQuery, read_dialog_catalog
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.local_runtime import _confirmed_message_id
+from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.rx_telegram import Decode, Encode, TelegramRx
 from app.personal_telegram.saved_messages_dispatch import SavedMessagesDispatcher
 from app.personal_telegram.saved_messages_history import (
@@ -153,6 +155,14 @@ class TelethonRuntimeClient:
     ) -> SavedHistoryOutput:
         return await read_saved_history(
             self._client, self._download_saved_media, owner_id=owner_id, key=key, query=query
+        )
+
+    async def read_dialogs(
+        self, query: DialogQuery, tokens: RxTokens, *, owner_id: int,
+        by_id: int | None, bot_id: int | None,
+    ) -> DialogPage:
+        return await read_dialog_catalog(
+            self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
         )
 
     @asynccontextmanager
@@ -310,11 +320,25 @@ class RuCloudWorker:
             lambda client: client.read_history(query, owner_id=self.expected_owner, key=key)
         )
 
+    async def read_dialogs_once(
+        self, query: DialogQuery, tokens: RxTokens, *, by_id: int | None, bot_id: int | None,
+    ) -> DialogPage:
+        from telethon.errors import RPCError  # type: ignore[import-untyped]
+
+        async def call(client: RuntimeClient) -> DialogPage:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("dialog_catalog_worker_unavailable")
+            return await client.read_dialogs(
+                query, tokens, owner_id=self.expected_owner, by_id=by_id, bot_id=bot_id,
+            )
+
+        return await self._run_read(call, passthrough=(RPCError,))
+
     async def rx_once[T](
         self, function: Callable[[TelegramRx], Awaitable[T]], *, bot_id: int,
         encode: Encode, decode: Decode,
     ) -> T:
-        from telethon.errors import RPCError  # type: ignore[import-untyped]
+        from telethon.errors import RPCError
 
         async def call(client: RuntimeClient) -> T:
             if not isinstance(client, TelethonRuntimeClient):

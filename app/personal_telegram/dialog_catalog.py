@@ -1,0 +1,338 @@
+"""Bounded, owner-scoped RU dialog discovery. Never projects messages."""
+
+from __future__ import annotations
+
+import unicodedata
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from pydantic import AwareDatetime, Field, ValidationError, field_validator, model_validator
+
+from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.group_telegram import TelegramOwnerGroup
+from app.personal_telegram.rx_contract import RX, RxInput
+from app.personal_telegram.rx_operations import RxTokens
+
+DIALOGS_TOOL = "gate_personal_ru_dialogs"
+DIALOGS_PATH = "/gate-m/personal/ru-dialogs"
+CONTROL_GROUP_TITLE = "Gate 924 — RU и BY"
+SAVED_LABEL = "Избранное"
+BY_LABEL = "Мой аккаунт BY"
+SCAN_SIZE = 50
+SCAN_LIMIT = 400
+SNAPSHOT_SECONDS = 1800
+
+DialogKind = Literal["saved", "person", "bot", "group", "supergroup", "channel"]
+Folder = Literal["main", "archive"]
+Coverage = Literal["complete", "more", "scan_limit", "telegram_changed"]
+
+
+class DialogQuery(RxInput):
+    query: str | None = Field(default=None, min_length=1, max_length=128)
+    kind: DialogKind | None = None
+    folder: Literal["all", "main", "archive"] = "all"
+    page_size: int = Field(default=10, ge=1, le=20)
+    cursor: str | None = Field(default=None, min_length=1, max_length=32000)
+    peer_ref: str | None = Field(default=None, min_length=1, max_length=1600)
+
+    @model_validator(mode="after")
+    def validate_selection(self) -> DialogQuery:
+        if self.query is not None and not normalize(self.query).strip():
+            raise ValueError("A search query must contain a name")
+        if self.cursor is not None and self.peer_ref is not None:
+            raise ValueError("Choose either a page or one target")
+        if self.peer_ref is not None and (
+            self.query is not None or self.kind is not None or self.folder != "all"
+        ):
+            raise ValueError("Select the peer reference by itself")
+        return self
+
+    def filters(self) -> dict[str, Any]:
+        return {
+            "query": normalize(self.query) if self.query else None,
+            "kind": self.kind,
+            "folder": self.folder,
+        }
+
+
+class CatalogEntry(RxInput):
+    kind: DialogKind
+    folder: Folder
+    label: str | None = Field(max_length=128)
+
+    @field_validator("label")
+    @classmethod
+    def enrolled_label(cls, label: str | None) -> str | None:
+        if label not in {None, SAVED_LABEL, BY_LABEL, RX, CONTROL_GROUP_TITLE}:
+            raise ValueError("A catalog label must be an enrolled control label")
+        return label
+
+
+class DialogCard(CatalogEntry):
+    peer_ref: str = Field(max_length=1600)
+
+
+class DialogPage(RxInput):
+    state: Literal["ok", "selected"]
+    as_of: AwareDatetime
+    coverage: Coverage
+    order: Literal["telegram_main_then_archive"] = "telegram_main_then_archive"
+    items: list[DialogCard] = Field(max_length=20)
+    next_cursor: str | None = Field(max_length=32000)
+    scanned: int = Field(ge=0, le=SCAN_LIMIT)
+    catalog_rpc_count: int = Field(ge=0, le=2)
+
+
+def normalize(value: str) -> str:
+    # Voice transcription often varies dash characters, whitespace and е/ё.
+    value = unicodedata.normalize("NFKC", value).casefold().replace("ё", "е")
+    return " ".join(
+        "".join(" " if unicodedata.category(char) == "Pd" else char for char in value).split()
+    )
+
+
+def _classify(entity: Any, owner_id: int) -> DialogKind | None:
+    from telethon.tl import types  # type: ignore[import-untyped]
+
+    if isinstance(entity, types.User) and not entity.deleted:
+        if entity.id == owner_id:
+            return "saved"
+        return "bot" if entity.bot else "person"
+    if isinstance(entity, types.Chat):
+        return "group" if not (entity.left or entity.deactivated or entity.migrated_to) else None
+    if isinstance(entity, types.Channel) and not entity.left:
+        if entity.megagroup or entity.gigagroup:
+            return "supergroup"
+        if entity.broadcast:
+            return "channel"
+    return None
+
+
+def _public_label(
+    kind: DialogKind, entity: Any, by_id: int | None, bot_id: int | None,
+) -> str | None:
+    if kind == "saved":
+        return SAVED_LABEL
+    if kind == "person" and entity.id == by_id:
+        return BY_LABEL
+    if kind == "bot" and entity.id == bot_id:
+        return RX
+    return None
+
+
+def _matches_name(search: str, kind: DialogKind, entity: Any, label: str | None) -> bool:
+    if kind in {"saved", "person", "bot"}:
+        name = " ".join(value for value in (entity.first_name, entity.last_name) if value)
+    else:
+        name = entity.title
+    username = getattr(entity, "username", None)
+    return any(
+        search in normalize(value)
+        for value in (label, name, username, f"@{username}" if username else None)
+        if value
+    )
+
+
+def _message_key(peer: Any, message_id: int) -> tuple[int | None, int]:
+    from telethon.tl import types
+
+    return (peer.channel_id if isinstance(peer, types.PeerChannel) else None, message_id)
+
+
+def _get_offset_peer(data: list[Any] | None) -> Any:
+    from telethon.tl import types
+
+    if data is None:
+        return types.InputPeerEmpty()
+    kind, peer_id, access_hash = data
+    if kind == "user":
+        return types.InputPeerUser(peer_id, access_hash)
+    if kind == "channel":
+        return types.InputPeerChannel(peer_id, access_hash)
+    if kind == "chat":
+        return types.InputPeerChat(peer_id)
+    return types.InputPeerSelf()
+
+
+def _offset_from_page(
+    dialogs: list[Any], messages: list[Any], entities: dict[int, Any],
+) -> list[Any] | None:
+    from telethon import utils  # type: ignore[import-untyped]
+    from telethon.tl import types
+
+    dates = {
+        _message_key(message.peer_id, message.id): message.date
+        for message in messages
+        if isinstance(message, (types.Message, types.MessageService))
+    }
+    for dialog in reversed(dialogs):
+        if dialog.pinned:
+            continue
+        date = dates.get(_message_key(dialog.peer, dialog.top_message))
+        entity = entities.get(utils.get_peer_id(dialog.peer))
+        if date is None or entity is None:
+            continue
+        try:
+            peer = utils.get_input_peer(entity)
+        except (TypeError, ValueError):
+            continue
+        anchor = [dialog.top_message, int(date.timestamp())]
+        if isinstance(peer, types.InputPeerUser):
+            return [*anchor, ["user", peer.user_id, peer.access_hash]]
+        if isinstance(peer, types.InputPeerChannel):
+            return [*anchor, ["channel", peer.channel_id, peer.access_hash]]
+        if isinstance(peer, types.InputPeerChat):
+            return [*anchor, ["chat", peer.chat_id, 0]]
+        if isinstance(peer, types.InputPeerSelf):
+            return [*anchor, ["self", 0, 0]]
+    return None
+
+
+def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, Any]:
+    filters = query.filters()
+    if query.cursor is None:
+        folder = "archive" if query.folder == "archive" else "main"
+        return {
+            "purpose": "ru-dialog-page-v1", "as_of": now, "filter": filters,
+            "folder": folder, "offset": None, "seen": [], "pending": [],
+            "coverage": "more", "exhausted": False, "scanned": 0,
+        }
+    try:
+        state = tokens.decode(query.cursor)
+        filters_in_request = query.model_fields_set & filters.keys()
+        if (
+            state.get("purpose") == "ru-dialog-page-v1"
+            and 0 <= now - state["as_of"] <= SNAPSHOT_SECONDS
+            and all(filters[key] == state["filter"][key] for key in filters_in_request)
+        ):
+            return state
+    except (CommandRuntimeError, KeyError, TypeError):
+        pass
+    raise CommandRuntimeError("dialog_cursor_invalid_or_expired")
+
+
+def _peer_card(peer_id: int, entry: dict[str, Any], tokens: RxTokens, as_of: int) -> DialogCard:
+    return DialogCard(
+        **entry, peer_ref=tokens.encode({
+            "purpose": "ru-dialog-peer-v1", "peer": peer_id, "entry": entry, "as_of": as_of,
+        }),
+    )
+
+
+def _select(query: DialogQuery, tokens: RxTokens, now: int) -> DialogPage:
+    assert query.peer_ref is not None
+    try:
+        ref = tokens.decode(query.peer_ref)
+        if (
+            ref.get("purpose") == "ru-dialog-peer-v1"
+            and type(ref.get("peer")) is int
+            and 0 <= now - ref["as_of"] <= SNAPSHOT_SECONDS
+        ):
+            return DialogPage(
+                state="selected", as_of=datetime.fromtimestamp(ref["as_of"], UTC),
+                coverage="complete", items=[DialogCard(**ref["entry"], peer_ref=query.peer_ref)],
+                next_cursor=None, scanned=0, catalog_rpc_count=0,
+            )
+    except (CommandRuntimeError, KeyError, TypeError, ValidationError):
+        pass
+    raise CommandRuntimeError("dialog_peer_ref_invalid_or_expired")
+
+
+async def _scan(
+    client: Any, state: dict[str, Any], *, owner_id: int, by_id: int | None, bot_id: int | None,
+) -> int:
+    from telethon import utils
+    from telethon.tl import functions, types
+
+    offset = state["offset"]
+    offset_id, offset_time, offset_peer = offset or (0, None, None)
+    limit = min(SCAN_SIZE, SCAN_LIMIT - state["scanned"])
+    response = await client(functions.messages.GetDialogsRequest(
+        offset_date=datetime.fromtimestamp(offset_time, UTC) if offset_time is not None else None,
+        offset_id=offset_id, offset_peer=_get_offset_peer(offset_peer), limit=limit,
+        hash=0, exclude_pinned=offset is not None, folder_id=int(state["folder"] == "archive"),
+    ))
+    if not isinstance(response, (types.messages.Dialogs, types.messages.DialogsSlice)):
+        raise CommandRuntimeError("dialog_catalog_provider_response_invalid")
+    rows = [row for row in response.dialogs[:limit] if isinstance(row, types.Dialog)]
+    entities = {
+        utils.get_peer_id(entity): entity for entity in [*response.users, *response.chats]
+        if isinstance(entity, (types.User, types.Chat, types.Channel))
+    }
+    seen = set(state["seen"])
+    filters = state["filter"]
+    calls = 1
+    for row in rows:
+        peer_id = utils.get_peer_id(row.peer)
+        if peer_id in seen:
+            state["coverage"] = "telegram_changed"
+            continue
+        seen.add(peer_id)
+        entity = entities.get(peer_id)
+        if entity is None:
+            continue
+        kind = _classify(entity, owner_id)
+        if kind is None or (filters["kind"] is not None and kind != filters["kind"]):
+            continue
+        label = _public_label(kind, entity, by_id, bot_id)
+        search = filters["query"]
+        if search is not None and not _matches_name(search, kind, entity, label):
+            continue
+        if (
+            kind == "group" and entity.title == CONTROL_GROUP_TITLE
+            and by_id is not None and calls == 1
+        ):
+            calls += 1
+            try:
+                await TelegramOwnerGroup(client, owner_id, peer_id, by_id).resolve()
+            except CommandRuntimeError:
+                pass
+            else:
+                label = CONTROL_GROUP_TITLE
+        entry = CatalogEntry(kind=kind, folder=state["folder"], label=label)
+        state["pending"].append([peer_id, entry.model_dump()])
+    state["seen"] = sorted(seen)
+    state["scanned"] += min(len(response.dialogs), limit)
+    if isinstance(response, types.messages.DialogsSlice) and len(response.dialogs) >= limit:
+        next_offset = _offset_from_page(rows, response.messages, entities)
+        if state["scanned"] >= SCAN_LIMIT:
+            state["coverage"], state["exhausted"] = "scan_limit", True
+        elif next_offset is None or next_offset == offset:
+            state["coverage"], state["exhausted"] = "telegram_changed", True
+        else:
+            state["offset"] = next_offset
+    elif state["folder"] == "main" and filters["folder"] == "all":
+        if state["scanned"] >= SCAN_LIMIT:
+            state["coverage"], state["exhausted"] = "scan_limit", True
+        else:
+            state["folder"], state["offset"] = "archive", None
+    else:
+        state["exhausted"] = True
+    return calls
+
+
+async def read_dialog_catalog(
+    client: Any, query: DialogQuery, tokens: RxTokens, *,
+    owner_id: int, by_id: int | None, bot_id: int | None,
+) -> DialogPage:
+    now = int(datetime.now(UTC).timestamp())
+    if query.peer_ref is not None:
+        return _select(query, tokens, now)
+    state = _continuation(query, tokens, now)
+    calls = 0
+    # Drain each bounded Telegram page before fetching more. Newly active
+    # dialogs cannot displace already observed entries from this snapshot.
+    if not state["pending"] and not state["exhausted"]:
+        calls = await _scan(client, state, owner_id=owner_id, by_id=by_id, bot_id=bot_id)
+    pending = state["pending"][:query.page_size]
+    state["pending"] = state["pending"][query.page_size:]
+    has_next = bool(state["pending"]) or not state["exhausted"]
+    coverage = state["coverage"]
+    if not has_next and coverage == "more":
+        coverage = "complete"
+    return DialogPage(
+        state="ok", as_of=datetime.fromtimestamp(state["as_of"], UTC), coverage=coverage,
+        items=[_peer_card(peer_id, entry, tokens, state["as_of"]) for peer_id, entry in pending],
+        next_cursor=tokens.encode(state) if has_next else None,
+        scanned=state["scanned"], catalog_rpc_count=calls,
+    )

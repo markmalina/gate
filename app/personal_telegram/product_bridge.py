@@ -54,6 +54,7 @@ from app.personal_telegram.command_store import (
     _operation_permit,
     _utc,
 )
+from app.personal_telegram.dialog_catalog import DIALOGS_PATH, DIALOGS_TOOL, DialogQuery
 from app.personal_telegram.group_contract import GROUP_BRIDGE_PATH, GROUP_DIRECTION, GROUP_INPUTS
 from app.personal_telegram.owner_media_bridge import OwnerMediaBridge
 from app.personal_telegram.owner_media_contract import (
@@ -127,6 +128,7 @@ class ProductSettings(S3StageSettings):
     by_peer_id: int | None = Field(default=None, gt=0, lt=2**63)
     by_username: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
     group_peer_id: int | None = Field(default=None, gt=-(2**63), lt=0)
+    dialog_catalog_enabled: bool = True
 
     @property
     def rx_file_hosts(self) -> tuple[str, ...]:
@@ -495,6 +497,7 @@ async def bridge(request: Request) -> dict[str, Any]:
         return {"error": "personal_worker_unavailable"}
 
 
+@router.post(DIALOGS_PATH, include_in_schema=False)
 @router.post(OWNER_MEDIA_PATH, include_in_schema=False)
 @router.post(GROUP_BRIDGE_PATH, include_in_schema=False)
 @router.post(BY_BRIDGE_PATH, include_in_schema=False)
@@ -512,9 +515,13 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
     payload = await read_mcp_payload(request, limit=72 * 1024)
     name = payload.get("tool")
     is_group = request.url.path == GROUP_BRIDGE_PATH
+    is_catalog = request.url.path == DIALOGS_PATH
+    if is_catalog and not config.dialog_catalog_enabled:
+        raise HTTPException(404)
     catalogs: dict[str, Mapping[str, type[RxInput]]] = {
         BY_BRIDGE_PATH: BY_INPUTS, GROUP_BRIDGE_PATH: GROUP_INPUTS, RX_BRIDGE_PATH: RX_INPUTS,
         OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
+        DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
     }
     models = catalogs[request.url.path]
     if not isinstance(name, str) or name not in models or set(payload) != {"tool", "arguments"}:
@@ -524,7 +531,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
     except ValidationError:
         raise HTTPException(422) from None
     try:
-        from telethon.errors import RPCError  # type: ignore[import-untyped]
+        from telethon.errors import FloodWaitError, RPCError  # type: ignore[import-untyped]
 
         async with asyncio.timeout(25):
             principal = await authenticate_mcp_oauth(
@@ -540,6 +547,18 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
             namespace = journal.store._principal(principal, PRODUCT_OWNER_SCOPE)
             await journal.check_binding()
             worker = journal._read_worker(config, state.environment)
+            if isinstance(query, DialogQuery):
+                tokens = RxTokens(
+                    base64.urlsafe_b64decode(config.key("dialog-catalog")),
+                    config.expected_provider_owner, namespace,
+                )
+                try:
+                    page = await worker.read_dialogs_once(
+                        query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+                    )
+                except FloodWaitError as exc:
+                    return {"error": "dialog_catalog_rate_limited", "retry_after": exc.seconds}
+                return page.model_dump(mode="json")
             if isinstance(query, OwnerMediaTarget):
                 return await owner_media_call(config, journal, worker, namespace, name, query)
             if isinstance(query, (BySend, ByRead, ByResult)):
