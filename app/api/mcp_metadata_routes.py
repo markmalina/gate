@@ -16,6 +16,7 @@ from app.personal_telegram.by_contract import BY_INPUTS
 from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS
 from app.personal_telegram.ru_history import HISTORY_TOOL
+from app.personal_telegram.ru_text_contract import TEXT_INPUTS
 from app.personal_telegram.group_contract import GROUP_INPUTS
 from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
 from app.personal_telegram.owner_media_contract import OWNER_MEDIA_CHUNK, OWNER_MEDIA_INPUTS
@@ -223,6 +224,7 @@ def _personal_commands(settings: Settings) -> JsonObject:
                     (HISTORY_TOOL, *CHANNEL_INPUTS)
                     if settings.gate_personal_ru_history_enabled else ()
                 ),
+                *(TEXT_INPUTS if settings.gate_personal_ru_text_enabled else ()),
                 *(
                     (name for name in OWNER_MEDIA_INPUTS if name != OWNER_MEDIA_CHUNK)
                     if settings.gate_personal_owner_media_tools_enabled else ()

@@ -166,9 +166,23 @@ class ResolvedHistory:
     channel_text_reason: str = "content_not_granted"
 
 
-def _target_ref(ref: str, tokens: RxTokens) -> HistoryTarget:
+def target_from_peer_ref(ref: str, tokens: RxTokens) -> HistoryTarget:
     peer, entry, access_hash, _ = decode_dialog_ref(ref, tokens, int(datetime.now(UTC).timestamp()))
     return HistoryTarget(peer, entry, access_hash)
+
+
+def target_from_message_ref(ref: str, tokens: RxTokens) -> tuple[HistoryTarget, int]:
+    try:
+        value = tokens.decode(ref)
+        target, message_id = HistoryTarget.load(value["target"]), value["id"]
+        if (
+            value["purpose"] != "ru-history-message-v1"
+            or type(message_id) is not int or not 0 < message_id <= _MAX_ID
+        ):
+            raise ValueError("Wrong reference")
+        return target, message_id
+    except (CommandRuntimeError, KeyError, TypeError, ValueError):
+        raise CommandRuntimeError("history_message_ref_invalid_or_expired") from None
 
 
 def _ref(tokens: RxTokens, target: HistoryTarget, message_id: int) -> str:
@@ -443,9 +457,7 @@ async def _history_rows(
     return list(reversed(rows)) if reverse else rows, complete
 
 
-async def _exact(
-    client: Any, dialog: ResolvedHistory, message_id: int, tokens: RxTokens,
-) -> HistoryItem:
+async def exact_message(client: Any, dialog: ResolvedHistory, message_id: int) -> Any:
     from telethon import utils
     from telethon.tl import types
 
@@ -456,9 +468,7 @@ async def _exact(
         or row.id != message_id or utils.get_peer_id(row.peer_id) != dialog.target.peer_id
     ):
         raise CommandRuntimeError("history_message_not_found")
-    item = _project(dialog, row, tokens)
-    assert item is not None
-    return item
+    return row
 
 
 @dataclass(slots=True)
@@ -561,15 +571,10 @@ async def _read_history(
     query = requested
     positions: list[HistoryPosition] = []
     if query.message_ref is not None:
-        try:
-            value = tokens.decode(query.message_ref)
-            target, message_id = HistoryTarget.load(value["target"]), value["id"]
-            if value["purpose"] != "ru-history-message-v1" or not 0 < message_id <= _MAX_ID:
-                raise ValueError("Wrong reference")
-        except (CommandRuntimeError, KeyError, TypeError, ValueError):
-            raise CommandRuntimeError("history_message_ref_invalid_or_expired") from None
+        target, message_id = target_from_message_ref(query.message_ref, tokens)
         dialog = await _resolve(client, target, owner_id, by_id, bot_id)
-        exact = await _exact(client, dialog, message_id, tokens)
+        exact = _project(dialog, await exact_message(client, dialog, message_id), tokens)
+        assert exact is not None
         return HistoryPage(
             state="ok", items=[exact], coverage="complete", next_cursor=None,
             scanned=1, history_rpc_count=dialog.rpc_count + 1, applied={},
@@ -580,7 +585,7 @@ async def _read_history(
         )
     else:
         refs = query.peer_refs or ([query.peer_ref] if query.peer_ref else [])
-        targets = [_target_ref(ref, tokens) for ref in refs]
+        targets = [target_from_peer_ref(ref, tokens) for ref in refs]
         if len({target.peer_id for target in targets}) != len(targets):
             raise CommandRuntimeError("history_duplicate_dialog")
     author_id = None

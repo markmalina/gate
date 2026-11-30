@@ -60,6 +60,7 @@ from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
 from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS
 from app.personal_telegram.ru_history import HISTORY_TOOL
+from app.personal_telegram.ru_text_contract import TEXT_INPUTS
 from app.personal_telegram.group_contract import GROUP_INPUTS
 from app.personal_telegram.owner_media_contract import OWNER_MEDIA_INPUTS
 from app.api.personal_command_mcp import (
@@ -353,6 +354,7 @@ async def mcp_endpoint(
         if isinstance(tool_name, str) and (
             tool_name in RX_INPUTS or tool_name in BY_INPUTS or tool_name in GROUP_INPUTS
             or tool_name in OWNER_MEDIA_INPUTS or tool_name in {DIALOGS_TOOL, HISTORY_TOOL}
+            or tool_name in TEXT_INPUTS
             or tool_name in GROUP_DIRECTORY_INPUTS or tool_name in CHANNEL_INPUTS
         ):
             return await dialog_product_call(settings, request_id, tool_name, arguments, authorization)

@@ -1,0 +1,40 @@
+"""Owner commands for sending plain text through an exact RU Telegram dialog."""
+
+from pydantic import Field, model_validator
+
+from app.personal_telegram.rx_contract import RxInput
+
+TEXT_PATH = "/gate-m/personal/ru-text"
+TEXT_PREPARE = "gate_personal_ru_text_prepare"
+TEXT_EXECUTE = "gate_personal_ru_text_execute"
+TEXT_RESULT = "gate_personal_ru_text_result"
+
+
+class TextPrepare(RxInput):
+    request_key: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,96}$")
+    peer_ref: str = Field(min_length=1, max_length=1600)
+    text: str = Field(min_length=1, max_length=4096, pattern=r"\S")
+    reply_to: str | None = Field(default=None, min_length=1, max_length=3200)
+    topic_ref: str | None = Field(default=None, min_length=1, max_length=3200)
+
+    @model_validator(mode="after")
+    def one_anchor(self) -> "TextPrepare":
+        if self.reply_to is not None and self.topic_ref is not None:
+            raise ValueError("The reply supplies its own topic")
+        return self
+
+
+class TextExecute(RxInput):
+    approval: str = Field(min_length=64, max_length=1400)
+
+
+class TextResult(RxInput):
+    operation_id: str = Field(pattern=r"^ru_text_[0-9a-f]{32}$")
+    reconcile: bool = False
+
+
+TEXT_INPUTS: dict[str, type[RxInput]] = {
+    TEXT_PREPARE: TextPrepare,
+    TEXT_EXECUTE: TextExecute,
+    TEXT_RESULT: TextResult,
+}

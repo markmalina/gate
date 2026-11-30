@@ -69,6 +69,16 @@ from app.personal_telegram.owner_media_contract import (
 )
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
 from app.personal_telegram.ru_history import HISTORY_PATH, HISTORY_TOOL, ChannelGrant, HistoryQuery
+from app.personal_telegram.ru_text_bridge import RuTextBridge
+from app.personal_telegram.ru_text_contract import (
+    TEXT_INPUTS,
+    TEXT_PATH,
+    TextExecute,
+    TextPrepare,
+    TextResult,
+)
+from app.personal_telegram.ru_text_journal import RuTextJournal
+from app.personal_telegram.ru_text_telegram import TelegramRuText
 from app.personal_telegram.rx_bridge import RxBridge, safe_code
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
@@ -137,6 +147,7 @@ class ProductSettings(S3StageSettings):
     group_peer_id: int | None = Field(default=None, gt=-(2**63), lt=0)
     dialog_catalog_enabled: bool = True
     ru_history_enabled: bool = True
+    ru_text_enabled: bool = True
     ru_channel_grant: ChannelGrant | None = None
 
     @property
@@ -506,6 +517,7 @@ async def bridge(request: Request) -> dict[str, Any]:
         return {"error": "personal_worker_unavailable"}
 
 
+@router.post(TEXT_PATH, include_in_schema=False)
 @router.post(HISTORY_PATH, include_in_schema=False)
 @router.post(DIALOGS_PATH, include_in_schema=False)
 @router.post(GROUP_DIRECTORY_PATH, include_in_schema=False)
@@ -527,9 +539,11 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
     name = payload.get("tool")
     is_group = request.url.path == GROUP_BRIDGE_PATH
     if (
-        request.url.path in {DIALOGS_PATH, GROUP_DIRECTORY_PATH}
-        and not config.dialog_catalog_enabled
-    ) or (request.url.path == HISTORY_PATH and not config.ru_history_enabled):
+        (request.url.path in {DIALOGS_PATH, GROUP_DIRECTORY_PATH}
+         and not config.dialog_catalog_enabled)
+        or (request.url.path == HISTORY_PATH and not config.ru_history_enabled)
+        or (request.url.path == TEXT_PATH and not config.ru_text_enabled)
+    ):
         raise HTTPException(404)
     catalogs: dict[str, Mapping[str, type[RxInput]]] = {
         BY_BRIDGE_PATH: BY_INPUTS, GROUP_BRIDGE_PATH: GROUP_INPUTS, RX_BRIDGE_PATH: RX_INPUTS,
@@ -537,6 +551,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
         DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
         GROUP_DIRECTORY_PATH: GROUP_DIRECTORY_INPUTS,
         HISTORY_PATH: {HISTORY_TOOL: HistoryQuery, **CHANNEL_INPUTS},
+        TEXT_PATH: TEXT_INPUTS,
     }
     models = catalogs[request.url.path]
     if not isinstance(name, str) or name not in models or set(payload) != {"tool", "arguments"}:
@@ -611,6 +626,31 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 except FloodWaitError as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.seconds}
                 return page_history.model_dump(mode="json")
+            if isinstance(query, (TextPrepare, TextExecute, TextResult)):
+                def tokens_for(purpose: str) -> RxTokens:
+                    return RxTokens(
+                        base64.urlsafe_b64decode(config.key(purpose)),
+                        config.expected_provider_owner, namespace,
+                    )
+
+                async def with_text[T](
+                    action: Callable[[TelegramRuText], Awaitable[T]],
+                ) -> T:
+                    return await worker.ru_text_once(
+                        action, by_id=config.by_peer_id, group_id=config.group_peer_id,
+                    )
+
+                text_journal = RuTextJournal(
+                    journal.store, tokens_for("ru-text-approval"),
+                    config.key("ru-text-random"), namespace,
+                )
+                try:
+                    return await RuTextBridge(
+                        text_journal, tokens_for("dialog-catalog"), with_text,
+                        rx_id=config.rx_bot_id,
+                    ).call(query)
+                except FloodWaitError as exc:
+                    return {"error": "ru_text_rate_limited", "retry_after": exc.seconds}
             if isinstance(query, OwnerMediaTarget):
                 return await owner_media_call(config, journal, worker, namespace, name, query)
             if isinstance(query, (BySend, ByRead, ByResult)):
@@ -659,7 +699,10 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
             tokens = RxTokens(
                 base64.urlsafe_b64decode(config.key("rx-tickets")), config.rx_bot_id, namespace,
             )
-            operations = RxOperations(journal.store, tokens, config.key("rx-random"), namespace)
+            operations = RxOperations(
+                journal.store, tokens, config.key("rx-random"), namespace,
+                physical_peer_key=f"user:{config.rx_bot_id}",
+            )
 
             async def with_telegram[T](action: Callable[[TelegramRx], Awaitable[T]]) -> T:
                 assert config.rx_bot_id is not None
