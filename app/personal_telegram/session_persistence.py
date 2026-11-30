@@ -118,6 +118,35 @@ async def open_encrypted_session(
             self.revision = record.revision
             self.persistence_failed = False
             self._save_lock = asyncio.Lock()
+            self._update_positions: Any = None
+            self._update_channels: dict[int, int] = {}
+            self._save_update: Any = None
+
+        def bind_update_state(
+            self, positions: list[tuple[int, Any]], channels: dict[int, int], save: Any,
+        ) -> None:
+            self._update_positions = positions
+            self._update_channels = channels
+            self._save_update = save
+
+        def get_update_states(self) -> Any:
+            if self._update_positions is not None:
+                return self._update_positions
+            return super().get_update_states()
+
+        def set_update_state(self, entity_id: int, state: Any) -> Any:
+            if self._save_update is not None:
+                if entity_id == 0 or entity_id in self._update_channels:
+                    return self._save_update(entity_id, state)
+                return None
+            return super().set_update_state(entity_id, state)
+
+        def get_input_entity(self, key: Any) -> Any:
+            from telethon.tl.types import InputPeerChannel  # type: ignore[import-untyped]
+
+            if type(key) is int and key in self._update_channels:
+                return InputPeerChannel(key, self._update_channels[key])
+            return super().get_input_entity(key)
 
         async def save(self) -> None:
             async with self._save_lock:

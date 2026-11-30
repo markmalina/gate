@@ -90,6 +90,9 @@ class Settings(BaseSettings):
     gate_personal_ru_history_enabled: bool = Field(
         default=True, validation_alias="GATE_PERSONAL_RU_HISTORY_ENABLED"
     )
+    gate_personal_ru_events_enabled: bool = Field(
+        default=False, validation_alias="GATE_PERSONAL_RU_EVENTS_ENABLED"
+    )
     gate_personal_ru_text_enabled: bool = Field(
         default=True, validation_alias="GATE_PERSONAL_RU_TEXT_ENABLED"
     )
