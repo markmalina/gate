@@ -106,43 +106,69 @@
   function showDownload() {
     const mode = downloadMode();
     save.hidden = !mode;
-    save.textContent = mode === "chatgpt" ? "Скачать через ChatGPT" : "Скачать оригинал";
+    save.textContent = "Скачать оригинал";
+    if (mode === "chatgpt") {
+      save.textContent = loaded?.downloadUrl ? "Открыть файл для скачивания" : "Подготовить скачивание";
+    }
     return mode;
   }
 
-  async function downloadThroughChatGPT(item) {
+  async function prepareChatGPTDownload(item) {
     const files = window.openai;
     if (!item.fileId) {
+      status.textContent = "Передаю оригинал в ChatGPT…";
       const original = new File([item.blob], item.file.filename, {type: item.file.mime_type});
       const {fileId} = await files.uploadFile(original, {library: false});
       if (typeof fileId !== "string" || !fileId) throw new Error("missing_file_id");
       item.fileId = fileId;
     }
+    status.textContent = "Запрашиваю ссылку на оригинал…";
     const {downloadUrl} = await files.getFileDownloadUrl({fileId: item.fileId});
     const url = new URL(downloadUrl);
-    if (url.protocol !== "https:" || url.username || url.password
+    if (url.protocol !== "https:" || url.port || url.username || url.password
         || !["chatgpt.com", "oaiusercontent.com"].some(
           (domain) => url.hostname === domain || url.hostname.endsWith("." + domain),
         )) {
       throw new Error("invalid_download_url");
     }
+    // Keep the signed URL verbatim. Open it on a separate user click.
+    item.downloadUrl = downloadUrl;
+    status.textContent = `${item.file.filename} · ссылка готова к открытию.`;
+  }
+
+  async function openChatGPTDownload(downloadUrl) {
     return host.openLinks
-      ? await call("ui/open-link", {url: url.href})
-      : await files.openExternal({href: url.href});
+      ? await call("ui/open-link", {url: downloadUrl})
+      : await window.openai.openExternal({href: downloadUrl, redirectUrl: false});
   }
 
   save.addEventListener("click", async () => {
     const mode = downloadMode();
     if (!loaded || !mode) return;
+    const item = loaded;
+    let failure = "Work не смог начать скачивание.";
     save.disabled = true;
     try {
       if (mode === "chatgpt") {
-        const result = await downloadThroughChatGPT(loaded);
-        if (result?.isError) throw new Error("link_denied");
-        status.textContent = "ChatGPT получил запрос на открытие файла для скачивания.";
+        if (item.downloadUrl) {
+          const url = item.downloadUrl;
+          delete item.downloadUrl;
+          failure = "ChatGPT не открыл ссылку для скачивания. Можно запросить новую.";
+          const result = await openChatGPTDownload(url);
+          if (result?.isError) throw new Error("link_denied");
+          status.textContent = "Запрос на открытие файла передан в ChatGPT.";
+        } else {
+          try {
+            await prepareChatGPTDownload(item);
+          } catch {
+            status.textContent = item.fileId
+              ? "ChatGPT не выдал подходящую ссылку на оригинал. Можно повторить."
+              : "ChatGPT не принял файл для скачивания. Можно повторить.";
+          }
+        }
         return;
       }
-      const {file, blob} = loaded;
+      const {file, blob} = item;
       const url = await toDataUrl(blob);
       const result = await call("ui/download-file", {
         contents: [{
@@ -158,9 +184,10 @@
         ? "Work не смог начать скачивание."
         : "Запрос на скачивание передан в Work.";
     } catch {
-      status.textContent = "Work не смог начать скачивание.";
+      status.textContent = failure;
     } finally {
       save.disabled = false;
+      showDownload();
     }
   });
 
