@@ -9,6 +9,7 @@
   button { font: inherit; }
   video, audio { display: block; width: 100%; max-height: 340px; margin-block: 8px; }
   p { margin: 8px 0; }
+  #status { overflow-wrap: anywhere; }
   [hidden] { display: none; }
 </style>
 <main>
@@ -25,13 +26,14 @@
   const status = document.getElementById("status");
   const player = document.getElementById("player");
   const rxMode = false;
+  const ownerMode = false;
   const open = document.getElementById("open");
   const save = document.getElementById("save");
   let nextId = 1;
   let media;
   let objectUrl;
   let loaded;
-  let hostCanDownload = false;
+  let host = {};
 
   function notify(method, params) {
     parent.postMessage({jsonrpc: "2.0", method, params}, "*");
@@ -72,7 +74,7 @@
     appCapabilities: {},
     protocolVersion: "2026-01-26",
   }).then(({hostCapabilities}) => {
-    hostCanDownload = !!hostCapabilities?.downloadFile;
+    host = hostCapabilities ?? {};
     notify("ui/notifications/initialized", {});
     new ResizeObserver(() => {
       notify("ui/notifications/size-changed", {height: document.documentElement.scrollHeight});
@@ -90,10 +92,56 @@
     });
   }
 
+  function downloadMode() {
+    if (host.downloadFile) return "file";
+    const files = window.openai;
+    if (ownerMode && typeof files?.uploadFile === "function"
+        && typeof files.getFileDownloadUrl === "function"
+        && (host.openLinks || typeof files.openExternal === "function")) {
+      return "chatgpt";
+    }
+    return null;
+  }
+
+  function showDownload() {
+    const mode = downloadMode();
+    save.hidden = !mode;
+    save.textContent = mode === "chatgpt" ? "Скачать через ChatGPT" : "Скачать оригинал";
+    return mode;
+  }
+
+  async function downloadThroughChatGPT(item) {
+    const files = window.openai;
+    if (!item.fileId) {
+      const original = new File([item.blob], item.file.filename, {type: item.file.mime_type});
+      const {fileId} = await files.uploadFile(original, {library: false});
+      if (typeof fileId !== "string" || !fileId) throw new Error("missing_file_id");
+      item.fileId = fileId;
+    }
+    const {downloadUrl} = await files.getFileDownloadUrl({fileId: item.fileId});
+    const url = new URL(downloadUrl);
+    if (url.protocol !== "https:" || url.username || url.password
+        || !["chatgpt.com", "oaiusercontent.com"].some(
+          (domain) => url.hostname === domain || url.hostname.endsWith("." + domain),
+        )) {
+      throw new Error("invalid_download_url");
+    }
+    return host.openLinks
+      ? await call("ui/open-link", {url: url.href})
+      : await files.openExternal({href: url.href});
+  }
+
   save.addEventListener("click", async () => {
-    if (!loaded || !hostCanDownload) return;
+    const mode = downloadMode();
+    if (!loaded || !mode) return;
     save.disabled = true;
     try {
+      if (mode === "chatgpt") {
+        const result = await downloadThroughChatGPT(loaded);
+        if (result?.isError) throw new Error("link_denied");
+        status.textContent = "ChatGPT получил запрос на открытие файла для скачивания.";
+        return;
+      }
       const {file, blob} = loaded;
       const url = await toDataUrl(blob);
       const result = await call("ui/download-file", {
@@ -149,10 +197,11 @@
           image.src = objectUrl;
           player.replaceChildren(image);
         }
-        save.hidden = !hostCanDownload;
+        const mode = showDownload();
         const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
         const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
-        status.textContent = `${file.filename} · SHA-256 ${hash}`;
+        const unavailable = ownerMode && !mode ? " · Скачивание из карточки здесь недоступно." : "";
+        status.textContent = `${file.filename} · SHA-256 ${hash}${unavailable}`;
         open.hidden = true;
         return;
       }
@@ -171,12 +220,12 @@
             // Report the host's playback and download availability below.
           }
         }
-        status.textContent = hostCanDownload
+        status.textContent = downloadMode()
           ? "Видео или аудио не воспроизводится здесь. Можно скачать оригинал."
           : "Work не смог воспроизвести файл и не поддерживает скачивание из карточки.";
       });
       player.replaceChildren(element);
-      save.hidden = !hostCanDownload;
+      showDownload();
       status.textContent = "";
       open.hidden = true;
     } catch (error) {
