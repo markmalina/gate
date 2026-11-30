@@ -206,7 +206,7 @@ async def test_product_discovery_and_owner_only_bridge(monkeypatch):
             pass
 
         async def post(self, url, **kwargs):
-            calls.append(url)
+            calls.append((url, kwargs["json"]["arguments"]))
             return product.httpx.Response(
                 200, json=reply, request=product.httpx.Request("POST", url),
             )
@@ -218,9 +218,24 @@ async def test_product_discovery_and_owner_only_bridge(monkeypatch):
     Draft202012Validator(enabled[DIALOGS_TOOL]["outputSchema"]).validate(page)
     assert page["scanned"] == 2
     assert scopes == [product.PRODUCT_OWNER_SCOPE]
-    assert calls == [product.BRIDGE_ORIGIN + "/gate-m/personal/ru-dialogs"]
+    bridge = product.BRIDGE_ORIGIN + "/gate-m/personal/ru-dialogs"
+    assert calls == [(bridge, {})]
+
+    # The worker distinguishes omitted filters from an explicit change to
+    # the signed snapshot. The Gate transport must preserve that distinction.
+    cursor = tokens().encode({"purpose": "ru-dialog-page-v1"})
+    await product.dialog_product_call(
+        settings, 2, DIALOGS_TOOL, {"cursor": cursor}, "Bearer fixture",
+    )
+    await product.dialog_product_call(
+        settings, 3, DIALOGS_TOOL, {"cursor": cursor, "folder": "all"}, "Bearer fixture",
+    )
+    assert calls[-2:] == [
+        (bridge, {"cursor": cursor}),
+        (bridge, {"cursor": cursor, "folder": "all"}),
+    ]
 
     owner.workspace_id = "foreign"
-    result = await product.dialog_product_call(settings, 2, DIALOGS_TOOL, {}, "Bearer fixture")
+    result = await product.dialog_product_call(settings, 4, DIALOGS_TOOL, {}, "Bearer fixture")
     assert result["result"]["structuredContent"]["error"] == "ru_scope_denied"
-    assert len(calls) == 1
+    assert len(calls) == 3
