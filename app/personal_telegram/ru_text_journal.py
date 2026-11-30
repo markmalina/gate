@@ -1,0 +1,197 @@
+"""A durable plain-text operation in the existing RU PostgreSQL journal."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import select
+
+from app.personal_telegram.command_scope import RU_TEXT_CAPABILITY, CommandRuntimeError, utc_now
+from app.personal_telegram.command_store import RuntimeBindingRow, RuntimeOperationRow, _utc
+from app.personal_telegram.rx_operations import (
+    RU_TEXT_FLOOD_WAIT,
+    RU_TEXT_SLOW_MODE,
+    RxOperations,
+    check_text_fence,
+    legacy_text_peer_keys,
+    text_fence_query,
+)
+
+_TICKET_TTL = timedelta(minutes=15)
+_DISPATCH_TTL = timedelta(seconds=45)
+_SEND_INTERVAL = timedelta(seconds=1)
+
+
+class RuTextJournal(RxOperations):
+    def scope_query(self) -> Any:
+        row = RuntimeOperationRow
+        return select(row).where(
+            row.binding_id == self.store.scope.binding_id,
+            row.owner_subject == self.store.scope.owner_subject,
+            row.client_namespace == self.namespace,
+            row.capability == RU_TEXT_CAPABILITY,
+        )
+
+    def public(self, row: RuntimeOperationRow) -> dict[str, Any]:
+        return {
+            "operation_id": "ru_text_" + row.id.hex,
+            "state": row.state,
+            "error": row.error_code,
+            **self.meta(row)["receipt"],
+        }
+
+    async def lookup(self, operation: UUID) -> RuntimeOperationRow | None:
+        async with self.store.sessions() as db:
+            row: RuntimeOperationRow | None = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation)
+            )
+            return row
+
+    async def prepare_draft(
+        self, operation: UUID, fingerprint: str, peer_key: str, metadata: dict[str, Any],
+    ) -> RuntimeOperationRow:
+        now = utc_now()
+        async with self.store.sessions.begin() as db:
+            binding = await db.scalar(
+                select(RuntimeBindingRow)
+                .where(RuntimeBindingRow.id == self.store.scope.binding_id)
+                .with_for_update()
+            )
+            if binding is None or binding.custody_state != "prepared":
+                raise CommandRuntimeError("ru_binding_not_found")
+            existing: RuntimeOperationRow | None = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation)
+            )
+            if existing is not None:
+                return existing
+            row = RuntimeOperationRow(
+                id=operation, binding_id=binding.id, owner_subject=binding.owner_subject,
+                client_namespace=self.namespace, request_key="ru_text_" + operation.hex,
+                fingerprint=fingerprint, capability=RU_TEXT_CAPABILITY, peer_key=peer_key,
+                payload_ciphertext=self.store._cipher.seal(self.store.scope, operation, metadata),
+                delegation_id=operation, expires_at=now + _TICKET_TTL,
+                created_at=now, available_at=now, state="prepared",
+            )
+            db.add(row)
+            return row
+
+    async def claim(
+        self, operation: UUID, fingerprint: str, rx_key: str | None,
+    ) -> tuple[RuntimeOperationRow, dict[str, Any] | None]:
+        async with self.store.sessions.begin() as db:
+            binding = await db.scalar(
+                select(RuntimeBindingRow)
+                .where(RuntimeBindingRow.id == self.store.scope.binding_id)
+                .with_for_update()
+            )
+            if binding is None or binding.custody_state != "prepared":
+                raise CommandRuntimeError("ru_binding_not_found")
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if row is None or row.fingerprint != fingerprint:
+                raise CommandRuntimeError("ru_text_approval_invalid")
+            now = utc_now()
+            self.expire(row, now)
+            if row.state != "prepared":
+                return row, self.public(row)
+            peer_keys = legacy_text_peer_keys(row.peer_key)
+            if row.peer_key == rx_key:
+                peer_keys.add("fixed:erexobot")
+            peers = (await db.scalars(text_fence_query(binding.id, peer_keys, now))).all()
+            limited = check_text_fence(list(peers), peer_keys, now)
+            if limited is not None:
+                return row, limited
+            row.state = "running"
+            row.available_at = now + _DISPATCH_TTL
+            return row, None
+
+    async def arm(self, operation: UUID, random_id: int) -> None:
+        async with self.store.sessions.begin() as db:
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if (
+                row is None or row.state != "running" or row.attempt_id is not None
+                or min(_utc(row.expires_at), _utc(row.available_at)) <= utc_now()
+            ):
+                raise CommandRuntimeError("ru_text_approval_expired")
+            row.attempt_id = operation
+            data = self.meta(row)
+            data["random_id"] = random_id
+            row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
+
+    async def checkpoint(self, operation: UUID, message_id: int) -> None:
+        async with self.store.sessions.begin() as db:
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if row is None or row.state not in {"running", "unknown"} or row.attempt_id is None:
+                raise CommandRuntimeError("ru_text_operation_not_found")
+            data = self.meta(row)
+            data["provider_message_id"] = message_id
+            row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
+
+    async def result(self, operation: UUID) -> dict[str, Any]:
+        async with self.store.sessions.begin() as db:
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if row is None:
+                raise CommandRuntimeError("ru_text_operation_not_found")
+            self.expire(row, utc_now())
+            return self.public(row)
+
+    @staticmethod
+    def expire(row: RuntimeOperationRow, now: datetime) -> None:
+        if row.state == "prepared" and _utc(row.expires_at) <= now:
+            row.state, row.error_code = "expired", "ru_text_approval_expired"
+        elif row.state == "running" and _utc(row.available_at) <= now:
+            if row.attempt_id is None:
+                row.state, row.error_code = "rejected", "ru_text_dispatch_interrupted"
+            else:
+                row.state, row.error_code = "unknown", "ru_text_delivery_unknown"
+
+    async def settle(
+        self, operation: UUID, *, state: str, code: str | None = None,
+        telegram_id: int | None = None, sent_at: datetime | None = None,
+        wait_code: str | None = None, wait_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        async with self.store.sessions.begin() as db:
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if row is None:
+                raise CommandRuntimeError("ru_text_operation_not_found")
+            if row.state not in {"running", "unknown"}:
+                return self.public(row)
+            metadata = self.meta(row)
+            receipt = metadata["receipt"]
+            now = utc_now()
+            if row.state == "unknown" and state == "succeeded" and sent_at is not None:
+                if (
+                    row.error_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}
+                    and _utc(row.available_at) > now
+                ):
+                    return self.public(row)
+            if telegram_id is not None:
+                metadata["provider_message_id"] = telegram_id
+            if sent_at is not None and telegram_id is not None:
+                row.telegram_sent_at = sent_at
+                row.receipt_ref = f"telegram_{telegram_id}"
+                receipt.update(
+                    telegram_message_ids=[telegram_id], telegram_sent_at=sent_at.isoformat(),
+                )
+            row.available_at = now + _SEND_INTERVAL
+            if wait_seconds is not None and wait_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}:
+                row.available_at = now + timedelta(seconds=max(1, wait_seconds))
+                receipt["retry_at"] = row.available_at.isoformat()
+                if state == "unknown":
+                    # A readback wait follows a possibly successful send.
+                    receipt["delivery_error"] = code
+                code = wait_code
+            row.state, row.error_code = state, code
+            row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, metadata)
+            return self.public(row)

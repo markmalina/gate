@@ -36,6 +36,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, aliased, mapped_column
 from app.core.mcp_security import Principal
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.command_scope import (
+    RU_TEXT_CAPABILITY,
     CommandDelegation,
     CommandRuntimeError,
     PeerIdentity,
@@ -431,6 +432,8 @@ class SqlCommandStore:
                     select(RuntimeOperationRow).where(
                         RuntimeOperationRow.binding_id == self.scope.binding_id,
                         RuntimeOperationRow.state == "running",
+                        # The text journal owns its dispatch checkpoint and recovery.
+                        RuntimeOperationRow.capability != RU_TEXT_CAPABILITY,
                     )
                 )
             ).all()
