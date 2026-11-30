@@ -62,6 +62,7 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_PATH,
     OwnerMediaTarget,
 )
+from app.personal_telegram.ru_history import HISTORY_PATH, HISTORY_TOOL, HistoryQuery
 from app.personal_telegram.rx_bridge import RxBridge, safe_code
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
@@ -129,6 +130,7 @@ class ProductSettings(S3StageSettings):
     by_username: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
     group_peer_id: int | None = Field(default=None, gt=-(2**63), lt=0)
     dialog_catalog_enabled: bool = True
+    ru_history_enabled: bool = True
 
     @property
     def rx_file_hosts(self) -> tuple[str, ...]:
@@ -497,6 +499,7 @@ async def bridge(request: Request) -> dict[str, Any]:
         return {"error": "personal_worker_unavailable"}
 
 
+@router.post(HISTORY_PATH, include_in_schema=False)
 @router.post(DIALOGS_PATH, include_in_schema=False)
 @router.post(OWNER_MEDIA_PATH, include_in_schema=False)
 @router.post(GROUP_BRIDGE_PATH, include_in_schema=False)
@@ -516,12 +519,15 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
     name = payload.get("tool")
     is_group = request.url.path == GROUP_BRIDGE_PATH
     is_catalog = request.url.path == DIALOGS_PATH
-    if is_catalog and not config.dialog_catalog_enabled:
+    if (is_catalog and not config.dialog_catalog_enabled) or (
+        request.url.path == HISTORY_PATH and not config.ru_history_enabled
+    ):
         raise HTTPException(404)
     catalogs: dict[str, Mapping[str, type[RxInput]]] = {
         BY_BRIDGE_PATH: BY_INPUTS, GROUP_BRIDGE_PATH: GROUP_INPUTS, RX_BRIDGE_PATH: RX_INPUTS,
         OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
         DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
+        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery},
     }
     models = catalogs[request.url.path]
     if not isinstance(name, str) or name not in models or set(payload) != {"tool", "arguments"}:
@@ -559,6 +565,18 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 except FloodWaitError as exc:
                     return {"error": "dialog_catalog_rate_limited", "retry_after": exc.seconds}
                 return page.model_dump(mode="json")
+            if isinstance(query, HistoryQuery):
+                tokens = RxTokens(
+                    base64.urlsafe_b64decode(config.key("dialog-catalog")),
+                    config.expected_provider_owner, namespace,
+                )
+                try:
+                    page_history = await worker.read_ru_history_once(
+                        query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+                    )
+                except FloodWaitError as exc:
+                    return {"error": "history_rate_limited", "retry_after": exc.seconds}
+                return page_history.model_dump(mode="json")
             if isinstance(query, OwnerMediaTarget):
                 return await owner_media_call(config, journal, worker, namespace, name, query)
             if isinstance(query, (BySend, ByRead, ByResult)):
