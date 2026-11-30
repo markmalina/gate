@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import ceil
 from typing import Any, Literal
 
 from pydantic import AliasChoices, AwareDatetime, Field, model_validator
@@ -107,7 +108,7 @@ class HistoryPage(RxInput):
     next_cursor: str | None = Field(max_length=18000)
     coverage: _COVERAGE
     scanned: int = Field(ge=0, le=_SCAN_LIMIT)
-    history_rpc_count: int = Field(ge=0, le=3 * _MAX_PEERS)
+    history_rpc_count: int = Field(ge=0, le=4 * _MAX_PEERS)
     applied: dict[str, Any]
 
 
@@ -323,14 +324,22 @@ def _matches(item: HistoryItem, query: HistoryQuery) -> bool:
     )
 
 
+def _telegram_date(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    seconds = ceil((value - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds())
+    return datetime.fromtimestamp(seconds, UTC) if 0 < seconds <= _MAX_ID else None
+
+
 async def _history_rows(
     client: Any, peer: Any, *, offset: int, limit: int, reverse: bool = False,
+    date: datetime | None = None,
 ) -> tuple[list[Any], bool]:
     from telethon.tl import functions, types
 
     result = await client(functions.messages.GetHistoryRequest(
         peer=peer, offset_id=offset + 1 if reverse else offset,
-        offset_date=None, add_offset=-limit if reverse else 0, limit=limit,
+        offset_date=date, add_offset=-limit if reverse else 0, limit=limit,
         max_id=0, min_id=0, hash=0,
     ))
     if not isinstance(result, (types.messages.Messages, types.messages.MessagesSlice,
@@ -410,7 +419,8 @@ def _continuation(
 
 
 async def _stream(
-    client: Any, dialog: ResolvedHistory, position: HistoryPosition, *, reverse: bool, limit: int,
+    client: Any, dialog: ResolvedHistory, position: HistoryPosition, *,
+    query: HistoryQuery, reverse: bool, limit: int,
 ) -> HistoryStream:
     from telethon import utils
 
@@ -431,6 +441,16 @@ async def _stream(
         if getattr(row, "peer_id", None) is not None:
             if utils.get_peer_id(row.peer_id) != dialog.target.peer_id:
                 raise CommandRuntimeError("history_peer_mismatch")
+        date = getattr(row, "date", None)
+        if date is not None:
+            if not isinstance(date, datetime) or date.utcoffset() is None:
+                raise CommandRuntimeError("history_provider_response_invalid")
+            if (
+                (not reverse and query.from_at is not None and date < query.from_at)
+                or (reverse and query.until is not None and date >= query.until)
+            ):
+                ends = True
+                break
         bounded.append(row)
     if not bounded:
         position.exhausted = True
@@ -491,16 +511,28 @@ async def _read_history(
         if query.text is not None and (not dialog.share_text or dialog.restricted):
             raise CommandRuntimeError("history_search_requires_control_dialog")
         if index == len(positions):
-            top, _ = await _history_rows(client, dialog.peer, offset=0, limit=1)
+            top, _ = await _history_rows(
+                client, dialog.peer, offset=0, limit=1, date=_telegram_date(query.until),
+            )
             calls += 1
             snapshot = top[0].id if top else 0
             if not 0 <= snapshot <= _MAX_ID:
                 raise CommandRuntimeError("history_provider_response_invalid")
             boundary = 0 if reverse else snapshot + 1
-            positions.append(HistoryPosition(snapshot, boundary, not snapshot))
+            lower_date = _telegram_date(query.from_at)
+            if reverse and snapshot and lower_date is not None:
+                prior, _ = await _history_rows(
+                    client, dialog.peer, offset=0, limit=1, date=lower_date,
+                )
+                calls += 1
+                boundary = prior[0].id if prior else 0
+            exhausted = not snapshot or (reverse and boundary >= snapshot)
+            positions.append(HistoryPosition(snapshot, boundary, exhausted))
         position = positions[index]
         if not position.exhausted and budget > 0:
-            streams.append(await _stream(client, dialog, position, reverse=reverse, limit=budget))
+            streams.append(await _stream(
+                client, dialog, position, query=query, reverse=reverse, limit=budget,
+            ))
             calls += 1
 
     items: list[HistoryItem] = []
@@ -513,13 +545,14 @@ async def _read_history(
         def key(stream: HistoryStream) -> tuple[datetime, int, int]:
             row = stream.head()
             assert row is not None
-            date = getattr(row, "date", None)
-            return (
-                date if date is not None else datetime.min.replace(tzinfo=UTC),
-                stream.dialog.target.peer_id, row.id,
-            )
+            return row.date, stream.dialog.target.peer_id, row.id
 
-        selected = (min if reverse else max)(active, key=key)
+        # An empty row has no timestamp. Consume it before comparing streams
+        # so that it cannot hide a candidate that sorts before another chat.
+        missing = next(
+            (stream for stream in active if getattr(stream.head(), "date", None) is None), None,
+        )
+        selected = missing if missing is not None else (min if reverse else max)(active, key=key)
         row = selected.head()
         assert row is not None
         selected.advance(row.id)

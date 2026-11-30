@@ -76,6 +76,9 @@ class FakeTelegram:
         else:
             eligible = [r for r in rows if not request.offset_id or r.id < request.offset_id]
             page = eligible[:request.limit]
+        if request.offset_date is not None:
+            eligible = [r for r in eligible if r.date < request.offset_date]
+            page = eligible[:request.limit]
         if len(eligible) > len(page):
             return types.messages.MessagesSlice(len(rows), page, [], [], [])
         return types.messages.Messages(page, [], [], [])
@@ -255,6 +258,39 @@ async def test_multiple_peers_merge_stable_ties_and_cursor_rejects_other_owner()
         )
     with pytest.raises(ValidationError):
         HistoryQuery(cursor=page.next_cursor, direction="incoming")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("order,expected", [("newest_first", [12, 11]), ("oldest_first", [11, 12])])
+async def test_dated_window_reaches_old_rows_and_keeps_subsecond_upper_bound(order, expected):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(*(
+        message(i, peer, out=True, date=NOW + timedelta(seconds=i))
+        for i in range(1, 501)
+    ))
+    query = {"from": NOW + timedelta(seconds=10, microseconds=1)}
+    page = await read(
+        telegram, peer_ref=target(peer, "saved"), order=order, **query,
+        until=NOW + timedelta(seconds=12, microseconds=1),
+    )
+    assert [item.message_id for item in page.items] == expected
+    assert page.coverage == "complete" and page.scanned == 2
+
+
+@pytest.mark.anyio
+async def test_empty_provider_row_does_not_hide_newer_item_of_another_stream():
+    saved, by = types.PeerUser(OWNER), types.PeerUser(BY)
+    telegram = FakeTelegram(
+        types.MessageEmpty(10, saved),
+        message(9, saved, out=True, date=NOW + timedelta(seconds=2)),
+        message(7, by, sender=by, date=NOW + timedelta(seconds=1)),
+    )
+    first = await read(
+        telegram, peer_refs=[target(saved, "saved"), target(by, "person")], page_size=1,
+    )
+    second = await read(telegram, cursor=first.next_cursor)
+    assert [item.message_id for item in first.items + second.items] == [9, 7]
+    assert second.scanned == 3
 
 
 @pytest.mark.anyio
