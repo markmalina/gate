@@ -19,6 +19,14 @@ from app.api.personal_command_mcp import ERROR_SCHEMA, OPERATION_SCHEMA, persona
 from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram.by_contract import (
+    BY_BRIDGE_PATH,
+    BY_EXECUTE,
+    BY_INPUTS,
+    BY_PREPARE,
+    BY_READ,
+    BY_RESULT,
+)
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
@@ -192,7 +200,36 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         "_meta": {"ui": {"visibility": ["app"]}},
     })
     tools.extend(rx_tools())
+    if settings.gate_personal_by_tools_enabled:
+        tools.extend(by_tools())
     return tools
+
+
+def by_tools() -> list[dict[str, Any]]:
+    descriptions = {
+        BY_PREPARE: (
+            "Prepare a text from your personal RU Telegram account to your configured BY account. "
+            "Use its exact numeric peer ID. Show the draft and obtain consent before executing."
+        ),
+        BY_EXECUTE: "Send the approved RU to BY text using the exact draft and approval token.",
+        BY_READ: "Read the exact message ID or check for a reply after an ID in your BY dialog.",
+        BY_RESULT: "Read the existing RU to BY operation receipt without sending a message.",
+    }
+    return [
+        {
+            "name": name,
+            "description": descriptions[name],
+            "inputSchema": model.model_json_schema(),
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": name != BY_EXECUTE,
+                "destructiveHint": False,
+                "idempotentHint": name != BY_PREPARE,
+                "openWorldHint": name == BY_EXECUTE,
+            },
+        }
+        for name, model in BY_INPUTS.items()
+    ]
 
 
 def rx_tools() -> list[dict[str, Any]]:
@@ -608,13 +645,15 @@ async def download_saved_media(
     )
 
 
-async def rx_product_call(
+async def dialog_product_call(
     settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
 ) -> dict[str, Any]:
-    if not product_available(settings):
+    is_by = name in BY_INPUTS
+    if not product_available(settings) or (is_by and not settings.gate_personal_by_tools_enabled):
         return _failure(request_id, "personal_product_disabled")
+    models = BY_INPUTS if is_by else RX_INPUTS
     try:
-        query: RxInput = RX_INPUTS[name].model_validate(arguments)
+        query: RxInput = models[name].model_validate(arguments)
     except ValidationError:
         return _failure(request_id, "invalid_arguments")
     try:
@@ -632,7 +671,7 @@ async def rx_product_call(
     try:
         async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
             response = await client.post(
-                BRIDGE_ORIGIN + RX_BRIDGE_PATH,
+                BRIDGE_ORIGIN + (BY_BRIDGE_PATH if is_by else RX_BRIDGE_PATH),
                 headers={
                     "Authorization": authorization,
                     BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
@@ -645,7 +684,15 @@ async def rx_product_call(
         return _failure(request_id, "rx_worker_unavailable")
     if not isinstance(payload, dict):
         return _failure(request_id, "rx_worker_unavailable")
-    if "error" in payload:
+    operation_id = payload.get("operation_id")
+    receipt_prefix = "by_" if is_by else "rx_"
+    receipt = (
+        name in {RX_EXECUTE, RX_RESULT, BY_EXECUTE, BY_RESULT}
+        and isinstance(operation_id, str)
+        and re.fullmatch(receipt_prefix + r"[0-9a-f]{32}", operation_id) is not None
+        and payload.get("state") in ("succeeded", "rejected", "unknown")
+    )
+    if "error" in payload and not receipt:
         code = payload["error"]
         if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
             code = "rx_worker_unavailable"
@@ -671,7 +718,8 @@ async def rx_product_call(
         result["result"]["_meta"] = {"base64": data}
         return result
     payload.pop("verification", None)
-    result = tool_result(payload, f"RU ↔ RX: {payload.get('state', 'ok')}", request_id)
+    dialog = "RU ↔ BY" if is_by else "RU ↔ RX"
+    result = tool_result(payload, f"{dialog}: {payload.get('state', 'ok')}", request_id)
     if name == RX_OPEN:
         result["result"]["_meta"] = {"media": payload}
     return result

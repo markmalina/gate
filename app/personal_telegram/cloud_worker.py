@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from app.application.personal_telegram_transport import ProviderOutcome, ProviderSendReceipt
+from app.personal_telegram.by_telegram import TelegramBy
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import LeaseToken, SqlCommandStore
 from app.personal_telegram.local_runtime import _confirmed_message_id
@@ -172,6 +173,9 @@ class TelethonRuntimeClient:
     def rx(self, *, owner_id: int, bot_id: int, encode: Encode, decode: Decode) -> TelegramRx:
         return TelegramRx(self._client, owner_id, bot_id, encode, decode)
 
+    def by(self, *, owner_id: int, peer_id: int, username: str) -> TelegramBy:
+        return TelegramBy(self._client, owner_id, peer_id, username)
+
     async def disconnect(self) -> None:
         await self._client.disconnect()
 
@@ -321,6 +325,25 @@ class RuCloudWorker:
                     raise CommandRuntimeError("rx_peer_mismatch") from None
                 raise
             return await function(telegram)
+
+        return await self._run_read(call, passthrough=(RPCError,))
+
+    async def by_once[T](
+        self, function: Callable[[TelegramBy], Awaitable[T]], *, peer_id: int, username: str,
+    ) -> T:
+        from telethon.errors import RPCError
+
+        async def call(client: RuntimeClient) -> T:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("by_worker_unavailable")
+            dialog = client.by(owner_id=self.expected_owner, peer_id=peer_id, username=username)
+            try:
+                await dialog.resolve()
+            except RPCError as error:
+                if error.message in {"USERNAME_NOT_OCCUPIED", "USERNAME_INVALID"}:
+                    raise CommandRuntimeError("by_peer_mismatch") from None
+                raise
+            return await function(dialog)
 
         return await self._run_read(call, passthrough=(RPCError,))
 

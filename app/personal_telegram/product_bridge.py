@@ -35,6 +35,16 @@ from app.application.personal_telegram_transport import PersonalTelegramTranspor
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.core.mcp_security import Principal
 from app.infrastructure.database import database_runtime_lifespan
+from app.personal_telegram.by_bridge import ByBridge
+from app.personal_telegram.by_contract import (
+    BY_BRIDGE_PATH,
+    BY_INPUTS,
+    DIRECTION,
+    ByRead,
+    ByResult,
+    BySend,
+)
+from app.personal_telegram.by_telegram import TelegramBy
 from app.personal_telegram.cloud_worker import RuCloudWorker, TelethonRuntimeClient, WorkerExit
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_service import _result
@@ -46,7 +56,12 @@ from app.personal_telegram.command_store import (
 )
 from app.personal_telegram.rx_bridge import RxBridge, safe_code
 from app.personal_telegram.rx_contract import RX_BRIDGE_PATH, RX_INPUTS, valid_work_file_host
-from app.personal_telegram.rx_operations import RxOperations, RxTokens, WorkFileOriginError
+from app.personal_telegram.rx_operations import (
+    DialogJournalScope,
+    RxOperations,
+    RxTokens,
+    WorkFileOriginError,
+)
 from app.personal_telegram.rx_telegram import TelegramRx
 from app.personal_telegram.s2_session_vault import require_s2_mount
 from app.personal_telegram.s3_stage import (
@@ -97,6 +112,8 @@ class ProductSettings(S3StageSettings):
     rx_file_host: str = ""
     rx_operator_url: str = ""
     rx_operator_token: SecretStr = SecretStr("")
+    by_peer_id: int | None = Field(default=None, gt=0, lt=2**63)
+    by_username: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
 
     @property
     def rx_file_hosts(self) -> tuple[str, ...]:
@@ -115,6 +132,11 @@ class ProductSettings(S3StageSettings):
             raise ValueError("An exact Gate M product binding and approval are required")
         if not all(valid_work_file_host(host) for host in self.rx_file_hosts):
             raise ValueError("RX file hosts must be exact, supported hostnames")
+        if (self.by_peer_id is None) != (self.by_username is None) or (
+            self.by_peer_id is not None
+            and self.by_peer_id in {self.expected_provider_owner, self.rx_bot_id}
+        ):
+            raise ValueError("BY requires an exact, separate human Telegram account")
         token = self.rx_operator_token.get_secret_value()
         if self.rx_operator_url or token:
             url = urlsplit(self.rx_operator_url)
@@ -458,8 +480,9 @@ async def bridge(request: Request) -> dict[str, Any]:
         return {"error": "personal_worker_unavailable"}
 
 
+@router.post(BY_BRIDGE_PATH, include_in_schema=False)
 @router.post(RX_BRIDGE_PATH, include_in_schema=False)
-async def rx_bridge(request: Request) -> dict[str, Any]:
+async def dialog_bridge(request: Request) -> dict[str, Any]:
     state = getattr(request.app.state, "personal_product", None)
     if not isinstance(state, ProductRuntime):
         raise HTTPException(404)
@@ -471,10 +494,11 @@ async def rx_bridge(request: Request) -> dict[str, Any]:
         raise HTTPException(403)
     payload = await read_mcp_payload(request, limit=72 * 1024)
     name = payload.get("tool")
-    if not isinstance(name, str) or name not in RX_INPUTS or set(payload) != {"tool", "arguments"}:
+    models = BY_INPUTS if request.url.path == BY_BRIDGE_PATH else RX_INPUTS
+    if not isinstance(name, str) or name not in models or set(payload) != {"tool", "arguments"}:
         raise HTTPException(422)
     try:
-        query = RX_INPUTS[name].model_validate(payload["arguments"])
+        query = models[name].model_validate(payload["arguments"])
     except ValidationError:
         raise HTTPException(422) from None
     try:
@@ -493,13 +517,32 @@ async def rx_bridge(request: Request) -> dict[str, Any]:
             journal.for_client(principal)
             namespace = journal.store._principal(principal, PRODUCT_OWNER_SCOPE)
             await journal.check_binding()
+            worker = journal._read_worker(config, state.environment)
+            if isinstance(query, (BySend, ByRead, ByResult)):
+                peer_id, username = config.by_peer_id, config.by_username
+                if peer_id is None or username is None:
+                    raise CommandRuntimeError("by_peer_not_configured")
+                tokens = RxTokens(
+                    base64.urlsafe_b64decode(config.key("by-tickets")), peer_id, namespace,
+                )
+                dialog = DialogJournalScope(
+                    "by_owner_text", f"user:{peer_id}", "by_", {DIRECTION: 1},
+                )
+                operations = RxOperations(
+                    journal.store, tokens, config.key("by-random"), namespace, dialog,
+                )
+
+                async def with_by[T](action: Callable[[TelegramBy], Awaitable[T]]) -> T:
+                    assert peer_id is not None and username is not None
+                    return await worker.by_once(action, peer_id=peer_id, username=username)
+
+                return await ByBridge(peer_id, operations, with_by).call(query)
             if config.rx_bot_id is None:
                 raise CommandRuntimeError("rx_peer_not_configured")
             tokens = RxTokens(
                 base64.urlsafe_b64decode(config.key("rx-tickets")), config.rx_bot_id, namespace,
             )
             operations = RxOperations(journal.store, tokens, config.key("rx-random"), namespace)
-            worker = journal._read_worker(config, state.environment)
 
             async def with_telegram[T](action: Callable[[TelegramRx], Awaitable[T]]) -> T:
                 assert config.rx_bot_id is not None

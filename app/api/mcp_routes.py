@@ -40,7 +40,7 @@ from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.personal_product_mcp import (
     PRODUCT_SCOPES,
     RX_MEDIA_UI_URI,
-    rx_product_call,
+    dialog_product_call,
     SAVED_MEDIA_CHUNK_TOOL,
     SAVED_MEDIA_PATH,
     SAVED_MEDIA_UI_URI,
@@ -53,6 +53,7 @@ from app.api.personal_product_mcp import (
     saved_media_ui,
 )
 from app.personal_telegram.rx_contract import RX_INPUTS
+from app.personal_telegram.by_contract import BY_INPUTS
 from app.api.personal_command_mcp import (
     PERSONAL_COMMAND_SCOPES,
     personal_command_call,
@@ -330,8 +331,8 @@ async def mcp_endpoint(
         arguments = params.get("arguments", {})
         if tool_name == SAVED_MEDIA_CHUNK_TOOL:
             return await saved_media_chunk_call(settings, request_id, arguments, authorization)
-        if isinstance(tool_name, str) and tool_name in RX_INPUTS:
-            return await rx_product_call(settings, request_id, tool_name, arguments, authorization)
+        if isinstance(tool_name, str) and (tool_name in RX_INPUTS or tool_name in BY_INPUTS):
+            return await dialog_product_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PRODUCT_SCOPES:
             return await product_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PERSONAL_COMMAND_SCOPES:

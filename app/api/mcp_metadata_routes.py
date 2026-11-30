@@ -12,6 +12,7 @@ from app.api.communication_feed_mcp import (
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.mcp_watch_voice_work import TOOL_NAME as WATCH_WORK_TOOL_NAME, work_submit_available
 from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
+from app.personal_telegram.by_contract import BY_INPUTS
 from app.personal_telegram.rx_contract import RX_CHUNK, RX_INPUTS
 from app.api.personal_product_mcp import (
     PRODUCT_OWNER_SCOPE,
@@ -206,7 +207,10 @@ def _personal_commands(settings: Settings) -> JsonObject:
     if product_available(settings):
         return {
             "enabled": True,
-            "tools": [*PRODUCT_SCOPES, *(name for name in RX_INPUTS if name != RX_CHUNK)],
+            "tools": [
+                *PRODUCT_SCOPES, *(name for name in RX_INPUTS if name != RX_CHUNK),
+                *(BY_INPUTS if settings.gate_personal_by_tools_enabled else ()),
+            ],
             "runtime_connected": None,
             "execute_semantics": "durable_queue_with_automatic_worker",
         }
