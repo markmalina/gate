@@ -38,6 +38,7 @@ from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.personal_product_mcp import (
+    OWNER_MEDIA_UI_URI,
     PRODUCT_SCOPES,
     RX_MEDIA_UI_URI,
     dialog_product_call,
@@ -55,6 +56,7 @@ from app.api.personal_product_mcp import (
 from app.personal_telegram.rx_contract import RX_INPUTS
 from app.personal_telegram.by_contract import BY_INPUTS
 from app.personal_telegram.group_contract import GROUP_INPUTS
+from app.personal_telegram.owner_media_contract import OWNER_MEDIA_INPUTS
 from app.api.personal_command_mcp import (
     PERSONAL_COMMAND_SCOPES,
     personal_command_call,
@@ -313,16 +315,24 @@ async def mcp_endpoint(
             },
         )
     if method == "resources/list" and product_available(settings):
-        return _jsonrpc_result(request_id=request_id, result={"resources": [saved_media_ui(), saved_media_ui(rx=True)]})
+        resources = [saved_media_ui(), saved_media_ui(rx=True)]
+        if settings.gate_personal_owner_media_tools_enabled:
+            resources.append(saved_media_ui(owner=True))
+        return _jsonrpc_result(request_id=request_id, result={"resources": resources})
     if method == "resources/read" and product_available(settings):
         params = payload.get("params")
-        if not isinstance(params, dict) or params.get("uri") not in (SAVED_MEDIA_UI_URI, RX_MEDIA_UI_URI):
+        uris = [SAVED_MEDIA_UI_URI, RX_MEDIA_UI_URI]
+        if settings.gate_personal_owner_media_tools_enabled:
+            uris.append(OWNER_MEDIA_UI_URI)
+        if not isinstance(params, dict) or params.get("uri") not in uris:
             return _jsonrpc_error(request_id=request_id, code=-32002, message="Resource not found")
         rx = params.get("uri") == RX_MEDIA_UI_URI
-        resource = saved_media_ui(rx=rx)
+        owner = params.get("uri") == OWNER_MEDIA_UI_URI
+        resource = saved_media_ui(rx=rx, owner=owner)
         del resource["name"]
         return _jsonrpc_result(
-            request_id=request_id, result={"contents": [{**resource, "text": saved_media_html(rx=rx)}]}
+            request_id=request_id,
+            result={"contents": [{**resource, "text": saved_media_html(rx=rx, owner=owner)}]},
         )
     if method == "tools/call":
         params = payload.get("params")
@@ -334,6 +344,7 @@ async def mcp_endpoint(
             return await saved_media_chunk_call(settings, request_id, arguments, authorization)
         if isinstance(tool_name, str) and (
             tool_name in RX_INPUTS or tool_name in BY_INPUTS or tool_name in GROUP_INPUTS
+            or tool_name in OWNER_MEDIA_INPUTS
         ):
             return await dialog_product_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PRODUCT_SCOPES:

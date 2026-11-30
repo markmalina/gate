@@ -26,7 +26,13 @@ from app.personal_telegram.command_store import (
     SqlCommandStore,
     _utc,
 )
-from app.personal_telegram.rx_contract import MAX_UPLOAD, RX, RxSend, valid_work_file_host
+from app.personal_telegram.rx_contract import (
+    MAX_UPLOAD,
+    RX,
+    MediaSend,
+    RxSend,
+    valid_work_file_host,
+)
 from app.personal_telegram.rx_telegram import Upload
 
 _CAPABILITY = "rx_acceptance"
@@ -87,7 +93,7 @@ class RxTokens:
             raise CommandRuntimeError("rx_reference_invalid_or_expired") from None
 
 
-async def download_work_files(query: RxSend, admitted_hosts: tuple[str, ...]) -> list[Upload]:
+async def download_work_files(query: MediaSend, admitted_hosts: tuple[str, ...]) -> list[Upload]:
     if not query.files:
         return []
     for item in query.files:

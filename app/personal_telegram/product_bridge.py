@@ -35,7 +35,7 @@ from app.application.personal_telegram_transport import PersonalTelegramTranspor
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.core.mcp_security import Principal
 from app.infrastructure.database import database_runtime_lifespan
-from app.personal_telegram.by_bridge import ByBridge, GroupBridge
+from app.personal_telegram.by_bridge import ByBridge, ByCall, GroupBridge
 from app.personal_telegram.by_contract import (
     BY_BRIDGE_PATH,
     BY_INPUTS,
@@ -55,6 +55,12 @@ from app.personal_telegram.command_store import (
     _utc,
 )
 from app.personal_telegram.group_contract import GROUP_BRIDGE_PATH, GROUP_DIRECTION, GROUP_INPUTS
+from app.personal_telegram.owner_media_bridge import OwnerMediaBridge
+from app.personal_telegram.owner_media_contract import (
+    OWNER_MEDIA_INPUTS,
+    OWNER_MEDIA_PATH,
+    OwnerMediaTarget,
+)
 from app.personal_telegram.rx_bridge import RxBridge, safe_code
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
@@ -489,6 +495,7 @@ async def bridge(request: Request) -> dict[str, Any]:
         return {"error": "personal_worker_unavailable"}
 
 
+@router.post(OWNER_MEDIA_PATH, include_in_schema=False)
 @router.post(GROUP_BRIDGE_PATH, include_in_schema=False)
 @router.post(BY_BRIDGE_PATH, include_in_schema=False)
 @router.post(RX_BRIDGE_PATH, include_in_schema=False)
@@ -507,6 +514,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
     is_group = request.url.path == GROUP_BRIDGE_PATH
     catalogs: dict[str, Mapping[str, type[RxInput]]] = {
         BY_BRIDGE_PATH: BY_INPUTS, GROUP_BRIDGE_PATH: GROUP_INPUTS, RX_BRIDGE_PATH: RX_INPUTS,
+        OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
     }
     models = catalogs[request.url.path]
     if not isinstance(name, str) or name not in models or set(payload) != {"tool", "arguments"}:
@@ -532,6 +540,8 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
             namespace = journal.store._principal(principal, PRODUCT_OWNER_SCOPE)
             await journal.check_binding()
             worker = journal._read_worker(config, state.environment)
+            if isinstance(query, OwnerMediaTarget):
+                return await owner_media_call(config, journal, worker, namespace, name, query)
             if isinstance(query, (BySend, ByRead, ByResult)):
                 if is_group:
                     group_id, by_id = config.group_peer_id, config.by_peer_id
@@ -595,3 +605,35 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
         return {"error": safe_code(exc)}
     except (OSError, SQLAlchemyError, TimeoutError, RPCError, ValueError):
         return {"error": "rx_worker_unavailable"}
+
+
+async def owner_media_call(
+    config: ProductSettings, journal: ProductJournal, worker: RuCloudWorker, namespace: str,
+    name: str, query: OwnerMediaTarget,
+) -> dict[str, Any]:
+    by_id = config.by_peer_id
+    if by_id is None:
+        raise CommandRuntimeError("by_peer_not_configured")
+    is_group = query.peer_id < 0
+    peer_id = config.group_peer_id if is_group else by_id
+    if peer_id is None or query.peer_id != peer_id:
+        raise CommandRuntimeError("owner_media_peer_mismatch")
+
+    async def with_dialog[T](action: Callable[[OwnerTelegramDialog], Awaitable[T]]) -> T:
+        assert peer_id is not None and by_id is not None
+        if is_group:
+            return await worker.group_once(action, peer_id=peer_id, by_id=by_id)
+        if config.by_username is None:
+            raise CommandRuntimeError("by_peer_not_configured")
+        return await worker.by_once(action, peer_id=by_id, username=config.by_username)
+
+    wrapper: ByCall = with_dialog
+    tokens = RxTokens(base64.urlsafe_b64decode(config.key("media-tickets")), peer_id, namespace)
+    kind = "chat" if is_group else "user"
+    direction = "ru_to_group_media" if is_group else "ru_to_by_media"
+    dialog = DialogJournalScope(
+        "owner_dialog_media", f"{kind}:{peer_id}", "media_", {direction: 30},
+    )
+    operations = RxOperations(journal.store, tokens, config.key("media-random"), namespace, dialog)
+    bridge = OwnerMediaBridge(peer_id, operations, wrapper, config.rx_file_hosts)
+    return await bridge.call(name, query)

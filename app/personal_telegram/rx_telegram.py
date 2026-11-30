@@ -38,6 +38,12 @@ class Upload:
         }
 
 
+class MediaDeliveryUnknown(CommandRuntimeError):
+    def __init__(self, acknowledged_ids: list[int]):
+        super().__init__("rx_delivery_unknown")
+        self.acknowledged_ids = acknowledged_ids
+
+
 _ENTITY_NAMES = {
     "bold": "MessageEntityBold",
     "italic": "MessageEntityItalic",
@@ -396,8 +402,9 @@ class TelegramRx:
         if ref.get("purpose") != "attachment" or ref.get("message_id") != query.message_id:
             raise CommandRuntimeError("rx_attachment_invalid")
         msg = await self.get(query.message_id)
-        if getattr(msg, "noforwards", False) or getattr(
-            getattr(msg, "media", None), "ttl_seconds", None
+        if (
+            getattr(msg, "noforwards", False) or getattr(msg, "ttl_period", None)
+            or getattr(getattr(msg, "media", None), "ttl_seconds", None)
         ):
             raise CommandRuntimeError("rx_attachment_protected")
         attach = _file(msg)
@@ -416,6 +423,8 @@ class TelegramRx:
         if not attach or attach[1]["size"] != ref.get("size"):
             raise CommandRuntimeError("rx_attachment_unavailable")
         _, metadata, location = attach
+        if "media_id" in ref and location.id != ref["media_id"]:
+            raise CommandRuntimeError("rx_attachment_unavailable")
         size = metadata["size"]
         if not 0 < size <= MAX_MEDIA:
             raise CommandRuntimeError("rx_attachment_size_limit")
@@ -560,12 +569,15 @@ class TelegramRx:
             )
         result = await self.client(request)
         ids = [_confirmed_message_id(result, i) for i in random_ids]
-        if any(i is None for i in ids):
-            raise CommandRuntimeError("rx_delivery_unknown")
         confirmed = [i for i in ids if i is not None]
-        verified = [await self.get(message_id) for message_id in confirmed]
+        if len(confirmed) != len(ids):
+            raise MediaDeliveryUnknown(confirmed)
+        try:
+            verified = [await self.get(message_id) for message_id in confirmed]
+        except (CommandRuntimeError, OSError, TimeoutError) as error:
+            raise MediaDeliveryUnknown(confirmed) from error
         if not all(m.out for m in verified):
-            raise CommandRuntimeError("rx_delivery_unknown")
+            raise MediaDeliveryUnknown(confirmed)
         return confirmed, {}
 
     async def upload(self, kind: str, duration: int, width: int, height: int, file: Upload) -> Any:
