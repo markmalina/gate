@@ -60,8 +60,8 @@ jobs:
           node-version: 24.19.0
           check-latest: false
           package-manager-cache: false
-      - name: Check Gate-local Ops executor offline
-        run: node --test tests/ops/*.test.mjs
+      - name: Check Gate JavaScript offline
+        run: node --test tests/ops/*.test.mjs tests/saved_media_viewer.test.mjs
       - name: Scan tracked runtime tree for sensitive literals
         run: python scripts/repository_sensitive_data_guard.py
       - name: Install dependencies

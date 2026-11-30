@@ -39,7 +39,7 @@ from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.personal_event_mcp import EVENT_METHODS, event_mcp_call, events_available
 from app.api.personal_product_mcp import (
-    OWNER_MEDIA_UI_LEGACY_URI,
+    OWNER_MEDIA_UI_LEGACY_URIS,
     OWNER_MEDIA_UI_URI,
     PRODUCT_SCOPES,
     RX_MEDIA_UI_URI,
@@ -334,20 +334,25 @@ async def mcp_endpoint(
     if method == "resources/read" and product_available(settings):
         params = payload.get("params")
         uris = [SAVED_MEDIA_UI_URI, RX_MEDIA_UI_URI]
+        owner_uris = (OWNER_MEDIA_UI_URI, *OWNER_MEDIA_UI_LEGACY_URIS)
         if settings.gate_personal_owner_media_tools_enabled:
-            uris.extend((OWNER_MEDIA_UI_URI, OWNER_MEDIA_UI_LEGACY_URI))
+            uris.extend(owner_uris)
         uri = params.get("uri") if isinstance(params, dict) else None
         if uri not in uris:
             return _jsonrpc_error(request_id=request_id, code=-32002, message="Resource not found")
         rx = uri == RX_MEDIA_UI_URI
-        owner = uri in (OWNER_MEDIA_UI_URI, OWNER_MEDIA_UI_LEGACY_URI)
+        owner = uri in owner_uris
         resource = saved_media_ui(rx=rx, owner=owner)
-        if uri == OWNER_MEDIA_UI_LEGACY_URI:
-            resource["uri"] = uri
-        del resource["name"]
+        content: dict[str, Any] = {
+            "uri": uri, "mimeType": resource["mimeType"], "text": saved_media_html(rx=rx, owner=owner),
+        }
+        if owner:
+            content["_meta"] = {"openai/widgetCSP": {"redirect_domains": [
+                "https://chatgpt.com", "https://files.oaiusercontent.com",
+            ]}}
         return _jsonrpc_result(
             request_id=request_id,
-            result={"contents": [{**resource, "text": saved_media_html(rx=rx, owner=owner)}]},
+            result={"contents": [content]},
         )
     if method == "tools/call":
         params = payload.get("params")
