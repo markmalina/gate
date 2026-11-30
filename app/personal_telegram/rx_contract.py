@@ -107,6 +107,8 @@ class RxItem(RxInput):
     kind: Literal["photo", "video", "audio", "document"]
     caption: str = Field(default="", max_length=1024)
     duration: int = Field(default=0, ge=0, le=86400)
+    width: int = Field(default=0, ge=0, le=16384, exclude_if=lambda value: value == 0)
+    height: int = Field(default=0, ge=0, le=16384, exclude_if=lambda value: value == 0)
 
 
 class RxPayload(RxInput):
