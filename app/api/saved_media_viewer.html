@@ -34,6 +34,17 @@
   let objectUrl;
   let loaded;
   let host = {};
+  const loadErrors = new Map([
+    ["tool_timeout", "ChatGPT не ответил на запрос оригинала за 20 секунд."],
+    ["tool_failed", "ChatGPT отклонил запрос оригинала."],
+    ["missing_block_data", "Ответ ChatGPT не содержит байтов оригинала."],
+    ["invalid_block", "Полученные байты оригинала не прошли проверку."],
+    ["rx_worker_unavailable", "Gate не смог связаться с RU-исполнителем."],
+    ["session_owner_unavailable", "Сеанс Telegram RU занят. Можно повторить позже."],
+    ["rx_attachment_unavailable", "Gate не получил оригинал из Telegram."],
+    ["rx_attachment_protected", "Telegram ограничивает доступ к этому вложению."],
+    ["owner_attachment_protected", "Telegram ограничивает доступ к этому вложению."],
+  ]);
 
   function notify(method, params) {
     parent.postMessage({jsonrpc: "2.0", method, params}, "*");
@@ -90,6 +101,17 @@
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(blob);
     });
+  }
+
+  async function displayHash(blob) {
+    const hashing = globalThis.crypto?.subtle;
+    if (!hashing) return null;
+    try {
+      const digest = await hashing.digest("SHA-256", await blob.arrayBuffer());
+      return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+    } catch {
+      return null;
+    }
   }
 
   function downloadMode() {
@@ -208,30 +230,39 @@
         if (block?.structuredContent?.offset !== offset || block.structuredContent.size !== file.size) {
           throw new Error("invalid_block");
         }
-        const bytes = Uint8Array.from(atob(block._meta.base64), (c) => c.charCodeAt(0));
+        const encoded = block._meta?.base64;
+        if (typeof encoded !== "string") throw new Error("missing_block_data");
+        let bytes;
+        try {
+          bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+        } catch {
+          throw new Error("invalid_block");
+        }
         if (bytes.length !== length) throw new Error("invalid_block");
         parts.push(bytes);
       }
       if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = undefined;
       const blob = new Blob(parts, {type: file.mime_type});
       loaded = {file, blob};
-      objectUrl = URL.createObjectURL(blob);
       if (rxMode && !/^(audio|video)\//.test(file.mime_type)) {
         if (/^image\/(png|jpeg|gif|webp)$/.test(file.mime_type)) {
           const image = document.createElement("img");
           image.alt = file.filename;
           image.style.maxWidth = "100%";
+          objectUrl = URL.createObjectURL(blob);
           image.src = objectUrl;
           player.replaceChildren(image);
         }
         const mode = showDownload();
-        const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
-        const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+        const hash = await displayHash(blob);
+        const fingerprint = hash ? `SHA-256 ${hash}` : "SHA-256 недоступен в этом клиенте";
         const unavailable = ownerMode && !mode ? " · Скачивание из карточки здесь недоступно." : "";
-        status.textContent = `${file.filename} · SHA-256 ${hash}${unavailable}`;
+        status.textContent = `${file.filename} · ${fingerprint}${unavailable}`;
         open.hidden = true;
         return;
       }
+      objectUrl = URL.createObjectURL(blob);
       const element = document.createElement(file.mime_type.startsWith("audio/") ? "audio" : "video");
       element.controls = true;
       element.playsInline = true;
@@ -256,9 +287,10 @@
       status.textContent = "";
       open.hidden = true;
     } catch (error) {
-      status.textContent = ["saved_media_reference_expired", "rx_reference_invalid_or_expired"].includes(error.message)
-        ? rxMode ? "Ссылка истекла. Открой сообщение RX снова." : "Ссылка истекла. Запроси запись в «Избранном» снова."
-        : "Не удалось загрузить оригинал. Можно повторить.";
+      const code = error?.message;
+      status.textContent = ["saved_media_reference_expired", "rx_reference_invalid_or_expired"].includes(code)
+        ? "Ссылка истекла. Запроси новую карточку этого вложения."
+        : loadErrors.get(code) ?? "Карточка не смогла открыть оригинал. Можно повторить.";
     } finally {
       open.disabled = false;
     }
