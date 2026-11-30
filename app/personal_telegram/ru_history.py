@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from math import ceil
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AliasChoices, AwareDatetime, Field, model_validator
 
@@ -24,6 +25,7 @@ from app.personal_telegram.saved_messages_read import is_owned_saved_message
 
 HISTORY_TOOL = "gate_personal_ru_messages"
 HISTORY_PATH = "/gate-m/personal/ru-messages"
+INBOX_TOOL = "gate_personal_ru_inbox"
 _SCAN_PAGE = 50
 _SCAN_LIMIT = 400
 _MAX_ID = 2**31 - 2
@@ -36,6 +38,15 @@ MessageKind = Literal[
 ]
 Author = Literal["ru", "by", "bot", "channel", "anonymous", "other"]
 _COVERAGE = Literal["complete", "more", "scan_limit"]
+_INBOX_COVERAGE = Literal["complete", "more", "scan_limit", "count_limit", "access_limited"]
+_ACCESS_ERRORS = {
+    "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID",
+    "USER_ID_INVALID", "CHAT_ADMIN_REQUIRED", "USER_NOT_PARTICIPANT",
+}
+_SOURCE_ERRORS = {
+    "group_membership_unavailable", "group_membership_changed", "group_peer_migrated",
+    "history_reselect_dialog",
+}
 _FILTERS = (
     "from_at", "until", "text", "author", "author_ref", "direction", "kind", "topic",
     "order", "count",
@@ -82,6 +93,48 @@ class HistoryQuery(RxInput):
         return self.model_dump(mode="json", include=set(_FILTERS))
 
 
+class InboxQuery(RxInput):
+    peer_ref: str | None = Field(default=None, min_length=1, max_length=1600)
+    peer_refs: list[str] | None = Field(default=None, min_length=2, max_length=_MAX_PEERS)
+    cursor: str | None = Field(default=None, min_length=1, max_length=18000)
+    after_message_ref: str | None = Field(default=None, min_length=1, max_length=3200)
+    from_at: AwareDatetime | None = Field(
+        default=None, validation_alias=AliasChoices("from", "from_at")
+    )
+    until: AwareDatetime | None = None
+    timezone: str = Field(default="Europe/Moscow", min_length=1, max_length=64)
+    count: int = Field(default=100, ge=1, le=200)
+    page_size: int = Field(default=10, ge=1, le=20)
+
+    @model_validator(mode="after")
+    def validate_window(self) -> InboxQuery:
+        if sum(x is not None for x in (self.peer_ref, self.peer_refs, self.cursor)) != 1:
+            raise ValueError("Select exact dialogs or continue an inbox cursor")
+        if self.cursor is not None and self.model_fields_set - {"cursor", "page_size"}:
+            raise ValueError("Continue without changing the selection or period")
+        if self.after_message_ref is not None and self.from_at is not None:
+            raise ValueError("Specify a time or a message for the lower boundary")
+        try:
+            ZoneInfo(self.timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("Unknown timezone") from exc
+        return self
+
+    def history_query(self, now: datetime) -> HistoryQuery:
+        if self.cursor is not None:
+            return HistoryQuery.model_validate(self.model_dump(
+                include={"cursor", "page_size"}, exclude_unset=True,
+            ))
+        local = now.astimezone(ZoneInfo(self.timezone))
+        start = self.from_at
+        if start is None and self.after_message_ref is None:
+            start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        return HistoryQuery.model_validate({
+            **self.model_dump(include={"peer_ref", "peer_refs", "count", "page_size"}),
+            "from_at": start, "until": min(self.until or now, now), "direction": "incoming",
+        })
+
+
 class HistoryItem(RxInput):
     message_ref: str
     message_id: int = Field(gt=0, le=_MAX_ID)
@@ -111,6 +164,33 @@ class HistoryPage(RxInput):
     scanned: int = Field(ge=0, le=_SCAN_LIMIT)
     history_rpc_count: int = Field(ge=0, le=4 * _MAX_PEERS)
     applied: dict[str, Any]
+
+
+class InboxSource(RxInput):
+    chat: CatalogEntry
+    peer_ref: str = Field(min_length=1, max_length=1600)
+    coverage: Literal["complete", "partial", "no_access"]
+    reason: str | None = None
+
+
+class InboxItem(HistoryItem):
+    peer_ref: str = Field(min_length=1, max_length=1600)
+
+
+class InboxPage(RxInput):
+    state: Literal["ok", "empty", "partial", "no_access"]
+    items: list[InboxItem] = Field(max_length=20)
+    sources: list[InboxSource] = Field(min_length=1, max_length=_MAX_PEERS)
+    next_cursor: str | None = Field(max_length=18000)
+    coverage: _INBOX_COVERAGE
+    from_at: AwareDatetime
+    until: AwareDatetime
+    timezone: str
+    snapshot_at: AwareDatetime
+    after_message_ref: str | None = None
+    matched: int = Field(ge=0, le=200)
+    scanned: int = Field(ge=0, le=_SCAN_LIMIT)
+    history_rpc_count: int = Field(ge=0, le=4 * _MAX_PEERS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +245,23 @@ def _ref(tokens: RxTokens, target: HistoryTarget, message_id: int) -> str:
     return tokens.encode({
         "purpose": "ru-history-message-v1", "target": target.dump(), "id": message_id,
     })
+
+
+def _is_access_error(error: Any) -> bool:
+    from telethon.errors import (  # type: ignore[import-untyped]
+        ChannelInvalidError,
+        ChannelPrivateError,
+        ChatAdminRequiredError,
+        ChatIdInvalidError,
+        PeerIdInvalidError,
+        UserIdInvalidError,
+        UserNotParticipantError,
+    )
+
+    return isinstance(error, (
+        ChannelInvalidError, ChannelPrivateError, ChatAdminRequiredError, ChatIdInvalidError,
+        PeerIdInvalidError, UserIdInvalidError, UserNotParticipantError,
+    )) or error.message in _ACCESS_ERRORS
 
 
 async def _resolve(
@@ -410,13 +507,48 @@ class HistoryStream:
             self.position.exhausted = True
 
 
+type MessageOrder = tuple[datetime, int, int]
+
+
+@dataclass(slots=True)
+class InboxScan:
+    snapshot_at: datetime
+    timezone: str
+    after_ref: str | None
+    after: MessageOrder | None = None
+    sources: list[InboxSource] | None = None
+    coverage: _INBOX_COVERAGE = "complete"
+    matched: int = 0
+    item_refs: list[str] = field(default_factory=list)
+
+    def restore(self, data: dict[str, Any]) -> None:
+        self.snapshot_at = datetime.fromisoformat(data["at"])
+        self.timezone = data["timezone"]
+        self.after_ref = data["after_ref"]
+        after = data["after"]
+        if after is not None:
+            self.after = (datetime.fromisoformat(after[0]), after[1], after[2])
+        self.sources = [InboxSource.model_validate(source) for source in data["sources"]]
+
+    def dump(self) -> dict[str, Any]:
+        assert self.sources is not None
+        return {
+            "at": self.snapshot_at.isoformat(),
+            "timezone": self.timezone,
+            "after_ref": self.after_ref,
+            "after": [self.after[0].isoformat(), *self.after[1:]] if self.after else None,
+            "sources": [source.model_dump(mode="json") for source in self.sources],
+        }
+
+
 def _continuation(
-    tokens: RxTokens, query: HistoryQuery, now: int,
+    tokens: RxTokens, query: HistoryQuery, now: int, inbox: InboxScan | None,
 ) -> tuple[HistoryQuery, list[HistoryTarget], list[HistoryPosition], int, int, int]:
     assert query.cursor is not None
     try:
         data = tokens.decode(query.cursor)
-        if data["purpose"] != "ru-history-page-v1" or not 0 <= now - data["at"] <= _REFERENCE_TTL:
+        purpose = "ru-history-page-v1" if inbox is None else "ru-inbox-page-v1"
+        if data["purpose"] != purpose or not 0 <= now - data["at"] <= _REFERENCE_TTL:
             raise ValueError("Expired")
         targets = [HistoryTarget.load(x) for x in data["targets"]]
         positions = [HistoryPosition(*x) for x in data["positions"]]
@@ -426,6 +558,10 @@ def _continuation(
             **data["filter"], "peer_ref": "restored",
             "page_size": query.page_size if "page_size" in query.model_fields_set else data["size"],
         })
+        if inbox is not None:
+            inbox.restore(data["inbox"])
+            if inbox.sources is None or len(inbox.sources) != len(targets):
+                raise ValueError("Invalid inbox source count")
         return restored, targets, positions, data["scanned"], data["emitted"], data["at"]
     except (CommandRuntimeError, KeyError, TypeError, ValueError):
         raise CommandRuntimeError("history_cursor_invalid_or_expired") from None
@@ -472,8 +608,10 @@ async def _stream(
 
 async def _read_history(
     client: Any, requested: HistoryQuery, tokens: RxTokens, *,
-    owner_id: int, by_id: int | None, bot_id: int | None,
+    owner_id: int, by_id: int | None, bot_id: int | None, inbox: InboxScan | None = None,
 ) -> HistoryPage:
+    from telethon.errors import RPCError
+
     now, scanned, emitted, calls = int(datetime.now(UTC).timestamp()), 0, 0, 0
     query = requested
     positions: list[HistoryPosition] = []
@@ -487,12 +625,37 @@ async def _read_history(
             scanned=1, history_rpc_count=dialog.rpc_count + 1, applied={},
         )
     if query.cursor:
-        query, targets, positions, scanned, emitted, now = _continuation(tokens, query, now)
+        query, targets, positions, scanned, emitted, now = _continuation(tokens, query, now, inbox)
     else:
         refs = query.peer_refs or ([query.peer_ref] if query.peer_ref else [])
         targets = [target_from_peer_ref(ref, tokens) for ref in refs]
         if len({target.peer_id for target in targets}) != len(targets):
             raise CommandRuntimeError("history_duplicate_dialog")
+    sources = inbox.sources if inbox is not None else None
+    boundary_dialog = None
+    if inbox is not None and not requested.cursor:
+        sources = inbox.sources = [
+            InboxSource(chat=target.entry, peer_ref=ref, coverage="partial")
+            for target, ref in zip(targets, refs, strict=True)
+        ]
+        if inbox.after_ref is not None:
+            origin, message_id = target_from_message_ref(inbox.after_ref, tokens)
+            selected_target = next((t for t in targets if t.peer_id == origin.peer_id), None)
+            if selected_target is None:
+                raise CommandRuntimeError("inbox_boundary_outside_selection")
+            boundary_dialog = await _resolve(client, selected_target, owner_id, by_id, bot_id)
+            anchor = _project(
+                boundary_dialog, await exact_message(client, boundary_dialog, message_id), tokens,
+            )
+            assert anchor is not None
+            calls += boundary_dialog.rpc_count + 1
+            if (
+                anchor.direction != "incoming" or query.until is None
+                or anchor.sent_at >= query.until
+            ):
+                raise CommandRuntimeError("inbox_boundary_invalid")
+            inbox.after = (anchor.sent_at, selected_target.peer_id, message_id)
+            query = query.model_copy(update={"from_at": anchor.sent_at})
     author_id = None
     if query.author_ref is not None:
         try:
@@ -512,45 +675,73 @@ async def _read_history(
     # candidate of every active stream is known.
     budget = min(_SCAN_PAGE, _SCAN_LIMIT - scanned)
     for index, target in enumerate(targets):
-        if positions and index < len(positions) and positions[index].exhausted:
+        if index < len(positions) and positions[index].exhausted:
             continue
-        dialog = await _resolve(client, target, owner_id, by_id, bot_id)
-        calls += dialog.rpc_count
-        if query.text is not None and (not dialog.share_text or dialog.restricted):
-            raise CommandRuntimeError("history_search_requires_control_dialog")
-        if index == len(positions):
-            top, _ = await _history_rows(
-                client, dialog.peer, offset=0, limit=1, date=_telegram_date(query.until),
-            )
-            calls += 1
-            snapshot = top[0].id if top else 0
-            if not 0 <= snapshot <= _MAX_ID:
-                raise CommandRuntimeError("history_provider_response_invalid")
-            boundary = 0 if reverse else snapshot + 1
-            lower_date = _telegram_date(query.from_at)
-            if reverse and snapshot and lower_date is not None:
-                prior, _ = await _history_rows(
-                    client, dialog.peer, offset=0, limit=1, date=lower_date,
-                )
+        try:
+            if boundary_dialog is not None and target == boundary_dialog.target:
+                dialog = boundary_dialog
+            else:
+                # Control basic groups check membership before scanning any messages.
+                if (
+                    target.entry.kind == "group" and target.entry.label == CONTROL_GROUP_TITLE
+                    and by_id is not None
+                ):
+                    calls += 1
+                dialog = await _resolve(client, target, owner_id, by_id, bot_id)
+            if query.text is not None and (not dialog.share_text or dialog.restricted):
+                raise CommandRuntimeError("history_search_requires_control_dialog")
+            if index == len(positions):
                 calls += 1
-                boundary = prior[0].id if prior else 0
-            exhausted = not snapshot or (reverse and boundary >= snapshot)
-            positions.append(HistoryPosition(snapshot, boundary, exhausted))
-        position = positions[index]
-        if not position.exhausted and budget > 0:
-            streams.append(await _stream(
-                client, dialog, position, query=query, reverse=reverse, limit=budget,
-            ))
-            calls += 1
+                top, _ = await _history_rows(
+                    client, dialog.peer, offset=0, limit=1, date=_telegram_date(query.until),
+                )
+                snapshot = top[0].id if top else 0
+                if not 0 <= snapshot <= _MAX_ID:
+                    raise CommandRuntimeError("history_provider_response_invalid")
+                boundary = 0 if reverse else snapshot + 1
+                lower_date = _telegram_date(query.from_at)
+                if reverse and snapshot and lower_date is not None:
+                    calls += 1
+                    prior, _ = await _history_rows(
+                        client, dialog.peer, offset=0, limit=1, date=lower_date,
+                    )
+                    boundary = prior[0].id if prior else 0
+                exhausted = not snapshot or (reverse and boundary >= snapshot)
+                positions.append(HistoryPosition(snapshot, boundary, exhausted))
+            position = positions[index]
+            if not position.exhausted and budget > 0:
+                calls += 1
+                streams.append(await _stream(
+                    client, dialog, position, query=query, reverse=reverse, limit=budget,
+                ))
+        except (RPCError, CommandRuntimeError) as error:
+            if sources is None:
+                raise
+            if isinstance(error, CommandRuntimeError) and str(error) in _SOURCE_ERRORS:
+                reason = str(error)
+            elif isinstance(error, RPCError) and _is_access_error(error):
+                reason = "history_dialog_unavailable"
+            else:
+                raise
+            sources[index].coverage = "no_access"
+            sources[index].reason = reason
+            if index == len(positions):
+                positions.append(HistoryPosition(0, 0, True))
+            else:
+                positions[index].exhausted = True
 
     items: list[HistoryItem] = []
+    source_refs = {
+        target.peer_id: source.peer_ref
+        for target, source in zip(targets, sources, strict=True)
+    } if sources is not None else {}
     cap = min(query.page_size, query.count - emitted)
     while scanned < _SCAN_LIMIT and budget > 0 and len(items) < cap:
         active = [stream for stream in streams if not stream.position.exhausted]
         if not active or any(stream.head() is None for stream in active):
             break
 
-        def key(stream: HistoryStream) -> tuple[datetime, int, int]:
+        def key(stream: HistoryStream) -> MessageOrder:
             row = stream.head()
             assert row is not None
             return row.date, stream.dialog.target.peer_id, row.id
@@ -570,18 +761,32 @@ async def _read_history(
         if (
             item is not None and _matches(item, query)
             and (author_id is None or _sender_id(selected.dialog, row, item.author) == author_id)
+            and (
+                inbox is None or inbox.after is None
+                or (item.sent_at, selected.dialog.target.peer_id, item.message_id) > inbox.after
+            )
         ):
             items.append(item)
+            if inbox is not None:
+                inbox.item_refs.append(source_refs[selected.dialog.target.peer_id])
 
     emitted += len(items)
     pending = emitted < query.count and any(not position.exhausted for position in positions)
     coverage: _COVERAGE = "complete"
     cursor = None
+    if inbox is not None and sources is not None:
+        inbox.matched = emitted
+        for source, position in zip(sources, positions, strict=True):
+            if source.coverage != "no_access":
+                source.coverage = "complete" if position.exhausted else "partial"
+        if any(not position.exhausted for position in positions) and not pending:
+            inbox.coverage = "count_limit"
     if pending:
         coverage = "scan_limit" if scanned >= _SCAN_LIMIT else "more"
         if coverage == "more":
-            cursor = tokens.encode({
-                "purpose": "ru-history-page-v1", "at": now,
+            data = {
+                "purpose": "ru-history-page-v1" if inbox is None else "ru-inbox-page-v1",
+                "at": now,
                 "targets": [target.dump() for target in targets],
                 "positions": [
                     [position.snapshot, position.boundary, position.exhausted]
@@ -589,7 +794,10 @@ async def _read_history(
                 ],
                 "scanned": scanned, "emitted": emitted, "size": query.page_size,
                 "filter": query.filters(),
-            })
+            }
+            if inbox is not None:
+                data["inbox"] = inbox.dump()
+            cursor = tokens.encode(data)
     state: Literal["ok", "empty", "partial"] = (
         "partial" if pending and len(items) < cap else "ok" if items else "empty"
     )
@@ -603,16 +811,60 @@ async def read_ru_history(
     client: Any, query: HistoryQuery, tokens: RxTokens, *, owner_id: int,
     by_id: int | None, bot_id: int | None,
 ) -> HistoryPage:
-    from telethon.errors import RPCError  # type: ignore[import-untyped]
+    from telethon.errors import RPCError
 
     try:
         return await _read_history(
             client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
         )
     except RPCError as error:
-        if error.message in {
-            "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID",
-            "USER_ID_INVALID", "CHAT_ADMIN_REQUIRED", "USER_NOT_PARTICIPANT",
-        }:
+        if _is_access_error(error):
             raise CommandRuntimeError("history_dialog_unavailable") from None
         raise
+
+
+async def read_ru_inbox(
+    client: Any, requested: InboxQuery, tokens: RxTokens, *, owner_id: int,
+    by_id: int | None, bot_id: int | None,
+) -> InboxPage:
+    from telethon.errors import RPCError
+
+    snapshot_at = datetime.now(UTC)
+    try:
+        query = requested.history_query(snapshot_at)
+    except ValueError:
+        raise CommandRuntimeError("inbox_period_invalid") from None
+    inbox = InboxScan(snapshot_at, requested.timezone, requested.after_message_ref)
+    try:
+        history = await _read_history(
+            client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id, inbox=inbox,
+        )
+    except RPCError as error:
+        if _is_access_error(error):
+            raise CommandRuntimeError("inbox_boundary_unavailable") from None
+        raise
+    assert inbox.sources is not None
+    coverage = inbox.coverage if history.coverage == "complete" else history.coverage
+    inaccessible = sum(source.coverage == "no_access" for source in inbox.sources)
+    if inaccessible and coverage == "complete":
+        coverage = "access_limited"
+    state: Literal["ok", "empty", "partial", "no_access"]
+    if inaccessible == len(inbox.sources):
+        state = "no_access"
+    elif coverage != "complete":
+        state = "partial"
+    else:
+        state = "ok" if inbox.matched else "empty"
+    return InboxPage(
+        state=state,
+        items=[
+            InboxItem.model_validate({**item.model_dump(), "peer_ref": ref})
+            for item, ref in zip(history.items, inbox.item_refs, strict=True)
+        ],
+        sources=inbox.sources,
+        next_cursor=history.next_cursor, coverage=coverage,
+        from_at=history.applied["from_at"], until=history.applied["until"],
+        timezone=inbox.timezone, snapshot_at=inbox.snapshot_at, after_message_ref=inbox.after_ref,
+        matched=inbox.matched, scanned=history.scanned,
+        history_rpc_count=history.history_rpc_count,
+    )

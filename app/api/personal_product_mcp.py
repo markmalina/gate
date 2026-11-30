@@ -47,7 +47,15 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_PREPARE,
     OWNER_MEDIA_RESULT,
 )
-from app.personal_telegram.ru_history import HISTORY_PATH, HISTORY_TOOL, HistoryPage, HistoryQuery
+from app.personal_telegram.ru_history import (
+    HISTORY_PATH,
+    HISTORY_TOOL,
+    INBOX_TOOL,
+    HistoryPage,
+    HistoryQuery,
+    InboxPage,
+    InboxQuery,
+)
 from app.personal_telegram.ru_text_contract import (
     TEXT_EXECUTE,
     TEXT_INPUTS,
@@ -271,6 +279,35 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "and authorized navigation links. Never marks messages read or sends."
             ),
             "inputSchema": HistoryQuery.model_json_schema(),
+            "outputSchema": {
+                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
+        output = InboxPage.model_json_schema()
+        definitions = output.pop("$defs")
+        tools.append({
+            "name": INBOX_TOOL,
+            "description": (
+                "Show what is new ('что нового?', 'что пришло с утра?') in personal Telegram RU. "
+                "Use the exact peer_ref for one selected dialog or peer_refs for two or three. "
+                "Ask which dialogs to check if there is no explicit or previously agreed choice. "
+                "Show each returned source, time and allowed text, caption or Telegram link. "
+                "State the actual period and source coverage, including unavailable sources. "
+                "Default period is from local midnight to the request time, Europe/Moscow "
+                "unless the owner names another IANA timezone. For a specific period, pass "
+                "offset-aware from and until timestamps. Output is newest first. "
+                "For 'покажи ещё', use only next_cursor from the last inbox page. "
+                "For 'что пришло после этого', pass the same selected dialogs with "
+                "after_message_ref of the chosen incoming item to open a fresh snapshot. "
+                "Report an empty inbox only when coverage is complete and state is empty. "
+                "This is a read-only query and does not mark messages read."
+            ),
+            "inputSchema": InboxQuery.model_json_schema(),
             "outputSchema": {
                 "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
             },
@@ -830,7 +867,7 @@ async def dialog_product_call(
     is_group = name in GROUP_INPUTS
     is_owner_media = name in OWNER_MEDIA_INPUTS
     is_catalog = name == DIALOGS_TOOL
-    is_history = name == HISTORY_TOOL
+    is_history = name in {HISTORY_TOOL, INBOX_TOOL}
     is_ru_text = name in TEXT_INPUTS
     if (
         not product_available(settings)
@@ -846,7 +883,8 @@ async def dialog_product_call(
     if is_catalog:
         models, path, receipt_prefix, dialog = {DIALOGS_TOOL: DialogQuery}, DIALOGS_PATH, "", "RU"
     elif is_history:
-        models, path, receipt_prefix, dialog = {HISTORY_TOOL: HistoryQuery}, HISTORY_PATH, "", "RU"
+        models = {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery}
+        path, receipt_prefix, dialog = HISTORY_PATH, "", "RU"
     elif is_ru_text:
         models, path, receipt_prefix, dialog = TEXT_INPUTS, TEXT_PATH, "ru_text_", "RU"
     elif is_owner_media:
@@ -924,6 +962,23 @@ async def dialog_product_call(
                     details={"sent": False, "retry_after": wait},
                 )
         if "error" not in payload:
+            if name == INBOX_TOOL:
+                try:
+                    inbox = InboxPage.model_validate(payload)
+                except ValidationError:
+                    return _failure(request_id, "inbox_response_invalid")
+                summary = {
+                    "ok": (
+                        f"Входящие RU — {len(inbox.items)}." if inbox.items
+                        else "Просмотр выбранного периода завершён."
+                    ),
+                    "empty": "Входящих в проверенном периоде нет.",
+                    "partial": (
+                        f"Просмотрена часть выбранной истории RU. Записей — {len(inbox.items)}."
+                    ),
+                    "no_access": "Нет доступа к выбранным диалогам RU.",
+                }
+                return tool_result(inbox.model_dump(mode="json"), summary[inbox.state], request_id)
             try:
                 history_page = HistoryPage.model_validate(payload)
             except ValidationError:

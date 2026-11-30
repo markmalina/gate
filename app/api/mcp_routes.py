@@ -57,7 +57,7 @@ from app.api.personal_product_mcp import (
 from app.personal_telegram.rx_contract import RX_INPUTS
 from app.personal_telegram.by_contract import BY_INPUTS
 from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
-from app.personal_telegram.ru_history import HISTORY_TOOL
+from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
 from app.personal_telegram.ru_text_contract import TEXT_INPUTS
 from app.personal_telegram.group_contract import GROUP_INPUTS
 from app.personal_telegram.owner_media_contract import OWNER_MEDIA_INPUTS
@@ -351,7 +351,8 @@ async def mcp_endpoint(
             return await saved_media_chunk_call(settings, request_id, arguments, authorization)
         if isinstance(tool_name, str) and (
             tool_name in RX_INPUTS or tool_name in BY_INPUTS or tool_name in GROUP_INPUTS
-            or tool_name in OWNER_MEDIA_INPUTS or tool_name in {DIALOGS_TOOL, HISTORY_TOOL}
+            or tool_name in OWNER_MEDIA_INPUTS
+            or tool_name in {DIALOGS_TOOL, HISTORY_TOOL, INBOX_TOOL}
             or tool_name in TEXT_INPUTS
         ):
             return await dialog_product_call(settings, request_id, tool_name, arguments, authorization)
