@@ -88,6 +88,7 @@ def supergroup(**kwargs):
 async def read(telegram, tool=MEMBERS_TOOL, **args):
     return await read_group_directory(
         telegram, tool, GroupLookup(**args), TOKENS, owner_id=RU, by_id=BY,
+        group_peer_id=-GROUP,
     )
 
 

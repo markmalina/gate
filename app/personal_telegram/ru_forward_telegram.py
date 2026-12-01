@@ -10,7 +10,6 @@ from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.ru_history import (
     HistoryTarget,
     ResolvedHistory,
-    _resolve,
     matches_message,
 )
 from app.personal_telegram.ru_text_telegram import TelegramRuText
@@ -51,9 +50,7 @@ class TelegramRuForward:
         from telethon import utils  # type: ignore[import-untyped]
         from telethon.tl import types  # type: ignore[import-untyped]
 
-        dialog = await _resolve(
-            self.client, target, self.telegram.owner_id, self.telegram.by_id, None,
-        )
+        dialog = await self.telegram.resolve_readback(target)
         if dialog.restricted:
             raise CommandRuntimeError("ru_forward_protected")
         if target.entry.kind in {"group", "supergroup", "channel"} and not dialog.rpc_count:
@@ -132,7 +129,5 @@ class TelegramRuForward:
     async def reconcile(
         self, target: HistoryTarget, candidates: list[tuple[int, str]],
     ) -> dict[int, datetime]:
-        dialog = await _resolve(
-            self.client, target, self.telegram.owner_id, self.telegram.by_id, None,
-        )
+        dialog = await self.telegram.resolve_readback(target)
         return await self.verify(dialog, candidates)

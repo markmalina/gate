@@ -760,6 +760,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 try:
                     page = await worker.read_dialogs_once(
                         query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+                        group_peer_id=config.group_peer_id,
                     )
                 except FloodWaitError as exc:
                     return {"error": "dialog_catalog_rate_limited", "retry_after": exc.seconds}
@@ -772,6 +773,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 try:
                     directory_page = await worker.read_group_directory_once(
                         name, query, tokens, by_id=config.by_peer_id,
+                        group_peer_id=config.group_peer_id,
                     )
                 except FloodWaitError as exc:
                     return {"error": "group_directory_rate_limited", "retry_after": exc.seconds}
@@ -797,6 +799,7 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                 try:
                     page_history = await worker.read_ru_history_once(
                         query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+                        group_peer_id=config.group_peer_id,
                     )
                 except FloodWaitError as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.seconds}
