@@ -14,6 +14,9 @@ class AccessScope:
     workspace_id: str
     account_ids: frozenset[UUID]
     project_ids: frozenset[UUID]
+    # Only an omitted OAuth claim can leave a dimension for workspace resolution.
+    account_ids_restricted: bool = True
+    project_ids_restricted: bool = True
 
     @property
     def is_explicit(self) -> bool:
