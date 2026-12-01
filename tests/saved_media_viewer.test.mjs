@@ -124,7 +124,7 @@ test("failed upload, refused URL, and failed link opening have distinct results"
   await save.click();
   assert.match(status.textContent, /не принял файл/);
   await save.click();
-  assert.match(status.textContent, /не выдал подходящую ссылку/);
+  assert.match(status.textContent, /домен временной ссылки не разрешён/);
   assert.equal(requests.filter(({ method }) => method === "ui/open-link").length, 0);
   downloadUrl = signedUrl;
   await save.click();
@@ -132,6 +132,39 @@ test("failed upload, refused URL, and failed link opening have distinct results"
   assert.equal(requests.at(-1).params.url, signedUrl);
   assert.match(status.textContent, /не открыл ссылку/);
   assert.equal(uploads, 2);
+});
+
+test("the card identifies download URL failures without exposing the URL or host error", async () => {
+  const signedMarker = "private-signature";
+  const cases = [
+    [async () => { throw new Error(signedMarker); }, /запрос временной ссылки завершился ошибкой/],
+    [() => null, /ответ без временной ссылки/],
+    [() => ({ downloadUrl: "" }), /ответ без временной ссылки/],
+    [() => ({ downloadUrl: 17 }), /ответ без временной ссылки/],
+    [() => ({ downloadUrl: signedMarker }), /временную ссылку в неверном формате/],
+  ];
+  for (const unsafeUrl of [
+    "http://files.oaiusercontent.com/file",
+    "https://files.oaiusercontent.com:8080/file",
+    "https://user@files.oaiusercontent.com/file",
+  ]) {
+    cases.push([() => ({ downloadUrl: `${unsafeUrl}?sig=${signedMarker}` }), /небезопасных параметров/]);
+  }
+  cases.push([
+    () => ({ downloadUrl: `https://files.oaiusercontent.com.invalid/file?sig=${signedMarker}` }),
+    /домен временной ссылки не разрешён/,
+  ]);
+  for (const [getFileDownloadUrl, expected] of cases) {
+    const { save, status, requests } = await card({
+      host: { openLinks: {} },
+      openai: { uploadFile: () => ({ fileId: "fixture-id" }), getFileDownloadUrl },
+    });
+    await save.click();
+    assert.match(status.textContent, expected);
+    assert.equal(status.textContent.includes(signedMarker), false);
+    assert.equal(save.textContent, "Подготовить скачивание");
+    assert.equal(requests.some(({ method }) => method === "ui/open-link"), false);
+  }
 });
 
 test("PDF remains downloadable when the client cannot hash or create a preview URL", async () => {

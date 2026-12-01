@@ -139,19 +139,45 @@
     const files = window.openai;
     if (!item.fileId) {
       status.textContent = "Передаю оригинал в ChatGPT…";
-      const original = new File([item.blob], item.file.filename, {type: item.file.mime_type});
-      const {fileId} = await files.uploadFile(original, {library: false});
-      if (typeof fileId !== "string" || !fileId) throw new Error("missing_file_id");
-      item.fileId = fileId;
+      try {
+        const original = new File([item.blob], item.file.filename, {type: item.file.mime_type});
+        const {fileId} = await files.uploadFile(original, {library: false});
+        if (typeof fileId !== "string" || !fileId) throw new Error("missing_file_id");
+        item.fileId = fileId;
+      } catch {
+        status.textContent = "ChatGPT не принял файл для скачивания. Можно повторить.";
+        return;
+      }
     }
     status.textContent = "Запрашиваю ссылку на оригинал…";
-    const {downloadUrl} = await files.getFileDownloadUrl({fileId: item.fileId});
-    const url = new URL(downloadUrl);
-    if (url.protocol !== "https:" || url.port || url.username || url.password
-        || !["chatgpt.com", "oaiusercontent.com"].some(
-          (domain) => url.hostname === domain || url.hostname.endsWith("." + domain),
-        )) {
-      throw new Error("invalid_download_url");
+    let response;
+    try {
+      response = await files.getFileDownloadUrl({fileId: item.fileId});
+    } catch {
+      status.textContent = "В ChatGPT запрос временной ссылки завершился ошибкой.";
+      return;
+    }
+    const downloadUrl = response?.downloadUrl;
+    if (typeof downloadUrl !== "string" || !downloadUrl) {
+      status.textContent = "ChatGPT вернул ответ без временной ссылки.";
+      return;
+    }
+    let url;
+    try {
+      url = new URL(downloadUrl);
+    } catch {
+      status.textContent = "ChatGPT вернул временную ссылку в неверном формате.";
+      return;
+    }
+    if (url.protocol !== "https:" || url.port || url.username || url.password) {
+      status.textContent = "Карточка отклонила временную ссылку из-за небезопасных параметров.";
+      return;
+    }
+    if (!["chatgpt.com", "oaiusercontent.com"].some(
+      (domain) => url.hostname === domain || url.hostname.endsWith("." + domain),
+    )) {
+      status.textContent = "Карточка отклонила ссылку: домен временной ссылки не разрешён.";
+      return;
     }
     // Keep the signed URL verbatim. Open it on a separate user click.
     item.downloadUrl = downloadUrl;
@@ -180,13 +206,7 @@
           if (result?.isError) throw new Error("link_denied");
           status.textContent = "Запрос на открытие файла передан в ChatGPT.";
         } else {
-          try {
-            await prepareChatGPTDownload(item);
-          } catch {
-            status.textContent = item.fileId
-              ? "ChatGPT не выдал подходящую ссылку на оригинал. Можно повторить."
-              : "ChatGPT не принял файл для скачивания. Можно повторить.";
-          }
+          await prepareChatGPTDownload(item);
         }
         return;
       }
