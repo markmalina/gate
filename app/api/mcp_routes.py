@@ -32,6 +32,7 @@ from app.api.mcp_agent_reads import (
     _alpha_verify_review_replay_tool_result,
 )
 from app.api.mcp_reply_context import (
+    RU_BUSINESS_CHAT_SELECTOR_PATTERN,
     _get_reply_context_tool_result,
     _format_reply_context_text,
 )
@@ -1321,6 +1322,8 @@ def _gate_get_reply_context_tool(settings: Settings) -> JsonObject:
             "dialog_events_cursor pages never grant a sendable snapshot; raw text continuation "
             "uses each event text_next_cursor. After projection catches up, perform a new "
             "no-cursor read and review all returned events. "
+            "Use ru:chat:<chat_id> to find the newest pending reply task and read its context "
+            "in one exact, granted RU Business chat. Use the returned task UUID for paging. "
             "Return one scoped RU/BY conversation as a chronological text, voice "
             "and attachment timeline. Attachment metadata is listed without a "
             "provider call. Immediate same-chat reply snapshots and quoted excerpts "
@@ -1336,6 +1339,7 @@ def _gate_get_reply_context_tool(settings: Settings) -> JsonObject:
                 "task_id": {
                     "oneOf": [
                         {"type": "string", "format": "uuid"},
+                        {"type": "string", "pattern": RU_BUSINESS_CHAT_SELECTOR_PATTERN},
                         {
                             "type": "string",
                             "pattern": "^watch-voice(-file)?:(latest|[0-9a-fA-F-]{36})$",

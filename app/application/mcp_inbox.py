@@ -29,6 +29,7 @@ from app.infrastructure.dialog_snapshots import (
 )
 from app.models.canonical import CanonicalMessage
 from app.models.domain import (
+    TELEGRAM_MARK_RU_ACCOUNT_ID,
     Account,
     Conversation,
     GateEvent,
@@ -225,6 +226,58 @@ async def build_unanswered_list(
         "limit": limit,
         "next_cursor": None,
     }
+
+
+async def find_ru_business_reply_task(
+    *, session: AsyncSession, scope: AccessScope, chat_id: str
+) -> UUID | None:
+    """Find the newest pending reply task in one unambiguous RU Business dialog."""
+    account_id = TELEGRAM_MARK_RU_ACCOUNT_ID
+    if not scope.is_explicit or account_id not in scope.account_ids:
+        return None
+
+    conversations = (
+        select(Conversation.id)
+        .join(
+            TelegramBusinessConnection,
+            and_(
+                TelegramBusinessConnection.account_id == Conversation.account_id,
+                TelegramBusinessConnection.business_connection_id
+                == Conversation.business_connection_id,
+            ),
+        )
+        .where(
+            Conversation.account_id == account_id,
+            Conversation.project_id.in_(scope.project_ids),
+            Conversation.chat_id == chat_id,
+            TelegramBusinessConnection.is_enabled.is_(True),
+        )
+        .limit(2)
+        .cte("matching_ru_business_dialogs")
+    )
+    conversation_count = select(func.count()).select_from(conversations).scalar_subquery()
+    return await session.scalar(
+        select(ReplyTask.id)
+        .join(Conversation, Conversation.id == ReplyTask.conversation_id)
+        .join(Message, Message.id == ReplyTask.trigger_message_id)
+        .where(
+            ReplyTask.conversation_id.in_(select(conversations.c.id)),
+            conversation_count == 1,
+            ReplyTask.account_id == Conversation.account_id,
+            ReplyTask.project_id == Conversation.project_id,
+            ReplyTask.status == ReplyTaskStatus.NEEDS_REPLY.value,
+            Message.account_id == Conversation.account_id,
+            Message.project_id == Conversation.project_id,
+            Message.bot_id == Conversation.bot_id,
+            Message.business_connection_id == Conversation.business_connection_id,
+            Message.chat_id == chat_id,
+            Message.sender_id == chat_id,
+            Message.direction == MessageDirection.INBOUND.value,
+            Message.telegram_message_id.is_not(None),
+        )
+        .order_by(ReplyTask.created_at.desc(), ReplyTask.id.desc())
+        .limit(1)
+    )
 
 
 async def get_reply_context(
