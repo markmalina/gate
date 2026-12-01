@@ -87,8 +87,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Ensure real audio regression tools
-        # Allow both index attempts and a slow install to finish within this step.
-        timeout-minutes: 5
+        # Allow three bounded index attempts and a slow install.
+        timeout-minutes: 6
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             . /etc/os-release
@@ -113,14 +113,25 @@ jobs:
               -o 'Acquire::http::Timeout=15'
               -o 'Acquire::https::Timeout=15'
               -o 'Acquire::Retries=1'
+              -o 'Acquire::Languages=none'
             )
             # Read a consistent set of signed pockets from one archive mirror.
-            gate_audio_sources https://us.archive.ubuntu.com/ubuntu
-            if ! sudo timeout --kill-after=5s 50s \
-              apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq; then
-              gate_audio_sources https://mirrors.mit.edu/ubuntu
-              sudo timeout --kill-after=5s 50s \
-                apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq
+            gate_audio_index_ready=false
+            for mirror in \
+              https://archive.ubuntu.com/ubuntu \
+              https://us.archive.ubuntu.com/ubuntu \
+              https://mirrors.mit.edu/ubuntu; do
+              gate_audio_sources "$mirror"
+              printf 'Updating signed Ubuntu indexes from %s\n' "$mirror"
+              if sudo timeout --kill-after=5s 50s \
+                apt-get "${gate_audio_apt_options[@]}" update --error-on=any -q; then
+                gate_audio_index_ready=true
+                break
+              fi
+            done
+            if [[ "$gate_audio_index_ready" != true ]]; then
+              printf '%s\n' 'No Ubuntu archive supplied all signed indexes.' >&2
+              exit 1
             fi
             sudo timeout --kill-after=5s 165s \
               apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends ffmpeg
