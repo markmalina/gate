@@ -18,7 +18,7 @@ jobs:
   backend:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 27
     services:
       postgres:
         image: postgres:17
@@ -87,8 +87,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Ensure real audio regression tools
-        # Allow three bounded index attempts and a slow install.
-        timeout-minutes: 7
+        # Allow three bounded index/download attempts and one local install.
+        timeout-minutes: 14
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             . /etc/os-release
@@ -97,7 +97,8 @@ jobs:
             test -r /usr/share/keyrings/ubuntu-archive-keyring.gpg
             gate_audio_apt_dir="$(mktemp -d "${RUNNER_TEMP}/gate-audio-apt.XXXXXX")"
             chmod 755 "$gate_audio_apt_dir"
-            mkdir -p "$gate_audio_apt_dir/lists/partial" "$gate_audio_apt_dir/sources.list.d"
+            mkdir -p "$gate_audio_apt_dir/lists/partial" "$gate_audio_apt_dir/sources.list.d" \
+              "$gate_audio_apt_dir/archives/partial"
             gate_audio_sources() {
               local mirror="$1"
               printf '%s\n' \
@@ -110,13 +111,14 @@ jobs:
               -o "Dir::Etc::sourcelist=$gate_audio_apt_dir/sources.list"
               -o "Dir::Etc::sourceparts=$gate_audio_apt_dir/sources.list.d"
               -o "Dir::State::lists=$gate_audio_apt_dir/lists"
+              -o "Dir::Cache::archives=$gate_audio_apt_dir/archives"
               -o 'Acquire::http::Timeout=15'
               -o 'Acquire::https::Timeout=15'
               -o 'Acquire::Retries=1'
               -o 'Acquire::Languages=none'
             )
-            # Read a consistent set of signed pockets from one archive mirror.
-            gate_audio_index_ready=false
+            # Retry a mirror before installation, so a failed download never leaves a partial dpkg transaction.
+            gate_audio_download_ready=false
             gate_audio_index_timeout=90s
             for mirror in \
               https://mirrors.mit.edu/ubuntu \
@@ -125,18 +127,20 @@ jobs:
               gate_audio_sources "$mirror"
               printf 'Updating signed Ubuntu indexes from %s\n' "$mirror"
               if sudo timeout --kill-after=5s "$gate_audio_index_timeout" \
-                apt-get "${gate_audio_apt_options[@]}" update --error-on=any -q; then
-                gate_audio_index_ready=true
+                apt-get "${gate_audio_apt_options[@]}" update --error-on=any -q &&
+                sudo timeout --kill-after=5s 165s \
+                  apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends --download-only ffmpeg; then
+                gate_audio_download_ready=true
                 break
               fi
               gate_audio_index_timeout=50s
             done
-            if [[ "$gate_audio_index_ready" != true ]]; then
-              printf '%s\n' 'No Ubuntu archive supplied all signed indexes.' >&2
+            if [[ "$gate_audio_download_ready" != true ]]; then
+              printf '%s\n' 'No Ubuntu archive supplied signed indexes and the complete FFmpeg packages.' >&2
               exit 1
             fi
-            sudo timeout --kill-after=5s 165s \
-              apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends ffmpeg
+            sudo timeout --kill-after=5s 90s \
+              apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends --no-download ffmpeg
           fi
           ffmpeg -version
           ffprobe -version
