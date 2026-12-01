@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.application.account_labels import account_label
-from app.application.dialog_snapshots import SNAPSHOT_KEY
+from app.application.dialog_snapshots import REVISION_KEY, SNAPSHOT_KEY
 from app.application.reply_drafts import (
     ReplyDraftError,
     ReplyTaskClosedError,
@@ -18,7 +18,7 @@ from app.application.reply_drafts import (
 from app.application.reply_sends import ReplySendError
 from app.application.telegram_formatting import FORMAT_KEY
 from app.application.telegram_rich import RichPreview
-from app.infrastructure.dialog_snapshots import require_dialog_snapshot
+from app.infrastructure.dialog_snapshots import lock_dialog_ingress, require_dialog_snapshot
 from app.models.domain import (
     Account,
     AuditLog,
@@ -39,6 +39,8 @@ class SqlReplyDraftWriter:
 
     async def save(self, command: SaveReplyDraftCommand) -> SavedReplyDraft:
         scope = command.principal.access_scope
+        if command.expected_context_revision is not None:
+            await lock_dialog_ingress(self._session)
         locked_conversation_id = await self._session.scalar(
             select(Conversation.id)
             .join(ReplyTask, ReplyTask.conversation_id == Conversation.id)
@@ -86,6 +88,7 @@ class SqlReplyDraftWriter:
                 self._session, scope=scope, conversation=conversation,
                 expected=command.expected_context_snapshot,
                 require_readable=True,
+                expected_revision=command.expected_context_revision,
             )
         except ReplySendError as exc:
             raise ReplyDraftError(code=exc.code, message=exc.message) from exc
@@ -137,6 +140,8 @@ class SqlReplyDraftWriter:
                 "follow_up": is_follow_up,
                 SNAPSHOT_KEY: command.expected_context_snapshot,
                 "dialog_snapshot_workspace": scope.workspace_id,
+                **({REVISION_KEY: command.expected_context_revision}
+                   if command.expected_context_revision is not None else {}),
                 **({FORMAT_KEY: formatting.to_dict()} if formatting else {}),
             },
         )

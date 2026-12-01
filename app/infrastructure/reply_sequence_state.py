@@ -10,12 +10,21 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.application.dialog_snapshots import CONTEXT_CHANGED_REPLY_TEXT, SNAPSHOT_KEY
+from app.application.dialog_snapshots import (
+    CONTEXT_CHANGED_REPLY_TEXT,
+    REVISION_KEY,
+    SNAPSHOT_KEY,
+)
 from app.application.reply_sends import ReplySendError
+from app.application.telegram_formatting import FORMAT_KEY
 from app.core.mcp_security import AccessScope
-from app.models.domain import Account, AuditLog, Message, ReplyDraft, SendAttempt
+from app.models.domain import AuditLog, Message, ReplyDraft, SendAttempt
 
 KEY = "reply_sequence"
+DIALOG_STOP_REASONS = frozenset({
+    "context_changed", "recipient_replied", "owner_sent", "dialog_edited", "dialog_deleted",
+    "other_work_send",
+})
 
 
 async def stop_sequences(
@@ -23,9 +32,17 @@ async def stop_sequences(
     except_sequence: str | None = None, reason: str = "context_changed",
     event_ref: str | None = None, incoming_message_id: int | None = None,
     deleted_message_ids: set[str] | None = None,
+    revision_reason: str | None = None, revision_only: bool = False,
 ) -> None:
     """Stop every matching series, without a discovery/page limit or attempt mutation."""
-    predicates = [ReplyDraft.prompt_context.has_key(KEY)]  # noqa: E711
+    predicates = [
+        ReplyDraft.prompt_context[KEY]["state"].as_string() == "scheduled",
+        ~select(SendAttempt.id).where(
+            SendAttempt.reply_draft_id == ReplyDraft.id,
+            SendAttempt.status == "sent", SendAttempt.finished_at.is_not(None),
+            SendAttempt.provider_message_id.is_not(None),
+        ).exists(),
+    ]
     if account_id is not None:
         predicates.append(ReplyDraft.account_id == account_id)
     if chat_id is not None:
@@ -39,15 +56,20 @@ async def stop_sequences(
     for draft in drafts:
         context = dict(draft.prompt_context or {})
         metadata = context.get(KEY)
-        if not isinstance(metadata, dict) or metadata.get("id") == except_sequence:
+        if not isinstance(metadata, dict) or except_sequence in (
+            metadata.get("id"), metadata.get("root_sequence_id", metadata.get("id")),
+        ):
+            continue
+        revision_bound = REVISION_KEY in context
+        if revision_only and not revision_bound:
             continue
         previous_id = context.get(SNAPSHOT_KEY)
-        if deleted_message_ids is not None and (
+        if not revision_bound and deleted_message_ids is not None and (
             not isinstance(previous_id, str) or previous_id not in deleted_message_ids
         ):
             continue
         if (
-            incoming_message_id is not None
+            not revision_bound and incoming_message_id is not None
             and isinstance(previous_id, str)
             and previous_id.isascii()
             and previous_id.isdecimal()
@@ -60,8 +82,10 @@ async def stop_sequences(
         if metadata.get("state") != "scheduled" or metadata.get("stop_reason"):
             continue
         metadata = dict(metadata)
+        stop_reason = revision_reason if revision_bound and revision_reason else reason
         metadata.update(
-            state="stopped", error_code="context_changed", stop_reason=reason,
+            state="cancelled" if revision_bound else "stopped",
+            error_code="context_changed", stop_reason=stop_reason,
             stopped_at=datetime.now(UTC).isoformat(), stop_event_ref=event_ref,
             auto_resume=False,
         )
@@ -72,7 +96,7 @@ async def stop_sequences(
             session.add(AuditLog(
                 actor="gate", action="reply_sequence_stopped",
                 account_id=draft.account_id, project_id=draft.project_id,
-                metadata_={"sequence_id": identifier, "reason": reason,
+                metadata_={"sequence_id": identifier, "reason": stop_reason,
                            "event_ref": event_ref, "auto_resume": False},
             ))
             stopped.add(identifier)
@@ -81,15 +105,14 @@ async def stop_sequences(
 
 async def confirmed_echo_sequence(
     session: AsyncSession, *, account_id: UUID, connection_id: str, chat_id: str,
-    payload: dict[str, Any], receipt_id: UUID,
+    payload: dict[str, Any], receipt_id: UUID, owner_id: int | None,
 ) -> str | None:
     """Only an authenticated original outbound envelope + confirmed exact receipt."""
     event = payload.get("business_message", payload.get("message"))
     if not isinstance(event, dict):
         return None
     sender = event.get("from")
-    owner = await session.scalar(select(Account.telegram_user_id).where(Account.id == account_id))
-    if not isinstance(sender, dict) or owner is None or sender.get("id") != owner:
+    if not isinstance(sender, dict) or owner_id is None or sender.get("id") != owner_id:
         return None
     message_id = event.get("message_id")
     if type(message_id) is not int or message_id <= 0:
@@ -128,7 +151,7 @@ async def confirmed_echo_sequence(
                    "connection_id": connection_id, "chat_id": chat_id},
     ))
     await session.flush()
-    return str(metadata["id"])
+    return str(metadata.get("root_sequence_id", metadata["id"]))
 
 
 async def sequence_progress(
@@ -159,7 +182,10 @@ async def sequence_progress(
     by_position = {(row.prompt_context or {})[KEY].get("position"): (row, attempt)
                    for row, attempt in rows}
     size = metadata.get("size")
-    if (type(size) is not int or not 2 <= size <= 50 or len(rows) != size
+    minimum = 1 if metadata.get("dispatch_mode") == "work" or metadata.get(
+        "continues_sequence_id"
+    ) else 2
+    if (type(size) is not int or not minimum <= size <= 50 or len(rows) != size
             or set(by_position) != set(range(size))):
         raise ReplySendError(code="context_changed", message="Incomplete sequence journal")
     # One bounded read of the exact series journal, rather than re-reading
@@ -193,9 +219,12 @@ async def sequence_progress(
         if (item.reply_task_id != draft.reply_task_id
                 or (item.prompt_context or {}).get("dialog_snapshot")
                 != (draft.prompt_context or {}).get("dialog_snapshot")
+                or (item.prompt_context or {}).get(REVISION_KEY)
+                != (draft.prompt_context or {}).get(REVISION_KEY)
                 or any(item_meta.get(key) != metadata.get(key) for key in (
                     "size", "interval_seconds", "workspace_id", "principal_subject",
-                    "expected_account", "expected_recipient_chat_id",
+                    "expected_account", "expected_recipient_chat_id", "dispatch_mode",
+                    "continues_sequence_id", "root_sequence_id",
                 )) or item_meta.get("interval_seconds") != 60):
             raise ReplySendError(code="context_changed", message="Changed sequence binding")
         if attempt is not None and (
@@ -263,20 +292,39 @@ async def scoped_sequence_status(
         group = groups.setdefault(identifier, {
             "sequence_id": identifier, "state": "scheduled", "stop_reason": None,
             "auto_resume": False, "items": [],
+            "dispatch_mode": metadata.get("dispatch_mode", "scheduled"),
+            "continues_sequence_id": metadata.get("continues_sequence_id"),
+            "continued_by": None,
+            "stop_event_ref": None,
         })
+        if metadata.get("continued_by"):
+            group["continued_by"] = metadata["continued_by"]
+        if metadata.get("stop_event_ref"):
+            group["stop_event_ref"] = metadata["stop_event_ref"]
         if metadata.get("stop_reason") or metadata.get("state") in ("stopped", "cancelled"):
             group.update(state="stopped", stop_reason=metadata.get("stop_reason")
                          or metadata.get("error_code"))
         if attempt is not None and attempt.status in ("unknown", "failed"):
             group.update(state="stopped", stop_reason=group["stop_reason"]
                          or attempt.error_code or "ambiguous_attempt")
-        group["items"].append({
+        item = {
             "draft_id": str(draft.id), "position": metadata["position"],
             "state": attempt.status if attempt else metadata["state"],
             "attempt_id": str(attempt.id) if attempt else None,
             "provider_message_id": attempt.provider_message_id if attempt else None,
             "error_code": attempt.error_code if attempt else metadata.get("error_code"),
-        })
+        }
+        if metadata.get("stop_reason") in DIALOG_STOP_REASONS and (
+            attempt is None
+            or (attempt.status == "failed" and attempt.error_code == "context_changed")
+        ):
+            item["text"] = draft.draft_text
+            formatting = (draft.prompt_context or {}).get(FORMAT_KEY)
+            if isinstance(formatting, dict):
+                item.update(text_format=formatting.get("text_format"),
+                            source_text=formatting.get("source_text"),
+                            payload_sha256=formatting.get("payload_sha256"))
+        group["items"].append(item)
     for group in groups.values():
         group["items"].sort(key=lambda item: item["position"])
         group["sent_count"] = sum(item["state"] == "sent" for item in group["items"])
@@ -285,6 +333,6 @@ async def scoped_sequence_status(
                                        for item in group["items"])
         if group["sent_count"] == len(group["items"]):
             group["state"] = "sent"
-        elif group["state"] == "stopped" and group["stop_reason"] == "context_changed":
+        elif group["state"] == "stopped" and group["stop_reason"] in DIALOG_STOP_REASONS:
             group["stop_message"] = CONTEXT_CHANGED_REPLY_TEXT
     return list(groups.values())

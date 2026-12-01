@@ -36,6 +36,7 @@ class SendApprovedReplyCommand:
     expected_payload_sha256: str | None = None
     expected_media_package_sha256: str | None = None
     execution_id: str | None = None
+    sequence_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,5 +165,6 @@ class SendApprovedReplyService:
                 expected_payload_sha256=command.expected_payload_sha256,
                 expected_media_package_sha256=command.expected_media_package_sha256,
                 execution_id=command.execution_id,
+                sequence_id=command.sequence_id,
             )
         )

@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import hmac
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.application.account_labels import account_label
-from app.application.dialog_snapshots import SNAPSHOT_KEY
+from app.application.dialog_snapshots import REVISION_KEY, SNAPSHOT_KEY
 from app.application.reply_sends import ReplySendError
 from app.application.reply_sequences import (
     QueueApprovedReplySequenceCommand,
@@ -21,9 +21,10 @@ from app.application.reply_sequences import (
     validate_sequence_draft_ids,
     validate_sequence_payload_digests,
 )
-from app.application.telegram_formatting import FormattingError, stored_preview
+from app.application.telegram_formatting import FORMAT_KEY, FormattingError, stored_preview
 from app.application.telegram_rich_media import is_media_draft
-from app.infrastructure.dialog_snapshots import dialog_snapshot, require_saved_dialog_snapshot
+from app.infrastructure.dialog_snapshots import lock_dialog_ingress, require_saved_dialog_snapshot
+from app.infrastructure.reply_sequence_state import DIALOG_STOP_REASONS
 from app.models.domain import (
     Account,
     AuditLog,
@@ -55,19 +56,17 @@ class SqlReplySequenceWriter:
         self._now = now
 
     async def queue(self, command: QueueApprovedReplySequenceCommand) -> QueuedReplySequence:
-        validate_sequence_draft_ids(command.draft_ids)
+        validate_sequence_draft_ids(
+            command.draft_ids,
+            allow_single=(
+                command.dispatch_mode == "work" or command.continues_sequence_id is not None
+            ),
+        )
         validate_sequence_payload_digests(command.draft_ids, command.expected_payload_sha256s)
         scope = command.principal.access_scope
         # Same fence order as ingress/send/outcome; do not hold draft locks
         # while waiting for a committed tail-stop.
-        conversation = await self._session.scalar(
-            select(Conversation).join(ReplyDraft, ReplyDraft.conversation_id == Conversation.id)
-            .where(ReplyDraft.id == command.draft_ids[0],
-                   Conversation.account_id.in_(scope.account_ids),
-                   Conversation.project_id.in_(scope.project_ids))
-        )
-        if conversation is not None:
-            await dialog_snapshot(self._session, scope=scope, conversation=conversation, lock=True)
+        await lock_dialog_ingress(self._session)
         result = await self._session.execute(
             select(ReplyDraft, ReplyTask, Conversation, Message, Account)
             .options(undefer(ReplyTask.account_id))
@@ -149,11 +148,23 @@ class SqlReplySequenceWriter:
                 message="One or more drafts already belong to a reply sequence",
             )
 
+        if any(
+            (draft.prompt_context or {}).get(REVISION_KEY) != command.expected_context_revision
+            or (
+                command.expected_context_revision is not None
+                and (draft.prompt_context or {}).get("dialog_snapshot_workspace")
+                != scope.workspace_id
+            )
+            for draft, *_ in ordered
+        ):
+            raise ReplySequenceError(
+                code="context_changed", message="Drafts do not match the reviewed context revision",
+            )
+
         try:
-            for draft, _task, conversation, _message, _account in ordered:
-                await require_saved_dialog_snapshot(
-                    self._session, scope=scope, draft=draft, conversation=conversation,
-                )
+            await require_saved_dialog_snapshot(
+                self._session, scope=scope, draft=first_draft, conversation=first_conversation,
+            )
             if any((draft.prompt_context or {}).get(SNAPSHOT_KEY) !=
                    (first_draft.prompt_context or {}).get(SNAPSHOT_KEY)
                    for draft, *_ in ordered):
@@ -183,7 +194,10 @@ class SqlReplySequenceWriter:
                 code="account_confirmation_mismatch",
                 message="Confirmed account does not match the sequence account",
             )
-        if recipient_chat_id != command.expected_recipient_chat_id:
+        if (
+            recipient_chat_id != command.expected_recipient_chat_id
+            or recipient_chat_id != first_conversation.chat_id
+        ):
             raise ReplySequenceError(
                 code="recipient_confirmation_mismatch",
                 message="Confirmed recipient does not match the sequence task",
@@ -223,6 +237,11 @@ class SqlReplySequenceWriter:
                 payload_digests.append(None)
 
         sequence_id = uuid4()
+        root_sequence_id = None
+        if command.continues_sequence_id is not None:
+            root_sequence_id = await self._link_continuation(
+                command, sequence_id=sequence_id, drafts=[draft for draft, *_ in ordered],
+            )
         queued_at = self._now or datetime.now(UTC)
         items: list[QueuedReplySequenceItem] = []
         for position, (draft, *_rest) in enumerate(ordered):
@@ -240,6 +259,11 @@ class SqlReplySequenceWriter:
                 "principal_subject": command.principal.subject,
                 "workspace_id": scope.workspace_id,
                 "payload_sha256": payload_digests[position],
+                "dispatch_mode": command.dispatch_mode,
+                **({
+                    "continues_sequence_id": str(command.continues_sequence_id),
+                    "root_sequence_id": root_sequence_id,
+                } if root_sequence_id is not None else {}),
             }
             draft.prompt_context = context
             items.append(
@@ -265,6 +289,9 @@ class SqlReplySequenceWriter:
                     "account_label": label,
                     "target_chat_id": recipient_chat_id,
                     "interval_seconds": command.interval_seconds,
+                    "dispatch_mode": command.dispatch_mode,
+                    **({"continues_sequence_id": str(command.continues_sequence_id)}
+                       if command.continues_sequence_id is not None else {}),
                     "scheduled_at": [item.scheduled_at.isoformat() for item in items],
                 },
             )
@@ -280,4 +307,106 @@ class SqlReplySequenceWriter:
             recipient_chat_id=recipient_chat_id,
             interval_seconds=command.interval_seconds,
             items=tuple(items),
+            dispatch_mode=command.dispatch_mode,
         )
+
+    async def _link_continuation(
+        self, command: QueueApprovedReplySequenceCommand, *, sequence_id: UUID,
+        drafts: list[ReplyDraft],
+    ) -> str:
+        """Consume exactly one stopped tail under the same fence as ingress."""
+        key = SEQUENCE_CONTEXT_KEY
+        first = drafts[0]
+        scope = command.principal.access_scope
+        rows = (await self._session.execute(
+            select(ReplyDraft, SendAttempt)
+            .outerjoin(SendAttempt, SendAttempt.reply_draft_id == ReplyDraft.id)
+            .where(
+                ReplyDraft.account_id == first.account_id,
+                ReplyDraft.project_id == first.project_id,
+                ReplyDraft.conversation_id == first.conversation_id,
+                ReplyDraft.reply_task_id == first.reply_task_id,
+                ReplyDraft.prompt_context[key]["id"].as_string()
+                == str(command.continues_sequence_id),
+                ReplyDraft.prompt_context[key]["workspace_id"].as_string() == scope.workspace_id,
+                ReplyDraft.prompt_context[key]["principal_subject"].as_string()
+                == command.principal.subject,
+                ReplyDraft.prompt_context[key]["expected_account"].as_string()
+                == command.expected_account,
+                ReplyDraft.prompt_context[key]["expected_recipient_chat_id"].as_string()
+                == command.expected_recipient_chat_id,
+            )
+            .with_for_update(of=ReplyDraft)
+        )).all()
+        remaining: list[tuple[int, ReplyDraft]] = []
+        positions: set[int] = set()
+        root_ids: set[str] = set()
+        for original, attempt in rows:
+            context = original.prompt_context or {}
+            metadata = context[key]
+            position = metadata.get("position")
+            root_id = metadata.get("root_sequence_id", metadata["id"])
+            if (
+                not isinstance(root_id, str)
+                or type(position) is not int or position in positions
+                or metadata.get("size") != len(rows)
+                or metadata.get("continued_by")
+                or context.get(REVISION_KEY) == command.expected_context_revision
+                or (attempt is not None and (
+                    attempt.account_id != original.account_id
+                    or attempt.project_id != original.project_id
+                    or attempt.conversation_id != original.conversation_id
+                    or attempt.reply_task_id != original.reply_task_id
+                    or attempt.target_chat_id != command.expected_recipient_chat_id
+                    or attempt.principal_subject != command.principal.subject
+                ))
+            ):
+                raise ReplySequenceError(
+                    code="continuation_unavailable", message="Stopped approval cannot be reused",
+                )
+            positions.add(position)
+            root_ids.add(root_id)
+            if attempt is not None and attempt.status == "sent":
+                if attempt.provider_message_id and attempt.finished_at:
+                    continue
+                raise ReplySequenceError(
+                    code="continuation_unavailable", message="Delivery requires reconciliation",
+                )
+            if attempt is not None and not (
+                attempt.status == "failed" and attempt.error_code == "context_changed"
+            ):
+                raise ReplySequenceError(
+                    code="continuation_unavailable", message="Delivery requires reconciliation",
+                )
+            if (
+                metadata.get("state") not in ("stopped", "cancelled", "failed")
+                or metadata.get("stop_reason") not in DIALOG_STOP_REASONS
+            ):
+                raise ReplySequenceError(
+                    code="continuation_unavailable", message="The source tail has no dialog stop",
+                )
+            remaining.append((position, original))
+
+        remaining.sort(key=lambda item: item[0])
+        if (
+            len(remaining) != len(drafts)
+            or len(root_ids) != 1
+            or positions != set(range(len(rows)))
+            or [position for position, _ in remaining]
+            != list(range(len(rows) - len(drafts), len(rows)))
+            or any(
+                original.draft_text != new.draft_text
+                or (original.prompt_context or {}).get(FORMAT_KEY)
+                != (new.prompt_context or {}).get(FORMAT_KEY)
+                for (_, original), new in zip(remaining, drafts, strict=True)
+            )
+        ):
+            raise ReplySequenceError(
+                code="continuation_mismatch",
+                message="Confirm exactly the stopped unsent messages in their original order",
+            )
+        for _, original in remaining:
+            context = dict(original.prompt_context or {})
+            context[key] = {**context[key], "continued_by": str(sequence_id)}
+            original.prompt_context = context
+        return root_ids.pop()

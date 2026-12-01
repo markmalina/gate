@@ -16,7 +16,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.application.dialog_snapshots import CONTEXT_CHANGED_REPLY_TEXT, SNAPSHOT_PATTERN
+from app.application.dialog_snapshots import (
+    CONTEXT_CHANGED_REPLY_TEXT,
+    REVISION_PATTERN,
+    SNAPSHOT_PATTERN,
+)
 from app.api.deps import get_db_session
 from app.api.mcp_agent_reads import (
     _beta_export_space_checkpoint_tool_result,
@@ -1310,7 +1314,9 @@ def _gate_get_reply_context_tool(settings: Settings) -> JsonObject:
         "title": "Get Gate reply context",
         "description": (
             "Read reply_sequences for scoped series state, stop reason, sent/remaining items "
-            "and ambiguous attempts. Stopped tails never resume automatically. "
+            "and ambiguous attempts. Use context_snapshot and context_revision from "
+            "the same ready read when preparing a Work batch or a continuation. "
+            "Stopped tails never resume automatically. "
             "Read context_ready and context_reason before composing. Historical cursor or "
             "dialog_events_cursor pages never grant a sendable snapshot; raw text continuation "
             "uses each event text_next_cursor. After projection catches up, perform a new "
@@ -1470,8 +1476,13 @@ def _gate_save_reply_draft_tool(settings: Settings) -> JsonObject:
         "title": "Save a Gate reply draft",
         "description": (
             "Read gate_get_reply_context first and pass its last message ID (context_snapshot) as "
-            "expected_context_snapshot. For context_changed, show the returned stop message "
-            "in the same conversation and wait for Mark before preparing another reply. "
+            "expected_context_snapshot. For a text batch sent through separate Work calls, "
+            "pass the same expected_context_revision from that read for every draft and "
+            "register all of them with gate_queue_approved_reply_sequence before sending. "
+            "Use the same flow for a one-draft batch, including after a dialog stop. "
+            "A revision-bound draft requires that registration. "
+            "After context_changed, show Mark the changed context and remaining drafts. "
+            "A new draft or snapshot does not move the old approval to a new revision. "
             "Save proposed text with text_format=plain, markdown, or rich. Rich requires rich_content (gate.rich.v1) and omitted or empty text; supports heading, paragraph, list, blockquote, pre, table. Rich is single-message only; no series/captions. "
             "Omitting text_format keeps the legacy literal contract without a formatting preview. "
             "Markdown supports bold, italic, strike, underline, spoiler, links, code, headings, lists and quotes; unsupported or malformed syntax is rejected. "
@@ -1486,6 +1497,7 @@ def _gate_save_reply_draft_tool(settings: Settings) -> JsonObject:
             "properties": {
                 "task_id": {"type": "string", "format": "uuid"},
                 "expected_context_snapshot": {"type": "string", "pattern": SNAPSHOT_PATTERN},
+                "expected_context_revision": {"type": "string", "pattern": REVISION_PATTERN},
                 "text": {"type": "string", "maxLength": 65536},
                 "text_format": {"type": "string", "enum": ["plain", "markdown", "rich"]},
                 "rich_content": rich_content_schema(),
@@ -1537,13 +1549,18 @@ def _gate_send_approved_reply_tool(settings: Settings) -> JsonObject:
             "final text to Mark and receiving explicit confirmation. "
             "Report the outcome in the same conversation where the send was requested. "
             "For context_changed, show the returned stop message and wait for Mark "
-            "before preparing another reply. Report a send only when sent=true; "
+            "to confirm the current context and the exact remaining texts. For an approved "
+            "Work batch, send the original saved draft IDs in order, always with the same "
+            "sequence_id returned at registration. Wait at least 60 seconds after a confirmed "
+            "predecessor. Never recreate the next draft with a fresh snapshot after approval. "
+            "Report a send only when sent=true; "
             "an unknown outcome must stay unconfirmed."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "draft_id": {"type": "string", "format": "uuid"},
+                "sequence_id": {"type": "string", "format": "uuid"},
                 "confirmed": {"type": "boolean", "const": True},
                 "expected_payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                 "expected_media_package_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
@@ -1679,10 +1696,17 @@ def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
             "Drafts must retain the context_snapshot reviewed at preparation. "
             "A freshness refusal returns sent=false and scoped current_context when "
             "gate:inbox:read is granted; review changes, prepare new drafts and obtain "
-            "a new exact approval. Never refresh stale drafts automatically. "
+            "a new exact approval. Set continues_sequence_id to the stopped series and "
+            "expected_context_revision to the revision Mark just reviewed. Use fresh drafts "
+            "for exactly the unsent tail, in order, and exclude sent or unknown items. "
+            "An unknown outcome requires reconciliation before continuation. "
             "Never split or reformat during delivery. "
             f"Queue {MIN_SEQUENCE_DRAFTS} to {MAX_SEQUENCE_DRAFTS} saved drafts "
-            "for the same RU/BY recipient. "
+            "for the same RU/BY recipient with dispatch_mode=scheduled. "
+            "Select dispatch_mode=work for separate send calls. It registers 1 to 50 drafts "
+            "without scheduling them for the worker and requires expected_context_revision. "
+            "Use the returned sequence_id in every subsequent send. A stopped scheduled "
+            "series may also continue with just one remaining item. "
             "Call only after showing Mark the account, recipient and every final "
             "message in order and receiving one explicit confirmation of the whole "
             "sequence. The first item becomes due immediately and later items no "
@@ -1695,13 +1719,13 @@ def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
             "properties": {
                 "draft_ids": {
                     "type": "array",
-                    "minItems": MIN_SEQUENCE_DRAFTS,
+                    "minItems": 1,
                     "maxItems": MAX_SEQUENCE_DRAFTS,
                     "uniqueItems": True,
                     "items": {"type": "string", "format": "uuid"},
                 },
                 "confirmed": {"type": "boolean", "const": True},
-                "expected_payload_sha256s": {"type": "array", "minItems": MIN_SEQUENCE_DRAFTS, "maxItems": MAX_SEQUENCE_DRAFTS, "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+                "expected_payload_sha256s": {"type": "array", "minItems": 1, "maxItems": MAX_SEQUENCE_DRAFTS, "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
                 "expected_account": {
                     "type": "string",
                     "enum": ["RU", "BY"],
@@ -1712,6 +1736,9 @@ def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
                     "maxLength": 255,
                 },
                 "interval_seconds": {"type": "integer", "const": 60},
+                "dispatch_mode": {"type": "string", "enum": ["scheduled", "work"]},
+                "expected_context_revision": {"type": "string", "pattern": REVISION_PATTERN},
+                "continues_sequence_id": {"type": "string", "format": "uuid"},
             },
             "required": [
                 "draft_ids",
@@ -1720,6 +1747,15 @@ def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
                 "expected_recipient_chat_id",
                 "interval_seconds",
             ],
+            "allOf": [{
+                "if": {"anyOf": [
+                    {"required": ["dispatch_mode"],
+                     "properties": {"dispatch_mode": {"const": "work"}}},
+                    {"required": ["continues_sequence_id"]},
+                ]},
+                "then": {"required": ["expected_context_revision"]},
+                "else": {"properties": {"draft_ids": {"minItems": MIN_SEQUENCE_DRAFTS}}},
+            }],
             "additionalProperties": False,
         },
         "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
@@ -1748,6 +1784,7 @@ async def _save_reply_draft_tool_result(
 ) -> JsonObject:
     if arguments.keys() - {
         "expected_context_snapshot",
+        "expected_context_revision",
         "task_id",
         "text",
         "text_format",
@@ -1762,10 +1799,12 @@ async def _save_reply_draft_tool_result(
     raw_text = arguments.get("text", "" if arguments.get("text_format") == "rich" else None)
     raw_follow_up = arguments.get("follow_up", False)
     text_format = arguments.get("text_format")
+    revision = arguments.get("expected_context_revision")
     if (
         not isinstance(raw_task_id, str)
         or not isinstance(raw_text, str)
         or not isinstance(raw_follow_up, bool)
+        or ("expected_context_revision" in arguments and not isinstance(revision, str))
         or ("rich_content" in arguments and text_format != "rich")
         or ("text_format" in arguments and text_format not in ("plain", "markdown", "rich"))
     ):
@@ -1790,6 +1829,7 @@ async def _save_reply_draft_tool_result(
                 principal=principal,
                 task_id=task_id,
                 expected_context_snapshot=arguments.get("expected_context_snapshot"),
+                expected_context_revision=revision,
                 text=raw_text,
                 follow_up=raw_follow_up,
                 text_format=text_format,
@@ -1857,6 +1897,7 @@ async def _send_approved_reply_tool_result(
 ) -> JsonObject:
     if arguments.keys() - {
         'draft_id',
+        'sequence_id',
         'confirmed',
         'expected_account',
         'expected_recipient_chat_id',
@@ -1873,7 +1914,7 @@ async def _send_approved_reply_tool_result(
         return _tool_error_result(request_id=request_id, code="invalid_arguments", message="expected_payload_sha256 must be a SHA-256 string")
     expected_media_package_sha256 = arguments.get("expected_media_package_sha256")
     execution_id = arguments.get("execution_id")
-    for key in ("expected_media_package_sha256", "execution_id"):
+    for key in ("expected_media_package_sha256", "execution_id", "sequence_id"):
         if key in arguments and not isinstance(arguments[key], str):
             return _tool_error_result(request_id=request_id, code="invalid_arguments", message=f"{key} must be a string")
     raw_draft_id = arguments.get("draft_id")
@@ -1896,11 +1937,12 @@ async def _send_approved_reply_tool_result(
         )
     try:
         draft_id = UUID(raw_draft_id)
+        sequence_id = UUID(arguments["sequence_id"]) if "sequence_id" in arguments else None
     except ValueError:
         return _tool_error_result(
             request_id=request_id,
             code="invalid_arguments",
-            message="draft_id must be a UUID",
+            message="draft_id and sequence_id must be UUIDs",
         )
 
     service = SendApprovedReplyService(
@@ -1918,6 +1960,7 @@ async def _send_approved_reply_tool_result(
                 expected_payload_sha256=expected_payload_sha256,
                 expected_media_package_sha256=expected_media_package_sha256,
                 execution_id=execution_id,
+                sequence_id=sequence_id,
                 confirmed=confirmed,
                 expected_account=expected_account,
                 expected_recipient_chat_id=expected_recipient,
@@ -2211,6 +2254,9 @@ async def _queue_approved_reply_sequence_tool_result(
         'expected_recipient_chat_id',
         'interval_seconds',
         'expected_payload_sha256s',
+        'dispatch_mode',
+        'expected_context_revision',
+        'continues_sequence_id',
     }:
         return _tool_error_result(
             request_id=request_id, code="invalid_arguments",
@@ -2224,6 +2270,9 @@ async def _queue_approved_reply_sequence_tool_result(
     expected_account = arguments.get("expected_account")
     expected_recipient = arguments.get("expected_recipient_chat_id")
     interval_seconds = arguments.get("interval_seconds")
+    dispatch_mode = arguments.get("dispatch_mode", "scheduled")
+    revision = arguments.get("expected_context_revision")
+    continuation = arguments.get("continues_sequence_id")
     if (
         not isinstance(raw_draft_ids, list)
         or not all(isinstance(item, str) for item in raw_draft_ids)
@@ -2232,6 +2281,9 @@ async def _queue_approved_reply_sequence_tool_result(
         or not isinstance(expected_recipient, str)
         or not isinstance(interval_seconds, int)
         or isinstance(interval_seconds, bool)
+        or dispatch_mode not in ("scheduled", "work")
+        or ("expected_context_revision" in arguments and not isinstance(revision, str))
+        or ("continues_sequence_id" in arguments and not isinstance(continuation, str))
     ):
         return _tool_error_result(
             request_id=request_id,
@@ -2243,11 +2295,12 @@ async def _queue_approved_reply_sequence_tool_result(
         )
     try:
         draft_ids = tuple(UUID(item) for item in raw_draft_ids)
+        continuation_id = UUID(continuation) if continuation is not None else None
     except ValueError:
         return _tool_error_result(
             request_id=request_id,
             code="invalid_arguments",
-            message="Every draft_id must be a UUID",
+            message="Every draft_id and continues_sequence_id must be a UUID",
         )
 
     service = QueueApprovedReplySequenceService(SqlReplySequenceWriter(session))
@@ -2260,6 +2313,9 @@ async def _queue_approved_reply_sequence_tool_result(
                 expected_account=expected_account,
                 expected_recipient_chat_id=expected_recipient,
                 interval_seconds=interval_seconds,
+                dispatch_mode=dispatch_mode,
+                expected_context_revision=revision,
+                continues_sequence_id=continuation_id,
                 expected_payload_sha256s=tuple(raw_hashes) if raw_hashes is not None else None,
             )
         )
@@ -2267,7 +2323,7 @@ async def _queue_approved_reply_sequence_tool_result(
         if exc.code in {"context_changed", "context_snapshot_required", "context_unavailable"}:
             return await _dialog_context_error_result(
                 request_id=request_id, code=exc.code, message=exc.message,
-                principal=principal, session=session, draft_id=draft_ids[0],
+                principal=principal, session=session, draft_id=draft_ids[0] if draft_ids else None,
             )
         await session.rollback()
         return _tool_error_result(
@@ -2289,6 +2345,7 @@ async def _queue_approved_reply_sequence_tool_result(
         "recipient_chat_id": queued.recipient_chat_id,
         "interval_seconds": queued.interval_seconds,
         "queued": True,
+        **({"dispatch_mode": "work"} if queued.dispatch_mode == "work" else {}),
         "sent": False,
         "items": [
             {
@@ -2304,10 +2361,12 @@ async def _queue_approved_reply_sequence_tool_result(
     return _tool_result(
         content,
         (
-            f"Reply sequence queued through {queued.account_label} for chat "
+            f"Reply sequence approved through {queued.account_label} for chat "
             f"{queued.recipient_chat_id}: {len(queued.items)} messages, "
             f"{queued.interval_seconds}-second minimum interval. "
-            "No delivery was attempted by this tool call."
+            + ("Use the returned sequence_id for separate send calls. "
+               if queued.dispatch_mode == "work" else "")
+            + "No delivery was attempted by this tool call."
         ),
         request_id,
     )

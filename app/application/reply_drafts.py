@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
 
+from app.application.dialog_snapshots import REVISION_PATTERN
 from app.application.telegram_formatting import FormattingError, FormattingPreview, compile_text
 from app.application.telegram_rich import compile_rich
 from app.core.mcp_security import Principal
@@ -62,6 +64,7 @@ class SaveReplyDraftCommand:
     formatting: FormattingPreview | None = None
     rich_content: dict[str, Any] | None = None
     expected_context_snapshot: str | None = None
+    expected_context_revision: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +106,13 @@ class SaveReplyDraftService:
             raise ReplyDraftError(
                 code="invalid_access_scope",
                 message="Explicit workspace, account, and project grants are required",
+            )
+        if command.expected_context_revision is not None and (
+            re.fullmatch(REVISION_PATTERN, command.expected_context_revision) is None
+            or command.text_format == "rich"
+        ):
+            raise ReplyDraftError(
+                code="invalid_arguments", message="A valid context revision is supported for text",
             )
         preview: FormattingPreview | None = None
         if command.text_format == "rich":
@@ -146,5 +156,6 @@ class SaveReplyDraftService:
                 rich_content=command.rich_content,
                 formatting=preview,
                 expected_context_snapshot=command.expected_context_snapshot,
+                expected_context_revision=command.expected_context_revision,
             )
         )

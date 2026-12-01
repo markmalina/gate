@@ -119,9 +119,24 @@ def test_mcp_sequence_input_output_and_description_share_bounds() -> None:
     descriptor = _gate_queue_approved_reply_sequence_tool(Settings(_env_file=None))
     input_items = descriptor["inputSchema"]["properties"]["draft_ids"]
     output_items = GATE_SEQUENCE_OUTPUT_SCHEMA["oneOf"][0]["properties"]["items"]
-    assert input_items["minItems"] == output_items["minItems"] == 2
+    assert input_items["minItems"] == output_items["minItems"] == 1
     assert input_items["maxItems"] == output_items["maxItems"] == MAX_SEQUENCE_DRAFTS == 50
     assert "2 to 50" in descriptor["description"]
+
+    input_validator = Draft202012Validator(descriptor["inputSchema"])
+    single = {
+        "draft_ids": [str(uuid4())], "confirmed": True, "expected_account": "RU",
+        "expected_recipient_chat_id": "recipient", "interval_seconds": 60,
+    }
+    assert not input_validator.is_valid(single)
+    assert not input_validator.is_valid({**single, "dispatch_mode": "work"})
+    revision = "0" * 64
+    assert input_validator.is_valid({
+        **single, "dispatch_mode": "work", "expected_context_revision": revision,
+    })
+    assert input_validator.is_valid({
+        **single, "continues_sequence_id": str(uuid4()), "expected_context_revision": revision,
+    })
 
     payload = {
         "sequence_id": str(uuid4()),

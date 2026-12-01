@@ -227,6 +227,9 @@ def stub_dialog_snapshot_for_chronology_unit_tests(monkeypatch):
         return "101"
     async def events(*args, **kwargs):
         return [], False, True
+    async def revision(*args, **kwargs):
+        return "a" * 64
+    monkeypatch.setattr("app.application.mcp_inbox.dialog_event_revision", revision)
     monkeypatch.setattr("app.application.mcp_inbox.dialog_snapshot", snapshot)
     monkeypatch.setattr("app.application.mcp_inbox.recent_dialog_events", events)
 

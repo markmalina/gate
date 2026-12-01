@@ -5,6 +5,8 @@ from typing import Any
 
 CONTEXT_CHANGED_REPLY_TEXT = "Не отправлено. Пока готовился ответ, диалог изменился."
 SNAPSHOT_KEY = "dialog_snapshot"
+REVISION_KEY = "dialog_revision"
+REVISION_PATTERN = r"^[0-9a-f]{64}$"
 SNAPSHOT_PATTERN = r"^(?:[1-9][0-9]{0,18}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
 DIALOG_EVENT_KINDS = (
     "business_message", "edited_business_message", "deleted_business_messages",

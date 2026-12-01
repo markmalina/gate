@@ -6,13 +6,13 @@ from app.api.audio_processing_history import AUDIO_PROCESSING_HISTORY_SCHEMA
 from app.api.mcp_media import MEDIA_OUTPUT_SCHEMA
 from app.api.mcp_schema_common import ACCOUNT_SCHEMA, JsonObject, _nullable, _object, _ref
 from app.api.mcp_status_schema import GATE_STATUS_OUTPUT_SCHEMA as GATE_STATUS_OUTPUT_SCHEMA
-from app.application.dialog_snapshots import SNAPSHOT_PATTERN
+from app.application.dialog_snapshots import REVISION_PATTERN, SNAPSHOT_PATTERN
 from app.application.document_formats import DOCUMENT_MIME_TYPES
 from app.application.owner_reply_readiness import (
     OWNER_REPLY_READINESS_OUTPUT_SCHEMA,
     OWNER_REPLY_READINESS_TOOL_NAME,
 )
-from app.application.reply_sequences import MAX_SEQUENCE_DRAFTS, MIN_SEQUENCE_DRAFTS
+from app.application.reply_sequences import MAX_SEQUENCE_DRAFTS
 
 
 def _error_schema() -> JsonObject:
@@ -285,6 +285,7 @@ REPLY_CONTEXT_SUCCESS_SCHEMA = _object(
             "pattern": SNAPSHOT_PATTERN,
             "description": "Last message ID in this dialog, when ready for reply preparation.",
         },
+        "context_revision": {"type": ["string", "null"], "pattern": REVISION_PATTERN},
         "context_ready": {"type": "boolean"},
         "context_reason": {"type": ["string", "null"]},
         "dialog_events_next_cursor": {"type": ["string", "null"]},
@@ -307,6 +308,7 @@ REPLY_CONTEXT_SUCCESS_SCHEMA = _object(
         "has_more": {"type": "boolean"},
     }
 )
+REPLY_CONTEXT_SUCCESS_SCHEMA["required"].remove("context_revision")
 REPLY_CONTEXT_SUCCESS_SCHEMA["properties"]["reply_sequences"] = {
     "type": "array", "items": {"type": "object"},
 }
@@ -513,10 +515,11 @@ SEQUENCE_SUCCESS_SCHEMA = _object(
         "recipient_chat_id": {"type": "string", "minLength": 1, "maxLength": 255},
         "interval_seconds": {"type": "integer", "const": 60},
         "queued": {"type": "boolean", "const": True},
+        "dispatch_mode": {"type": "string", "enum": ["scheduled", "work"]},
         "sent": {"type": "boolean", "const": False},
         "items": {
             "type": "array",
-            "minItems": MIN_SEQUENCE_DRAFTS,
+            "minItems": 1,
             "maxItems": MAX_SEQUENCE_DRAFTS,
             "items": _object(
                 {
@@ -528,6 +531,7 @@ SEQUENCE_SUCCESS_SCHEMA = _object(
         },
     }
 )
+SEQUENCE_SUCCESS_SCHEMA["required"].remove("dispatch_mode")
 SEQUENCE_SUCCESS_SCHEMA["properties"]["items"]["items"]["properties"]["payload_sha256"] = (
     _nullable("string")
 )

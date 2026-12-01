@@ -203,7 +203,7 @@ def _sequence_row_from_scalars(
     if prompt_context is None:
         return None
     metadata = prompt_context.get(SEQUENCE_CONTEXT_KEY)
-    if not isinstance(metadata, Mapping):
+    if not isinstance(metadata, Mapping) or metadata.get("dispatch_mode") == "work":
         return None
     try:
         sequence_id = metadata["id"]
