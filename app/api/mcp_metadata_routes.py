@@ -9,28 +9,22 @@ from app.api.communication_feed_mcp import (
     FEED_REPLY_CONTEXT_OUTPUT_SCHEMA,
     router as communication_feed_router,
 )
+from app.api.mcp_routes import MCP_TOOL_SCOPES, mcp_tool_catalog
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
-from app.api.mcp_watch_voice_work import TOOL_NAME as WATCH_WORK_TOOL_NAME, work_submit_available
 from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
-from app.personal_telegram.by_contract import BY_INPUTS
-from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
-from app.personal_telegram.ru_channels import CHANNEL_INPUTS
-from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
-from app.personal_telegram.ru_text_contract import TEXT_INPUTS
-from app.personal_telegram.group_contract import GROUP_INPUTS
-from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
-from app.personal_telegram.owner_media_contract import OWNER_MEDIA_CHUNK, OWNER_MEDIA_INPUTS
-from app.personal_telegram.rx_contract import RX_CHUNK, RX_INPUTS
 from app.api.personal_product_mcp import (
+    DIALOG_EXECUTE_RESULTS,
     PRODUCT_OWNER_SCOPE,
     PRODUCT_READ_SCOPES,
-    PRODUCT_READ_TOOLS,
-    PRODUCT_SCOPES,
-    RESULT_TOOL,
     SEND_TOOL,
     product_available,
 )
 from app.core.config import Settings, get_settings
+from app.personal_telegram.by_contract import BY_PREPARE
+from app.personal_telegram.group_contract import GROUP_PREPARE
+from app.personal_telegram.owner_media_contract import OWNER_MEDIA_PREPARE
+from app.personal_telegram.ru_text_contract import FORWARD_PREPARE, TEXT_PREPARE
+from app.personal_telegram.rx_contract import RX_PREPARE
 
 MCP_TOOL_OUTPUT_SCHEMAS["gate_get_reply_context"] = FEED_REPLY_CONTEXT_OUTPUT_SCHEMA
 
@@ -52,6 +46,11 @@ MCP_READ_ONLY_SCOPES = [
     "gate:status:read",
     "gate:inbox:read",
 ]
+
+# Personal prepare commands create drafts but have readOnlyHint for MCP clients.
+_DRAFT_PREPARATION_TOOLS = {
+    BY_PREPARE, GROUP_PREPARE, OWNER_MEDIA_PREPARE, RX_PREPARE, TEXT_PREPARE, FORWARD_PREPARE,
+}
 
 
 @router.get("/.well-known/oauth-protected-resource")
@@ -97,6 +96,7 @@ async def mcp_metadata(
     """Return a human/debug-friendly MCP metadata snapshot."""
 
     resource = _mcp_resource(request=request, settings=settings)
+    tools, personal_commands = _tool_diagnostics(settings)
     return {
         "service": "gate",
         "resource": resource,
@@ -118,44 +118,13 @@ async def mcp_metadata(
                 if settings.gate_personal_command_tools_enabled or product_available(settings) else []
             ) + (PRODUCT_READ_SCOPES if product_available(settings) else []),
         },
-        "tools": {
-            "read_only": [
-                *([RESULT_TOOL, *PRODUCT_READ_TOOLS] if product_available(settings) else []),
-                "gate_get_status",
-                "gate_list_unanswered",
-                "gate_get_reply_context",
-                "gate_get_owner_reply_readiness",
-                "gate_preview_reply_media",
-                "gate_alpha_list_installations",
-                "gate_alpha_get_webhook_status",
-                "gate_alpha_list_shadow_reviews",
-                "gate_alpha_verify_review_replay",
-                "gate_beta_export_space_checkpoint",
-            ],
-            "write": [
-                *([WATCH_WORK_TOOL_NAME] if work_submit_available(settings) else []),
-                "gate_save_reply_draft",
-                "gate_prepare_reply_document",
-                "gate_prepare_reply_media",
-                "gate_alpha_control_installation",
-                "gate_alpha_run_model_preflight",
-                "gate_alpha_get_test_group_presence",
-                "gate_beta_get_provider_probe",
-            ],
-            "send": [
-                *([SEND_TOOL] if product_available(settings) else []),
-                "gate_send_approved_reply",
-                "gate_send_approved_document",
-                "gate_queue_approved_reply_sequence",
-                "gate_alpha_send_review",
-            ],
-            "send_requires_explicit_confirmation": True,
-        },
-        "personal_commands": _personal_commands(settings),
+        "tools": {**tools, "send_requires_explicit_confirmation": True},
+        "personal_commands": personal_commands,
     }
 
 
 def _mcp_metadata(*, settings: Settings) -> JsonObject:
+    tools, personal_commands = _tool_diagnostics(settings)
     return {
         "service": "gate",
         "endpoint": "/mcp",
@@ -166,40 +135,11 @@ def _mcp_metadata(*, settings: Settings) -> JsonObject:
         "auth_mode": settings.mcp_auth_mode,
         "auth_enforced": settings.gate_mcp_enabled,
         "auth_status": _auth_status(settings),
-        "read_only_tools": [
-            *([RESULT_TOOL, *PRODUCT_READ_TOOLS] if product_available(settings) else []),
-            "gate_get_status",
-            "gate_list_unanswered",
-            "gate_get_reply_context",
-            "gate_get_owner_reply_readiness",
-            "gate_preview_reply_media",
-            "gate_alpha_list_installations",
-            "gate_alpha_get_webhook_status",
-            "gate_alpha_list_shadow_reviews",
-            "gate_alpha_verify_review_replay",
-            "gate_beta_export_space_checkpoint",
-        ],
+        **{f"{bucket}_tools": names for bucket, names in tools.items()},
         "write_tools_enabled": True,
-        "write_tools": [
-            *([WATCH_WORK_TOOL_NAME] if work_submit_available(settings) else []),
-            "gate_save_reply_draft",
-            "gate_prepare_reply_document",
-            "gate_prepare_reply_media",
-            "gate_alpha_control_installation",
-            "gate_alpha_run_model_preflight",
-            "gate_alpha_get_test_group_presence",
-            "gate_beta_get_provider_probe",
-        ],
         "send_tools_enabled": settings.gate_send_enabled,
-        "send_tools": [
-            *([SEND_TOOL] if product_available(settings) else []),
-            "gate_send_approved_reply",
-            "gate_send_approved_document",
-            "gate_queue_approved_reply_sequence",
-            "gate_alpha_send_review",
-        ],
         "send_requires_explicit_confirmation": True,
-        "personal_commands": _personal_commands(settings),
+        "personal_commands": personal_commands,
     }
 
 
@@ -210,35 +150,37 @@ def _resource_scopes(settings: Settings) -> list[str]:
     return list(dict.fromkeys(MCP_RESOURCE_SCOPES + stage_scopes + product_scopes))
 
 
-def _personal_commands(settings: Settings) -> JsonObject:
-    if product_available(settings):
-        return {
-            "enabled": True,
-            "tools": [
-                *PRODUCT_SCOPES, *(name for name in RX_INPUTS if name != RX_CHUNK),
-                *(BY_INPUTS if settings.gate_personal_by_tools_enabled else ()),
-                *(GROUP_INPUTS if settings.gate_personal_group_tools_enabled else ()),
-                *([DIALOGS_TOOL] if settings.gate_personal_dialog_catalog_enabled else []),
-                *(GROUP_DIRECTORY_INPUTS if settings.gate_personal_dialog_catalog_enabled else ()),
-                *(
-                    (HISTORY_TOOL, INBOX_TOOL, *CHANNEL_INPUTS)
-                    if settings.gate_personal_ru_history_enabled else ()
-                ),
-                *(TEXT_INPUTS if settings.gate_personal_ru_text_enabled else ()),
-                *(
-                    (name for name in OWNER_MEDIA_INPUTS if name != OWNER_MEDIA_CHUNK)
-                    if settings.gate_personal_owner_media_tools_enabled else ()
-                ),
-            ],
-            "runtime_connected": None,
-            "execute_semantics": "durable_queue_with_automatic_worker",
-        }
-    return {
-        "enabled": settings.gate_personal_command_tools_enabled,
-        "tools": list(PERSONAL_COMMAND_SCOPES)
-        if settings.gate_personal_command_tools_enabled else [],
-        "runtime_connected": False,
-        "execute_semantics": "durable_queue_only",
+def _tool_diagnostics(settings: Settings) -> tuple[dict[str, list[str]], JsonObject]:
+    tools: dict[str, list[str]] = {"read_only": [], "write": [], "send": [], "app_only": []}
+    personal_tools: list[str] = []
+    for descriptor in mcp_tool_catalog(settings):
+        name = descriptor["name"]
+        if descriptor.get("_meta", {}).get("ui", {}).get("visibility") == ["app"]:
+            tools["app_only"].append(name)
+            continue
+        scope = MCP_TOOL_SCOPES.get(name)
+        if scope is None:
+            personal_tools.append(name)
+        if scope == "gate:messages:send" or name == SEND_TOOL or name in DIALOG_EXECUTE_RESULTS:
+            tools["send"].append(name)
+        elif (
+            name in _DRAFT_PREPARATION_TOOLS
+            # Preserve the diagnostic category of the gated provider probe.
+            or name == "gate_beta_get_provider_probe"
+            or not descriptor["annotations"]["readOnlyHint"]
+        ):
+            tools["write"].append(name)
+        else:
+            tools["read_only"].append(name)
+
+    product_enabled = product_available(settings)
+    return tools, {
+        "enabled": bool(personal_tools),
+        "tools": personal_tools,
+        "runtime_connected": None if product_enabled else False,
+        "execute_semantics": (
+            "durable_queue_with_automatic_worker" if product_enabled else "durable_queue_only"
+        ),
     }
 
 
