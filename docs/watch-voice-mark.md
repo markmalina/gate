@@ -8,6 +8,12 @@ Samsung Voice Recorder → phone `Recordings/Voice Recorder` → Dropsync Upload
 
 Gate retains original bytes, SHA-256, size, Dropbox file ID/revision/server time, Gate receipt time, transcript/model/time and GitHub receipt. Actual watch start time is unknown; filename/client timestamp is not a verified recording time. Read original with `gate_get_reply_context`, task_id `watch-voice-file:<event_id>`; receipt/text with `watch-voice:<event_id>`. Only configured workspace plus UNCLASSIFIED project may read it. No public media link.
 
+The Watch archive accepts Dropbox originals up to 50 MiB (52,428,800 bytes).
+Standard transcription handles recordings up to 60 minutes and splits longer
+or oversized provider inputs into parts under the 25 MB per-request limit.
+A larger original is ineligible for archival. The size increase applies to
+newly discovered files and does not replay earlier Dropbox entries.
+
 ## Exact first activation
 
 1. Require green exact-head PostgreSQL 17 CI and the owner-only execution claim, exact installation, last-known-good revision and rollback conditions in AGENTS.md.

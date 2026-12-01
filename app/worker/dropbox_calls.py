@@ -17,27 +17,30 @@ import httpx
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from app.application.audio_summary import AUDIO_SUMMARY_MODEL, build_audio_summary
 from app.application.telegram_voice_transcription import (
     MAX_SOURCE_AUDIO_BYTES,
-    DownloadedVoice,
     TelegramVoiceOutcome,
     TelegramVoiceReference,
     TelegramVoiceTranscriptionService,
     TranscribeTelegramVoiceCommand,
 )
 from app.core.config import DROPBOX_CALL_INBOX_PATH, Settings
+from app.infrastructure.audio_duration import (
+    MAX_DECODED_AUDIO_SECONDS,
+    container_duration_seconds,
+    decoded_duration_microseconds,
+    start_duration_decode,
+    start_duration_probe,
+)
 from app.infrastructure.billing_budget import SqlBillingBudgetService
 from app.infrastructure.openai_transcription import (
     OpenAITranscriptionClient,
     OpenAITranscriptionConfig,
 )
-from app.infrastructure.owner_voice_recovery import (
-    claim_owner_voice_recovery,
-    owner_voice_reservation_key,
-    reconcile_exact_call_copies,
-)
+from app.infrastructure.owner_voice_recovery import reconcile_exact_call_copies
 from app.infrastructure.telegram_voice import TelegramVoiceNormalizer
 from app.models.billing import BillingBudgetReservationModel
 from app.models.domain import (
@@ -45,21 +48,21 @@ from app.models.domain import (
     DropboxCallInboxState,
     DropboxCallIntakeRejection,
     PhoneCallRecording,
-    TelegramOutboxEvent,
-    TelegramOutboxStatus,
-    TelegramReceipt,
-    TelegramReceiptStatus,
     TelegramVoiceArchive,
 )
+from app.worker.stored_audio import (
+    STORED_VOICE_BUDGET_CONNECTOR_REF,
+    STORED_VOICE_BUDGET_SCOPE_KIND,
+    StoredVoiceDownloader,
+    store_no_speech_summary,
+)
+from app.worker.telegram_voice_recovery import recover_authorized_telegram_voice
 
 logger = logging.getLogger(__name__)
 
 _DROPBOX_API = "https://api.dropboxapi.com/2"
 _DROPBOX_CONTENT_API = "https://content.dropboxapi.com/2"
 DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES = MAX_SOURCE_AUDIO_BYTES
-# Reuse the existing hard-limited Gate voice budget until billing scopes are generalized.
-_CALL_TRANSCRIPTION_BUDGET_SCOPE_KIND = "telegram_connector"
-_CALL_TRANSCRIPTION_BUDGET_SCOPE_REF = "telegram_business"
 _LONG_CALL_RECOVERY_STATUS = "recovery_v13"
 _LONG_CALL_RECOVERY_MODEL = "gpt-4o-transcribe"
 _CHUNK_REPAIR_RECOVERY_STATUS = "recovery_v14"
@@ -106,21 +109,6 @@ class DropboxCallWorkerError(RuntimeError):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
-
-
-class _StoredCallDownloader:
-    def __init__(
-        self,
-        recording: PhoneCallRecording | TelegramVoiceArchive,
-    ) -> None:
-        self._recording = recording
-
-    async def download(self, _reference: TelegramVoiceReference) -> DownloadedVoice:
-        return DownloadedVoice(
-            data=self._recording.data,
-            filename=self._recording.filename,
-            media_type=self._recording.media_type,
-        )
 
 
 async def run_dropbox_call_worker_loop(
@@ -199,7 +187,7 @@ async def _run_transcription_loop(
         wake.clear()
         if settings.openai_api_key.get_secret_value():
             try:
-                await _recover_authorized_telegram_voices(
+                await recover_authorized_telegram_voice(
                     settings=settings, session_factory=session_factory, http=http,
                 )
                 await _recover_duration_unknown_recordings(
@@ -623,55 +611,47 @@ async def _mark_superseded_revisions(
 ) -> None:
     """Close unreadable partial uploads only after the same file has a later transcript."""
 
-    async with session_factory() as session:
-        candidates = list((await session.scalars(
-            select(PhoneCallRecording.id)
-            .where(
-                PhoneCallRecording.workspace_key == settings.gate_workspace_id,
-                PhoneCallRecording.source_account_id == settings.dropbox_call_account_id,
-                PhoneCallRecording.transcription_status == "rejected",
-                PhoneCallRecording.transcription_reason_code
-                == "dropbox_call_media_unreadable",
-                PhoneCallRecording.transcript_text.is_(None),
-            )
-            .order_by(PhoneCallRecording.received_at.asc()).limit(20)
-        )).all())
-    for candidate_id in candidates:
-        async with session_factory() as session:
-            row = await session.scalar(
-                select(PhoneCallRecording)
-                .where(PhoneCallRecording.id == candidate_id)
-                .with_for_update(skip_locked=True)
-            )
-            if (
-                row is None or row.workspace_key != settings.gate_workspace_id
-                or row.source_account_id != settings.dropbox_call_account_id
-                or row.transcription_status != "rejected"
-                or row.transcription_reason_code != "dropbox_call_media_unreadable"
-                or row.transcript_text is not None
-            ):
-                continue
-            successor_id = await session.scalar(
-                select(PhoneCallRecording.id)
-                .where(
-                    PhoneCallRecording.workspace_key == row.workspace_key,
-                    PhoneCallRecording.project_id == row.project_id,
-                    PhoneCallRecording.source_account_id == row.source_account_id,
-                    PhoneCallRecording.source_file_id == row.source_file_id,
-                    PhoneCallRecording.source_revision != row.source_revision,
-                    PhoneCallRecording.source_path == row.source_path,
-                    PhoneCallRecording.filename == row.filename,
-                    PhoneCallRecording.received_at > row.received_at,
-                    PhoneCallRecording.size_bytes > row.size_bytes,
-                    PhoneCallRecording.transcription_status == "transcribed",
-                    PhoneCallRecording.transcript_text.is_not(None),
-                )
-                .order_by(PhoneCallRecording.received_at.desc()).limit(1)
-            )
-            if successor_id is None:
-                continue
-            row.transcription_reason_code = "dropbox_call_revision_superseded"
-            await session.commit()
+    partial = aliased(PhoneCallRecording)
+    final = aliased(PhoneCallRecording)
+    has_final_transcript = (
+        select(final.id)
+        .where(
+            final.workspace_key == partial.workspace_key,
+            final.project_id == partial.project_id,
+            final.source_account_id == partial.source_account_id,
+            final.source_file_id == partial.source_file_id,
+            final.source_revision != partial.source_revision,
+            final.source_path == partial.source_path,
+            final.filename == partial.filename,
+            final.received_at > partial.received_at,
+            final.size_bytes > partial.size_bytes,
+            final.transcription_status == "transcribed",
+            final.transcript_text.is_not(None),
+        )
+        .correlate(partial)
+        .exists()
+    )
+    candidates = (
+        select(partial.id)
+        .where(
+            partial.workspace_key == settings.gate_workspace_id,
+            partial.source_account_id == settings.dropbox_call_account_id,
+            partial.transcription_status == "rejected",
+            partial.transcription_reason_code == "dropbox_call_media_unreadable",
+            partial.transcript_text.is_(None),
+            has_final_transcript,
+        )
+        .order_by(partial.received_at, partial.id)
+        .limit(20)
+        .with_for_update(of=partial, skip_locked=True)
+    )
+    async with session_factory.begin() as session:
+        await session.execute(
+            update(PhoneCallRecording)
+            .where(PhoneCallRecording.id.in_(candidates))
+            .values(transcription_reason_code="dropbox_call_revision_superseded")
+            .execution_options(synchronize_session=False)
+        )
 
 
 async def _resume_received_recordings(
@@ -850,7 +830,7 @@ async def _transcribe_recording(
                 raise DropboxCallWorkerError("dropbox_call_recognition_claim_lost")
 
     service = TelegramVoiceTranscriptionService(
-        downloader=_StoredCallDownloader(recording),
+        downloader=StoredVoiceDownloader(recording),
         normalizer=TelegramVoiceNormalizer(),
         budget=SqlBillingBudgetService(session_factory),
         speech_to_text=OpenAITranscriptionClient(
@@ -872,7 +852,7 @@ async def _transcribe_recording(
             duration_seconds=duration_seconds,
         ),
         workspace_key=settings.gate_workspace_id,
-        connector_ref=_CALL_TRANSCRIPTION_BUDGET_SCOPE_REF,
+        connector_ref=STORED_VOICE_BUDGET_CONNECTOR_REF,
         reservation_key=(
             f"dropbox-call-v15:{recording.id}" if empty_result_recovery else (
                 f"dropbox-call-v14:{recording.id}"
@@ -888,7 +868,7 @@ async def _transcribe_recording(
         occurred_at=occurred_at,
         language="ru",
         enabled=True,
-        budget_scope_kind=_CALL_TRANSCRIPTION_BUDGET_SCOPE_KIND,
+        budget_scope_kind=STORED_VOICE_BUDGET_SCOPE_KIND,
         on_recognition_start=mark_recognition_started,
     )
     try:
@@ -930,273 +910,8 @@ async def _transcribe_recording(
             stored.summary_reason_code = "audio_summary_generated"
             stored.summarized_at = datetime.now(UTC)
         elif result.reason_code == "telegram_voice_no_speech":
-            _store_no_speech_summary(stored)
+            store_no_speech_summary(stored)
         await session.commit()
-
-
-_TELEGRAM_VOICE_RECOVERY_GENERATION = 2
-
-
-def _store_no_speech_summary(archive: PhoneCallRecording | TelegramVoiceArchive) -> None:
-    archive.summary_status = "summarized"
-    archive.summary_text = "Распознавание завершено: речь не распознана."
-    archive.summary_model = AUDIO_SUMMARY_MODEL
-    archive.summary_reason_code = "audio_no_speech"
-    archive.summarized_at = datetime.now(UTC)
-
-
-async def _claim_authorized_telegram_voice(
-    *,
-    session_factory: async_sessionmaker[AsyncSession],
-) -> tuple[TelegramVoiceArchive, int] | None:
-    """Atomically consume one exact dead-letter recovery grant before provider I/O."""
-
-    expected_error = "openai_transcription_transport_unknown"
-    async with session_factory() as session:
-        archives = list(
-            (
-                await session.scalars(
-                    select(TelegramVoiceArchive)
-                    .join(
-                        TelegramReceipt,
-                        TelegramReceipt.id == TelegramVoiceArchive.receipt_id,
-                    )
-                    .join(
-                        TelegramOutboxEvent,
-                        TelegramOutboxEvent.receipt_id == TelegramReceipt.id,
-                    )
-                    .where(
-                        TelegramVoiceArchive.transcription_recovery_generation
-                        == _TELEGRAM_VOICE_RECOVERY_GENERATION,
-                        TelegramVoiceArchive.transcription_recovery_authorized_at
-                        .is_(None),
-                        TelegramVoiceArchive.transcription_status
-                        == TelegramVoiceOutcome.UNKNOWN.value,
-                        TelegramVoiceArchive.transcript_text.is_(None),
-                        TelegramVoiceArchive.summary_text.is_(None),
-                        TelegramReceipt.bot_key == "telegram_business",
-                        TelegramReceipt.status
-                        == TelegramReceiptStatus.DEAD_LETTER.value,
-                        TelegramReceipt.last_error_code == expected_error,
-                        TelegramOutboxEvent.status
-                        == TelegramOutboxStatus.DEAD_LETTER.value,
-                        TelegramOutboxEvent.last_error_code == expected_error,
-                    )
-                    .order_by(TelegramVoiceArchive.received_at.asc())
-                    .limit(2)
-                    .with_for_update(
-                        of=(TelegramVoiceArchive,),
-                        skip_locked=True,
-                    )
-                )
-            ).all()
-        )
-        if len(archives) > 1:
-            raise DropboxCallWorkerError(
-                "telegram_voice_recovery_scope_ambiguous"
-            )
-        if not archives:
-            return None
-        archive = archives[0]
-        generation = archive.transcription_recovery_generation
-        if generation != _TELEGRAM_VOICE_RECOVERY_GENERATION:
-            return None
-        if (
-            not archive.data
-            or archive.size_bytes <= 0
-            or archive.duration_seconds <= 0
-            or len(archive.sha256) != 64
-        ):
-            raise DropboxCallWorkerError(
-                "telegram_voice_recovery_archive_invalid"
-            )
-
-        # Commit the generation consumption before provider I/O. A crash now
-        # fails closed: a new owner authorization is required for another try.
-        archive.transcription_recovery_generation = None
-        archive.reset_processing_attempt(queued_at=None)
-        await session.commit()
-        await session.refresh(archive)
-        return archive, generation
-
-
-def _telegram_voice_recovery_reservation_key(
-    archive_id: object,
-    generation: int,
-) -> str:
-    """Bind one recovery reservation to one isolated authorization generation."""
-
-    if generation != _TELEGRAM_VOICE_RECOVERY_GENERATION:
-        raise DropboxCallWorkerError(
-            "telegram_voice_recovery_generation_invalid"
-        )
-    return f"telegram-voice-recovery-v{generation}:{archive_id}"
-
-
-async def _recover_authorized_telegram_voices(
-    *,
-    settings: Settings,
-    session_factory: async_sessionmaker[AsyncSession],
-    http: httpx.AsyncClient,
-) -> None:
-    """Consume and run at most one exact transport-unknown recovery grant."""
-
-    claimed = await _claim_authorized_telegram_voice(
-        session_factory=session_factory,
-    )
-    archive_only = claimed is None
-    if archive_only:
-        owner_archive = await claim_owner_voice_recovery(
-            session_factory, workspace_key=settings.gate_workspace_id,
-        )
-        if owner_archive is None:
-            return
-        archive, generation = owner_archive, 5
-    else:
-        assert claimed is not None
-        archive, generation = claimed
-    now = datetime.now(UTC)
-
-    async def mark_recovery_started(at: datetime) -> None:
-        async with session_factory.begin() as session:
-            started = await session.scalar(
-                update(TelegramVoiceArchive)
-                .where(
-                    TelegramVoiceArchive.id == archive.id,
-                    TelegramVoiceArchive.recognition_started_at.is_(None),
-                    TelegramVoiceArchive.transcription_status == archive.transcription_status,
-                    TelegramVoiceArchive.transcription_recovery_generation.is_(None),
-                )
-                .values(recognition_started_at=at)
-                .returning(TelegramVoiceArchive.id)
-            )
-            if started is None:
-                raise DropboxCallWorkerError("telegram_voice_recovery_recognition_claim_lost")
-
-    service = TelegramVoiceTranscriptionService(
-        downloader=_StoredCallDownloader(archive),
-        normalizer=TelegramVoiceNormalizer(),
-        budget=SqlBillingBudgetService(session_factory),
-        speech_to_text=OpenAITranscriptionClient(
-            config=OpenAITranscriptionConfig(
-                api_key=settings.openai_api_key.get_secret_value(),
-                enabled=True,
-                model=settings.gate_telegram_voice_transcription_model,
-                base_url=settings.openai_api_base_url,
-            ),
-            http=http,
-        ),
-    )
-    result = await service.transcribe(
-        TranscribeTelegramVoiceCommand(
-            voice=TelegramVoiceReference(
-                file_id=str(archive.id),
-                file_unique_id=archive.sha256,
-                declared_size_bytes=archive.size_bytes,
-                duration_seconds=archive.duration_seconds,
-            ),
-            workspace_key=settings.gate_workspace_id,
-            connector_ref=_CALL_TRANSCRIPTION_BUDGET_SCOPE_REF,
-            reservation_key=(
-                owner_voice_reservation_key(archive.id) if archive_only
-                else _telegram_voice_recovery_reservation_key(archive.id, generation)
-            ),
-            period_key=now.strftime("%Y-%m"),
-            requested_microusd=max(
-                100,
-                archive.duration_seconds
-                * settings.gate_telegram_voice_reserve_microusd_per_second,
-            ),
-            occurred_at=now,
-            language="ru",
-            enabled=True,
-            budget_scope_kind=_CALL_TRANSCRIPTION_BUDGET_SCOPE_KIND,
-            on_recognition_start=mark_recovery_started,
-        )
-    )
-    async with session_factory() as session:
-        stored = await session.get(
-            TelegramVoiceArchive,
-            archive.id,
-            with_for_update=True,
-        )
-        if stored is None:
-            raise DropboxCallWorkerError(
-                "telegram_voice_recovery_archive_missing"
-            )
-        stored.transcription_status = result.outcome.value
-        stored.transcript_text = result.alpha_input_text
-        stored.transcript_language = "ru"
-        stored.transcription_model = settings.gate_telegram_voice_transcription_model
-        stored.transcription_reason_code = result.reason_code
-        stored.transcribed_at = datetime.now(UTC)
-        stored.record_processing_result(
-            stored.transcribed_at,
-            reason=None if result.alpha_input_text is not None else result.reason_code,
-        )
-        if result.alpha_input_text:
-            stored.summary_status = "summarized"
-            stored.summary_text = build_audio_summary(result.alpha_input_text)
-            stored.summary_model = AUDIO_SUMMARY_MODEL
-            stored.summary_reason_code = "audio_summary_generated"
-            stored.summarized_at = now
-        elif result.reason_code == "telegram_voice_no_speech":
-            _store_no_speech_summary(stored)
-        if result.outcome is TelegramVoiceOutcome.TRANSCRIBED and not archive_only:
-            await _requeue_recovered_telegram_voice(
-                session=session,
-                archive=stored,
-                now=now,
-            )
-        await session.commit()
-
-
-async def _requeue_recovered_telegram_voice(
-    *,
-    session: AsyncSession,
-    archive: TelegramVoiceArchive,
-    now: datetime,
-) -> None:
-    """Requeue only the exact dead letter whose archived transcript recovered."""
-
-    row = (
-        await session.execute(
-            select(TelegramReceipt, TelegramOutboxEvent)
-            .join(
-                TelegramOutboxEvent,
-                TelegramOutboxEvent.receipt_id == TelegramReceipt.id,
-            )
-            .where(TelegramReceipt.id == archive.receipt_id)
-            .with_for_update()
-        )
-    ).one_or_none()
-    if row is None:
-        return
-    receipt, event = row
-    expected_error = "openai_transcription_transport_unknown"
-    if (
-        receipt.status != TelegramReceiptStatus.DEAD_LETTER.value
-        or event.status != TelegramOutboxStatus.DEAD_LETTER.value
-        or receipt.last_error_code != expected_error
-        or event.last_error_code != expected_error
-    ):
-        return
-
-    event.status = TelegramOutboxStatus.PENDING.value
-    event.attempt_count = 0
-    event.available_at = now
-    event.locked_at = None
-    event.delivered_at = None
-    event.last_error_code = None
-    event.last_error_at = None
-
-    receipt.status = TelegramReceiptStatus.RECEIVED.value
-    receipt.attempt_count = 0
-    receipt.processing_started_at = None
-    receipt.processed_at = None
-    receipt.next_attempt_at = None
-    receipt.last_error_code = None
-    receipt.last_error_at = None
 
 
 async def _summarize_ready_audio(
@@ -1263,6 +978,7 @@ async def _download_revision(
     revision: str,
     expected_size: int,
     fallback_name: str,
+    max_bytes: int = DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES,
 ) -> tuple[bytes, str]:
     try:
         data = bytearray()
@@ -1279,15 +995,11 @@ async def _download_revision(
             media_type = response.headers.get("content-type", "").split(";", 1)[0]
             async for chunk in response.aiter_bytes():
                 data.extend(chunk)
-                if len(data) > DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES:
+                if len(data) > max_bytes:
                     raise DropboxCallWorkerError("dropbox_call_download_limit_exceeded")
     except httpx.HTTPError:
         raise DropboxCallWorkerError("dropbox_call_download_transport_failed") from None
-    if (
-        not data
-        or len(data) != expected_size
-        or len(data) > DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES
-    ):
+    if not data or len(data) != expected_size:
         raise DropboxCallWorkerError("dropbox_call_download_size_mismatch")
     if not media_type.startswith("audio/"):
         media_type = _audio_media_type(fallback_name)
@@ -1312,11 +1024,7 @@ async def _probe_duration_seconds(data: bytes) -> int | None:
         source = Path(directory) / "source.m4a"
         await asyncio.to_thread(source.write_bytes, data)
         try:
-            process = await asyncio.create_subprocess_exec(
-                "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1", str(source),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
+            process = await start_duration_probe(source)
         except OSError:
             process = None
         if process is not None:
@@ -1329,23 +1037,14 @@ async def _probe_duration_seconds(data: bytes) -> int | None:
                     raise
             else:
                 if process.returncode == 0:
-                    try:
-                        duration = float(stdout.decode("ascii").strip())
-                    except (UnicodeDecodeError, ValueError):
-                        pass
-                    else:
-                        if math.isfinite(duration) and 0 < duration <= 24 * 60 * 60:
-                            return max(1, math.ceil(duration))
+                    duration = container_duration_seconds(stdout)
+                    if duration is not None and duration <= MAX_DECODED_AUDIO_SECONDS:
+                        return max(1, math.ceil(duration))
 
         # Some files contain decodable audio but no container duration. Decode
         # only to a null sink; progress reports the decoded audio end timestamp.
         try:
-            process = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-                "-xerror", "-i", str(source), "-map", "0:a:0", "-vn",
-                "-f", "null", "-progress", "pipe:1", "-",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
+            process = await start_duration_decode(source)
         except OSError:
             return None
         try:
@@ -1358,16 +1057,8 @@ async def _probe_duration_seconds(data: bytes) -> int | None:
             return None
         if process.returncode != 0:
             return None
-        timestamps = [
-            line.removeprefix(b"out_time_us=")
-            for line in stdout.splitlines()
-            if line.startswith(b"out_time_us=")
-        ]
-        try:
-            duration_us = int(timestamps[-1])
-        except (IndexError, ValueError):
-            return None
-        if not 0 < duration_us <= 24 * 60 * 60 * 1_000_000:
+        duration_us = decoded_duration_microseconds(stdout)
+        if duration_us is None:
             return None
         return max(1, math.ceil(duration_us / 1_000_000))
 

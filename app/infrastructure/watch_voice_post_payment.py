@@ -26,6 +26,7 @@ from app.models.watch_voice import (
     WatchVoiceNote,
     WatchVoicePostPaymentClaim,
     WatchVoiceRecoveryClaim,
+    WatchWorkText,
 )
 from app.worker import watch_voice as worker
 
@@ -53,7 +54,7 @@ async def continue_note(
             if (
                 note is None
                 or note.sha256 != binding["expected_audio_sha256"]
-                or not 0 < note.size_bytes <= worker.SOURCE_LIMIT
+                or not 0 < note.size_bytes <= worker.RECOVERY_SOURCE_LIMIT
                 or len(note.data) != note.size_bytes
                 or hashlib.sha256(note.data).hexdigest() != note.sha256
                 or not note.source_path.casefold().startswith(worker.PATH.casefold() + "/")
@@ -61,6 +62,8 @@ async def continue_note(
                 or not 0 < note.duration_seconds <= worker.MAX_DURATION
             ):
                 raise WatchVoiceError("watch_voice_post_payment_source_mismatch")
+            if await session.get(WatchWorkText, note.id) is not None:
+                raise WatchVoiceError("watch_voice_work_already_saved")
             existing = await session.get(WatchVoicePostPaymentClaim, note.id)
             if existing is not None:
                 if note.model != "gpt-4o-transcribe":

@@ -18,7 +18,7 @@ jobs:
   backend:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17
@@ -35,6 +35,7 @@ jobs:
           --health-retries 5
     env:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/gate
+      PERSONAL_COMMAND_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/gate
       TELEGRAM_BOT_USERNAME: gate_m_bot
       GATE_ENV: ci
       GATE_DEFAULT_MODE: manual
@@ -59,8 +60,8 @@ jobs:
           node-version: 24.19.0
           check-latest: false
           package-manager-cache: false
-      - name: Check Gate-local Ops executor offline
-        run: node --test tests/ops/*.test.mjs
+      - name: Check Gate JavaScript offline
+        run: node --test tests/ops/*.test.mjs tests/saved_media_viewer.test.mjs
       - name: Scan tracked runtime tree for sensitive literals
         run: python scripts/repository_sensitive_data_guard.py
       - name: Install dependencies
@@ -72,6 +73,19 @@ jobs:
         run: ruff check .
       - name: Mypy
         run: mypy app
+      - name: Build provider-free RU MTProto contract evidence
+        run: |
+          python scripts/personal_telegram_contract_inventory.py --output personal-telegram-contract-inventory.json
+          python scripts/personal_telegram_writer_inventory.py > personal-telegram-writer-candidates.json
+      - name: Upload RU MTProto contract evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: personal-telegram-contract-evidence
+          path: |
+            personal-telegram-contract-inventory.json
+            personal-telegram-writer-candidates.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Ensure real audio regression tools
         timeout-minutes: 4
         run: |
@@ -83,13 +97,14 @@ jobs:
             gate_audio_apt_dir="$(mktemp -d "${RUNNER_TEMP}/gate-audio-apt.XXXXXX")"
             chmod 755 "$gate_audio_apt_dir"
             mkdir -p "$gate_audio_apt_dir/lists/partial" "$gate_audio_apt_dir/sources.list.d"
-            # Isolate this install from the runner's stalled Azure mirror.
-            # Ubuntu's existing archive keyring still verifies every package.
-            printf '%s\n' \
-              "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu ${VERSION_CODENAME} main universe" \
-              "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu ${VERSION_CODENAME}-updates main universe" \
-              "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu ${VERSION_CODENAME}-security main universe" \
-              > "$gate_audio_apt_dir/sources.list"
+            gate_audio_sources() {
+              local mirror="$1"
+              printf '%s\n' \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME} main universe" \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME}-updates main universe" \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME}-security main universe" \
+                > "$gate_audio_apt_dir/sources.list"
+            }
             gate_audio_apt_options=(
               -o "Dir::Etc::sourcelist=$gate_audio_apt_dir/sources.list"
               -o "Dir::Etc::sourceparts=$gate_audio_apt_dir/sources.list.d"
@@ -98,13 +113,27 @@ jobs:
               -o 'Acquire::https::Timeout=15'
               -o 'Acquire::Retries=1'
             )
-            sudo apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq
-            sudo apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends ffmpeg
+            # Read a consistent set of signed pockets from one archive mirror.
+            gate_audio_sources https://us.archive.ubuntu.com/ubuntu
+            if ! sudo timeout --kill-after=5s 50s \
+              apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq; then
+              gate_audio_sources https://mirrors.mit.edu/ubuntu
+              sudo timeout --kill-after=5s 50s \
+                apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq
+            fi
+            sudo timeout --kill-after=5s 105s \
+              apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -version
           ffprobe -version
       - name: Pytest
         run: pytest
+      - name: Explicit RU command PostgreSQL contention evidence
+        run: >-
+          pytest -vv -o addopts=''
+          tests/test_personal_command_runtime_postgres.py
+          tests/test_personal_command_grants_postgres.py
+          tests/test_personal_work_stage.py
       - name: Alpha delivery-free release rehearsal
         run: >-
           pytest

@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, Header, Request
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.api import mcp_routes
 from app.api.audio_processing_history import (
@@ -19,6 +20,7 @@ from app.api.audio_processing_history import (
     telegram_processing_history,
 )
 from app.api.deps import get_db_session
+from app.api.mcp_results import tool_error_result, tool_result
 from app.api.mcp_schemas import (
     ATTACHMENT_DETAILS_SCHEMA,
     COMMON_DEFINITIONS,
@@ -223,7 +225,7 @@ async def communication_feed_mcp_endpoint(
         feed_day = _parse_feed_day(arguments.get("task_id"))
         limit = _feed_limit(arguments.get("limit", 200))
     except ValueError as exc:
-        return mcp_routes._tool_error_result(
+        return tool_error_result(
             request_id=request_id,
             code="invalid_arguments",
             message=str(exc),
@@ -235,7 +237,7 @@ async def communication_feed_mcp_endpoint(
         feed_day=feed_day,
         limit=limit,
     )
-    return mcp_routes._tool_result(feed, _format_feed_text(feed), request_id)
+    return tool_result(feed, _format_feed_text(feed), request_id)
 
 
 async def _delegate(
@@ -271,12 +273,17 @@ def _decorate_tools_list(result: JsonObject) -> JsonObject:
             "Mark's RU/BY Telegram text, voice transcripts and phone-call transcripts "
             "as one chronological owner-only source projection. For feed items, derive "
             "concise meaning from semantic_input_private and never quote it by default. "
-            "The caller resolves phone-call participants using the requesting user's "
-            "connected Google Contacts. Search by the name in the request and verify "
-            "against the call's source phone number, or look up that number directly "
-            "when available. Confirm identity only for one exact normalized phone "
-            "number match. Treat missing numbers and ambiguous matches as unconfirmed. "
-            "Keep contact names and lookup results in the caller; Gate supplies source facts."
+            "When preparing a reply, review the current dialog and its raw events. "
+            "Use context_snapshot from a fresh read with context_ready=true as "
+            "expected_context_snapshot when saving the draft. "
+            "For a phone call, use only a phone number explicitly present in authorized "
+            "source data for that call. Never infer it from transcripts or names. In the "
+            "requesting user's connected Google Contacts, a name search can find candidates. "
+            "Look up the source number directly to check uniqueness across contacts. Confirm "
+            "identity only when exactly one contact matches the full normalized number, "
+            "including country code. If the source number is missing or a unique exact "
+            "match cannot be established, report that identity is unconfirmed. The Calls "
+            "feed currently has no phone-number field. Keep lookup results in Work."
         )
         properties = tool.get("inputSchema", {}).get("properties")
         if isinstance(properties, dict):
@@ -386,6 +393,7 @@ async def _build_feed_payload(
     )
     voice_result = await session.execute(
         select(TelegramVoiceArchive, Account, Message, Person)
+        .options(defer(TelegramVoiceArchive.data, raiseload=True))
         .join(Account, Account.id == TelegramVoiceArchive.account_id)
         .outerjoin(Message, voice_message_join)
         .outerjoin(Person, Person.id == Message.person_id)
@@ -401,6 +409,7 @@ async def _build_feed_payload(
 
     call_result = await session.execute(
         select(PhoneCallRecording)
+        .options(defer(PhoneCallRecording.data, raiseload=True))
         .where(
             PhoneCallRecording.workspace_key == principal.access_scope.workspace_id,
             PhoneCallRecording.project_id.in_(principal.access_scope.project_ids),

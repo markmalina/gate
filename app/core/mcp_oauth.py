@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 from uuid import UUID
@@ -30,7 +31,12 @@ class McpOAuthError(Exception):
 
 
 async def authenticate_mcp_oauth(
-    *, authorization: str | None, settings: Settings, required_scope: str
+    *,
+    authorization: str | None,
+    settings: Settings,
+    required_scope: str,
+    claim_defaults: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    alternative_scope: str | None = None,
 ) -> Principal:
     """Validate a Gate OAuth access token and map its claims to an explicit principal."""
 
@@ -42,10 +48,13 @@ async def authenticate_mcp_oauth(
         )
     try:
         claims = await asyncio.to_thread(_decode_access_token, token, settings)
+        if claim_defaults is not None:
+            claims = claim_defaults(claims)
         return _principal_from_claims(
             claims=claims,
             settings=settings,
             required_scope=required_scope,
+            alternative_scope=alternative_scope,
         )
     except McpOAuthError:
         raise
@@ -101,10 +110,11 @@ def _allowed_algorithms(value: str) -> list[str]:
 
 
 def _principal_from_claims(
-    *, claims: dict[str, Any], settings: Settings, required_scope: str
+    *, claims: dict[str, Any], settings: Settings, required_scope: str,
+    alternative_scope: str | None = None,
 ) -> Principal:
     scopes = _claim_scopes(claims)
-    if required_scope not in scopes:
+    if required_scope not in scopes and alternative_scope not in scopes:
         raise McpOAuthError(
             error="insufficient_scope",
             description=f"The Gate access token requires scope {required_scope}",
@@ -127,12 +137,30 @@ def _principal_from_claims(
             claims.get(settings.mcp_oauth_project_ids_claim),
             claim_name=settings.mcp_oauth_project_ids_claim,
         ),
+        account_ids_restricted=settings.mcp_oauth_account_ids_claim in claims,
+        project_ids_restricted=settings.mcp_oauth_project_ids_claim in claims,
     )
+    issuer = claims.get("iss")
+    client = claims.get("azp", claims.get("client_id"))
+    if required_scope.startswith("gate:personal:"):
+        if (
+            not isinstance(issuer, str)
+            or not issuer
+            or len(issuer) > 2048
+            or not isinstance(client, str)
+            or not client.strip()
+            or len(client) > 256
+            or client != client.strip()
+            or ("azp" in claims and "client_id" in claims and claims["azp"] != claims["client_id"])
+        ):
+            raise ValueError("OAuth personal client identity is missing or ambiguous")
     return Principal(
         subject=subject.strip(),
         auth_method="oauth2",
         scopes=scopes,
         access_scope=access_scope,
+        oauth_issuer=issuer if isinstance(issuer, str) else None,
+        oauth_client_id=client if isinstance(client, str) else None,
     )
 
 

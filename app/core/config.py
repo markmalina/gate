@@ -72,6 +72,33 @@ class Settings(BaseSettings):
     action_bearer_token: str = Field(default="", validation_alias="ACTION_BEARER_TOKEN")
     admin_bearer_token: str = Field(default="", validation_alias="ADMIN_BEARER_TOKEN")
     gate_mcp_enabled: bool = Field(default=False, validation_alias="GATE_MCP_ENABLED")
+    gate_personal_command_tools_enabled: bool = Field(
+        default=False, validation_alias="GATE_PERSONAL_COMMAND_TOOLS_ENABLED"
+    )
+    gate_personal_product_bridge_token: SecretStr = Field(
+        default=SecretStr(""), validation_alias="GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN"
+    )
+    gate_personal_by_tools_enabled: bool = Field(
+        default=False, validation_alias="GATE_PERSONAL_BY_TOOLS_ENABLED"
+    )
+    gate_personal_group_tools_enabled: bool = Field(
+        default=False, validation_alias="GATE_PERSONAL_GROUP_TOOLS_ENABLED"
+    )
+    gate_personal_dialog_catalog_enabled: bool = Field(
+        default=True, validation_alias="GATE_PERSONAL_DIALOG_CATALOG_ENABLED"
+    )
+    gate_personal_ru_history_enabled: bool = Field(
+        default=True, validation_alias="GATE_PERSONAL_RU_HISTORY_ENABLED"
+    )
+    gate_personal_ru_events_enabled: bool = Field(
+        default=False, validation_alias="GATE_PERSONAL_RU_EVENTS_ENABLED"
+    )
+    gate_personal_ru_text_enabled: bool = Field(
+        default=True, validation_alias="GATE_PERSONAL_RU_TEXT_ENABLED"
+    )
+    gate_personal_owner_media_tools_enabled: bool = Field(
+        default=False, validation_alias="GATE_PERSONAL_OWNER_MEDIA_TOOLS_ENABLED"
+    )
     mcp_auth_mode: str = Field(default="temporary_bearer", validation_alias="MCP_AUTH_MODE")
     mcp_authorization_server: str = Field(default="", validation_alias="MCP_AUTHORIZATION_SERVER")
     mcp_public_resource_url: str = Field(default="", validation_alias="MCP_PUBLIC_RESOURCE_URL")
@@ -607,6 +634,12 @@ class Settings(BaseSettings):
         default="",
         max_length=64,
         validation_alias="GATE_WATCH_VOICE_ACTIONS_WORKFLOW_SHA256",
+    )
+    gate_watch_voice_work_mcp_enabled: bool = Field(
+        default=False, validation_alias="GATE_WATCH_VOICE_WORK_MCP_ENABLED"
+    )
+    gate_watch_voice_work_owner_subject: SecretStr = Field(
+        default=SecretStr(""), repr=False, validation_alias="GATE_WATCH_VOICE_WORK_OWNER_SUBJECT"
     )
     gate_watch_voice_enabled: bool = Field(
         default=False, validation_alias="GATE_WATCH_VOICE_ENABLED"

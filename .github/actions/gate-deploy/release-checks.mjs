@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { RU_RELEASE, TARGETS } from "./gate-deploy.mjs";
 
 const SHA = /^[0-9a-f]{40}$/u;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -43,6 +44,10 @@ export function verifySource(context) {
 
 export function verifyReleaseReceipt({ receiptBytes, digestBytes, outputDigest, outputResult, context }) {
   const approved = verifySource(context);
+  const target = context.target ?? "gate";
+  requireCheck(target === "gate" || target === RU_RELEASE.target);
+  const service = target === "gate" ? TARGETS.gate : RU_RELEASE;
+  const environment = target === "gate" ? "production" : RU_RELEASE.environment;
   requireCheck(typeof context.runId === "string" && RUN_ID.test(context.runId));
   requireCheck(Buffer.isBuffer(receiptBytes) && receiptBytes.length > 0
     && receiptBytes.length <= MAX_RECEIPT_BYTES);
@@ -62,8 +67,8 @@ export function verifyReleaseReceipt({ receiptBytes, digestBytes, outputDigest, 
   requireCheck(receiptBytes.equals(Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`, "utf8")));
   requireCheck(receipt.schemaVersion === "gate.local-deploy/v1"
     && receipt.sourceContract === "gate.public-local-executor.v1"
-    && receipt.operation === "DEPLOY_CURRENT_MAIN" && receipt.environment === "production"
-    && receipt.target === "gate" && receipt.result === "SUCCEEDED"
+    && receipt.operation === "DEPLOY_CURRENT_MAIN" && receipt.environment === environment
+    && receipt.target === target && receipt.result === "SUCCEEDED"
     && outputResult === receipt.result && receipt.diagnostic === null
     && receipt.expectedSourceSha === approved && receipt.executorSha === context.executorSha
     && receipt.runId === context.runId && receipt.executorRepository === "markmalina/gate"
@@ -75,8 +80,8 @@ export function verifyReleaseReceipt({ receiptBytes, digestBytes, outputDigest, 
   requireCheck(Array.isArray(receipt.deployments) && receipt.deployments.length === 1);
   const deployment = receipt.deployments[0];
   requireCheck(exactKeys(deployment, DEPLOYMENT_KEYS)
-    && deployment.name === "gate" && deployment.repository === "markmalina/gate"
-    && deployment.serviceId === "099cbf8c-1d94-43fe-8714-90725bf93998"
+    && deployment.name === target && deployment.repository === "markmalina/gate"
+    && deployment.serviceId === service.serviceId
     && deployment.sha === approved && deployment.status === "SUCCESS"
     && typeof deployment.deploymentId === "string" && UUID.test(deployment.deploymentId));
   return receipt;
@@ -108,6 +113,7 @@ export function verifyReceiptFiles(environment = process.env) {
       workflowSha: environment.WORKFLOW_SHA,
       checkedOutSha: environment.CHECKED_OUT_SHA,
       runId: environment.RUN_ID,
+      target: environment.APPROVED_TARGET,
     },
   });
 }

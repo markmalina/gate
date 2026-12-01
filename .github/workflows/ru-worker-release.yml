@@ -1,0 +1,97 @@
+name: Gate RU Worker Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  deploy:
+    if: >-
+      ${{
+        vars.GATE_RU_AUTO_RELEASE == 'true' &&
+        github.repository == 'markmalina/gate' &&
+        github.repository_id == '1293746267' &&
+        github.ref == 'refs/heads/main' &&
+        github.run_attempt == 1 &&
+        github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.run_attempt == 1 &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.id == 1293746267 &&
+        github.event.workflow_run.head_sha == github.sha
+      }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    concurrency:
+      group: gate-ru-worker-release
+      cancel-in-progress: false
+    environment: gate-ru-worker
+    steps:
+      - name: Checkout verified main
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify current workflow and checked source
+        id: source
+        env:
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CI_RUN_ID: ${{ github.event.workflow_run.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_SHA" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api --paginate "repos/markmalina/gate/actions/runs/$CI_RUN_ID/jobs?per_page=100" |
+            jq -es '[.[].jobs[] | select(.name == "backend")] |
+              length == 1 and .[0].conclusion == "success"' >/dev/null
+          echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy only the existing RU worker
+        id: deploy
+        continue-on-error: true
+        uses: ./.github/actions/gate-deploy
+        with:
+          target: gate-ru
+          executor-source-sha: ${{ steps.source.outputs.sha }}
+          expected-source-sha: ${{ steps.source.outputs.sha }}
+        env:
+          RAILWAY_PROJECT_TOKEN: ${{ secrets.RAILWAY_RU_PROJECT_TOKEN }}
+          AGENT_OPS_SOURCE_GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Save receipt
+        if: ${{ always() && steps.deploy.outputs.receipt-path != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gate-ru-worker-release-${{ github.run_id }}
+          path: |
+            ops-fast-deploy-receipt.json
+            ops-fast-deploy-receipt.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Accept terminal result
+        if: ${{ always() }}
+        env:
+          RESULT: ${{ steps.deploy.outputs.result }}
+          RECEIPT: ${{ steps.deploy.outputs.receipt-digest }}
+          APPROVED_TARGET: gate-ru
+          APPROVED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          EXECUTOR_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CHECKED_OUT_SHA: ${{ steps.source.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: node .github/actions/gate-deploy/release-checks.mjs

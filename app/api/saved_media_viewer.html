@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Оригинал из «Избранного»</title>
+<style>
+  :root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
+  body { margin: 0; padding: 12px; }
+  button { font: inherit; }
+  video, audio { display: block; width: 100%; max-height: 340px; margin-block: 8px; }
+  p { margin: 8px 0; }
+  #status { overflow-wrap: anywhere; }
+  [hidden] { display: none; }
+</style>
+<main>
+  <button id="open" disabled>Открыть оригинал</button>
+  <p id="status" role="status" aria-live="polite"></p>
+  <div id="player"></div>
+  <button id="save" hidden>Скачать оригинал</button>
+</main>
+<script>
+  const blockSize = 1024 * 1024;
+  const maxSize = 100 * blockSize;
+  const maxInlineRetry = 12 * blockSize;
+  const pending = new Map();
+  const status = document.getElementById("status");
+  const player = document.getElementById("player");
+  const rxMode = false;
+  const ownerMode = false;
+  const open = document.getElementById("open");
+  const save = document.getElementById("save");
+  let nextId = 1;
+  let media;
+  let objectUrl;
+  let loaded;
+  let host = {};
+  const loadErrors = new Map([
+    ["tool_timeout", "ChatGPT не ответил на запрос оригинала за 20 секунд."],
+    ["tool_failed", "ChatGPT отклонил запрос оригинала."],
+    ["missing_block_data", "Ответ ChatGPT не содержит байтов оригинала."],
+    ["invalid_block", "Полученные байты оригинала не прошли проверку."],
+    ["rx_worker_unavailable", "Gate не смог связаться с RU-исполнителем."],
+    ["session_owner_unavailable", "Сеанс Telegram RU занят. Можно повторить позже."],
+    ["rx_attachment_unavailable", "Gate не получил оригинал из Telegram."],
+    ["rx_attachment_protected", "Telegram ограничивает доступ к этому вложению."],
+    ["owner_attachment_protected", "Telegram ограничивает доступ к этому вложению."],
+  ]);
+
+  function notify(method, params) {
+    parent.postMessage({jsonrpc: "2.0", method, params}, "*");
+  }
+
+  function call(method, params) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("tool_timeout"));
+      }, 20000);
+      pending.set(id, {resolve, reject, timer});
+      parent.postMessage({jsonrpc: "2.0", id, method, params}, "*");
+    });
+  }
+
+  window.addEventListener("message", ({source, data}) => {
+    if (source !== parent || data?.jsonrpc !== "2.0") return;
+    const request = pending.get(data.id);
+    if (request) {
+      clearTimeout(request.timer);
+      pending.delete(data.id);
+      if (data.error) request.reject(new Error("tool_failed"));
+      else request.resolve(data.result);
+    }
+    if (data.method === "ui/notifications/tool-result") {
+      const selected = data.params?._meta?.media;
+      if (!selected || !Number.isSafeInteger(selected.size) || selected.size <= 0) return;
+      media = selected;
+      open.disabled = media.size > maxSize;
+      status.textContent = open.disabled ? "Этот файл превышает лимит просмотра в Work (100 МиБ)." : "";
+    }
+  });
+
+  call("ui/initialize", {
+    appInfo: {name: "RU Saved Messages media", version: "1.0.0"},
+    appCapabilities: {},
+    protocolVersion: "2026-01-26",
+  }).then(({hostCapabilities}) => {
+    host = hostCapabilities ?? {};
+    notify("ui/notifications/initialized", {});
+    new ResizeObserver(() => {
+      notify("ui/notifications/size-changed", {height: document.documentElement.scrollHeight});
+    }).observe(document.querySelector("main"));
+  }).catch(() => {
+    status.textContent = "Work не подключил карточку просмотра.";
+  });
+
+  function toDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function displayHash(blob) {
+    const hashing = globalThis.crypto?.subtle;
+    if (!hashing) return null;
+    try {
+      const digest = await hashing.digest("SHA-256", await blob.arrayBuffer());
+      return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+    } catch {
+      return null;
+    }
+  }
+
+  function downloadMode() {
+    if (host.downloadFile) return "file";
+    const files = window.openai;
+    if (ownerMode && typeof files?.uploadFile === "function"
+        && typeof files.getFileDownloadUrl === "function"
+        && (host.openLinks || typeof files.openExternal === "function")) {
+      return "chatgpt";
+    }
+    return null;
+  }
+
+  function showDownload() {
+    const mode = downloadMode();
+    save.hidden = !mode;
+    save.textContent = "Скачать оригинал";
+    if (mode === "chatgpt") {
+      save.textContent = loaded?.downloadUrl ? "Открыть файл для скачивания" : "Подготовить скачивание";
+    }
+    return mode;
+  }
+
+  async function prepareChatGPTDownload(item) {
+    const files = window.openai;
+    if (!item.fileId) {
+      status.textContent = "Передаю оригинал в ChatGPT…";
+      try {
+        const original = new File([item.blob], item.file.filename, {type: item.file.mime_type});
+        const {fileId} = await files.uploadFile(original, {library: false});
+        if (typeof fileId !== "string" || !fileId) throw new Error("missing_file_id");
+        item.fileId = fileId;
+      } catch {
+        status.textContent = "ChatGPT не принял файл для скачивания. Можно повторить.";
+        return;
+      }
+    }
+    status.textContent = "Запрашиваю ссылку на оригинал…";
+    let response;
+    try {
+      response = await files.getFileDownloadUrl({fileId: item.fileId});
+    } catch {
+      status.textContent = "В ChatGPT запрос временной ссылки завершился ошибкой.";
+      return;
+    }
+    const downloadUrl = response?.downloadUrl;
+    if (typeof downloadUrl !== "string" || !downloadUrl) {
+      status.textContent = "ChatGPT вернул ответ без временной ссылки.";
+      return;
+    }
+    let url;
+    try {
+      url = new URL(downloadUrl);
+    } catch {
+      status.textContent = "ChatGPT вернул временную ссылку в неверном формате.";
+      return;
+    }
+    if (url.protocol !== "https:" || url.port || url.username || url.password) {
+      status.textContent = "Карточка отклонила временную ссылку из-за небезопасных параметров.";
+      return;
+    }
+    if (!["chatgpt.com", "oaiusercontent.com"].some(
+      (domain) => url.hostname === domain || url.hostname.endsWith("." + domain),
+    )) {
+      const {hostname} = url;
+      const dnsHostname = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.?$/;
+      const detail = hostname.length <= 253 && dnsHostname.test(hostname) ? ` (${hostname})` : "";
+      status.textContent = `Карточка отклонила ссылку: домен временной ссылки не разрешён${detail}.`;
+      return;
+    }
+    // Keep the signed URL verbatim. Open it on a separate user click.
+    item.downloadUrl = downloadUrl;
+    status.textContent = `${item.file.filename} · ссылка готова к открытию.`;
+  }
+
+  async function openChatGPTDownload(downloadUrl) {
+    return host.openLinks
+      ? await call("ui/open-link", {url: downloadUrl})
+      : await window.openai.openExternal({href: downloadUrl, redirectUrl: false});
+  }
+
+  save.addEventListener("click", async () => {
+    const mode = downloadMode();
+    if (!loaded || !mode) return;
+    const item = loaded;
+    let failure = "Work не смог начать скачивание.";
+    save.disabled = true;
+    try {
+      if (mode === "chatgpt") {
+        if (item.downloadUrl) {
+          const url = item.downloadUrl;
+          delete item.downloadUrl;
+          failure = "ChatGPT не открыл ссылку для скачивания. Можно запросить новую.";
+          const result = await openChatGPTDownload(url);
+          if (result?.isError) throw new Error("link_denied");
+          status.textContent = "Запрос на открытие файла передан в ChatGPT.";
+        } else {
+          await prepareChatGPTDownload(item);
+        }
+        return;
+      }
+      const {file, blob} = item;
+      const url = await toDataUrl(blob);
+      const result = await call("ui/download-file", {
+        contents: [{
+          type: "resource",
+          resource: {
+            uri: "file:///" + encodeURIComponent(file.filename),
+            mimeType: file.mime_type,
+            blob: url.slice(url.indexOf(",") + 1),
+          },
+        }],
+      });
+      status.textContent = result?.isError
+        ? "Work не смог начать скачивание."
+        : "Запрос на скачивание передан в Work.";
+    } catch {
+      status.textContent = failure;
+    } finally {
+      save.disabled = false;
+      showDownload();
+    }
+  });
+
+  open.addEventListener("click", async () => {
+    if (!media) return;
+    open.disabled = true;
+    const file = media;
+    const parts = [];
+    try {
+      for (let offset = 0; offset < file.size; offset += blockSize) {
+        const length = Math.min(blockSize, file.size - offset);
+        status.textContent = `Загружаю оригинал · ${Math.floor(100 * offset / file.size)}%`;
+        const block = await call("tools/call", {
+          name: "gate_saved_media_view_chunk",
+          arguments: {message_id: file.message_id, attachment_ref: file.attachment_ref, offset, length},
+        });
+        if (block?.isError) throw new Error(block.structuredContent?.error);
+        if (block?.structuredContent?.offset !== offset || block.structuredContent.size !== file.size) {
+          throw new Error("invalid_block");
+        }
+        const encoded = block._meta?.base64;
+        if (typeof encoded !== "string") throw new Error("missing_block_data");
+        let bytes;
+        try {
+          bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+        } catch {
+          throw new Error("invalid_block");
+        }
+        if (bytes.length !== length) throw new Error("invalid_block");
+        parts.push(bytes);
+      }
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = undefined;
+      const blob = new Blob(parts, {type: file.mime_type});
+      loaded = {file, blob};
+      if (rxMode && !/^(audio|video)\//.test(file.mime_type)) {
+        if (/^image\/(png|jpeg|gif|webp)$/.test(file.mime_type)) {
+          const image = document.createElement("img");
+          image.alt = file.filename;
+          image.style.maxWidth = "100%";
+          objectUrl = URL.createObjectURL(blob);
+          image.src = objectUrl;
+          player.replaceChildren(image);
+        }
+        const mode = showDownload();
+        const hash = await displayHash(blob);
+        const fingerprint = hash ? `SHA-256 ${hash}` : "SHA-256 недоступен в этом клиенте";
+        const unavailable = ownerMode && !mode ? " · Скачивание из карточки здесь недоступно." : "";
+        status.textContent = `${file.filename} · ${fingerprint}${unavailable}`;
+        open.hidden = true;
+        return;
+      }
+      objectUrl = URL.createObjectURL(blob);
+      const element = document.createElement(file.mime_type.startsWith("audio/") ? "audio" : "video");
+      element.controls = true;
+      element.playsInline = true;
+      element.src = objectUrl;
+      let triedInline = false;
+      element.addEventListener("error", async () => {
+        if (!triedInline && file.size <= maxInlineRetry) {
+          triedInline = true;
+          try {
+            element.src = await toDataUrl(blob);
+            return;
+          } catch {
+            // Report the host's playback and download availability below.
+          }
+        }
+        status.textContent = downloadMode()
+          ? "Видео или аудио не воспроизводится здесь. Можно скачать оригинал."
+          : "Work не смог воспроизвести файл и не поддерживает скачивание из карточки.";
+      });
+      player.replaceChildren(element);
+      showDownload();
+      status.textContent = "";
+      open.hidden = true;
+    } catch (error) {
+      const code = error?.message;
+      status.textContent = ["saved_media_reference_expired", "rx_reference_invalid_or_expired"].includes(code)
+        ? "Ссылка истекла. Запроси новую карточку этого вложения."
+        : loadErrors.get(code) ?? "Карточка не смогла открыть оригинал. Можно повторить.";
+    } finally {
+      open.disabled = false;
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  });
+</script>
+</html>

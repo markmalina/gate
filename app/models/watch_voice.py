@@ -29,6 +29,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.audio_processing import AudioProcessingMilestones
 from app.models.domain import Base
 
+WATCH_VOICE_SOURCE_LIMIT_BYTES = 50 * 1024 * 1024
+
 
 class WatchVoiceCursor(Base):
     __tablename__ = "watch_voice_cursors"
@@ -92,6 +94,17 @@ class WatchEarlyCard(Base):
     mark_pending_digest: Mapped[str | None] = mapped_column(String(64))
 
 
+class WatchWorkText(Base):
+    __tablename__ = "watch_work_texts"
+
+    event_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("watch_early_cards.id"), primary_key=True
+    )
+    transcript: Mapped[str] = mapped_column(Text)
+    transcript_sha256: Mapped[str] = mapped_column(String(64))
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class WatchEarlyRejection(Base):
     __tablename__ = "watch_early_rejections"
 
@@ -131,7 +144,10 @@ class WatchVoiceNote(AudioProcessingMilestones, Base):
             "revision",
             name="uq_watch_voice_source_revision",
         ),
-        CheckConstraint("size_bytes > 0 AND size_bytes <= 26214400", name="ck_watch_voice_size"),
+        CheckConstraint(
+            f"size_bytes > 0 AND size_bytes <= {WATCH_VOICE_SOURCE_LIMIT_BYTES}",
+            name="ck_watch_voice_size",
+        ),
         CheckConstraint(
             "transcription_state IN ('received','processing','transcribed','rejected','unknown')",
             name="ck_watch_voice_transcription",
