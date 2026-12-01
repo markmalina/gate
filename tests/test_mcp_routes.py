@@ -1317,23 +1317,26 @@ async def test_mcp_list_unanswered_returns_only_query_scoped_items(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("changes_during_read", [False, True])
+@pytest.mark.parametrize("changed", [None, "snapshot", "revision"])
 async def test_mcp_reply_context_shows_account_and_chronological_history(
     reply_context: FakeMcpSession,
     monkeypatch: pytest.MonkeyPatch,
-    changes_during_read: bool,
+    changed: str | None,
 ) -> None:
-    reads = 0
+    snapshots = iter(("101", "102" if changed == "snapshot" else "101"))
+    revisions = iter(("a" * 64, ("b" if changed == "revision" else "a") * 64))
+
     async def snapshot(*args, **kwargs):
-        nonlocal reads
-        reads += 1
-        return "102" if changes_during_read and reads > 1 else "101"
+        return next(snapshots)
+    async def revision(*args, **kwargs):
+        return next(revisions)
     async def events(*args, **kwargs):
         return [], False, True
     async def read_issue(*args, **kwargs):
         return None
     # Chronology/schema unit test; real revision SQL is covered in PostgreSQL.
     monkeypatch.setattr("app.application.mcp_inbox.dialog_read_issue", read_issue)
+    monkeypatch.setattr("app.application.mcp_inbox.dialog_event_revision", revision)
     monkeypatch.setattr("app.application.mcp_inbox.dialog_snapshot", snapshot)
     monkeypatch.setattr("app.application.mcp_inbox.recent_dialog_events", events)
     response = await _post(
@@ -1354,8 +1357,9 @@ async def test_mcp_reply_context_shows_account_and_chronological_history(
     result = response.json()["result"]
     structured = result["structuredContent"]
     _assert_valid_output("gate_get_reply_context", structured)
-    assert structured["context_ready"] is (not changes_during_read)
-    assert (structured["context_snapshot"] is None) is changes_during_read
+    assert structured["context_ready"] is (changed is None)
+    assert structured["context_snapshot"] == ("101" if changed is None else None)
+    assert structured["context_revision"] == ("a" * 64 if changed is None else None)
     assert structured["account"]["label"] == "RU"
     assert structured["counterparty"]["label"] == "Аня — бухгалтер"
     assert {
