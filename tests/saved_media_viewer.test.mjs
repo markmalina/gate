@@ -142,6 +142,10 @@ test("the card identifies download URL failures without exposing the URL or host
     [() => ({ downloadUrl: "" }), /ответ без временной ссылки/],
     [() => ({ downloadUrl: 17 }), /ответ без временной ссылки/],
     [() => ({ downloadUrl: signedMarker }), /временную ссылку в неверном формате/],
+    [
+      () => ({ downloadUrl: `https://[fd00::1]/file?sig=${signedMarker}` }),
+      /^Карточка отклонила ссылку: домен временной ссылки не разрешён\.$/,
+    ],
   ];
   for (const unsafeUrl of [
     "http://files.oaiusercontent.com/file",
@@ -165,6 +169,23 @@ test("the card identifies download URL failures without exposing the URL or host
     assert.equal(save.textContent, "Подготовить скачивание");
     assert.equal(requests.some(({ method }) => method === "ui/open-link"), false);
   }
+});
+
+test("an unconfigured download origin reveals its DNS hostname without opening the link", async () => {
+  const hostname = "fixture-account.blob.core.windows.net";
+  const url = `https://${hostname}/fixture-path/fixture.pdf?sig=fixture-signature#fixture-fragment`;
+  const { save, status, requests } = await card({
+    host: { openLinks: {} },
+    openai: {
+      uploadFile: () => ({ fileId: "fixture-id" }),
+      getFileDownloadUrl: () => ({ downloadUrl: url }),
+    },
+  });
+  await save.click();
+  assert.equal(status.textContent,
+    `Карточка отклонила ссылку: домен временной ссылки не разрешён (${hostname}).`);
+  assert.equal(save.textContent, "Подготовить скачивание");
+  assert.equal(requests.some(({ method }) => method === "ui/open-link"), false);
 });
 
 test("PDF remains downloadable when the client cannot hash or create a preview URL", async () => {
