@@ -299,7 +299,6 @@ class RuCloudWorker:
         *,
         store: SqlCommandStore,
         cipher: SessionCipher,
-        session_generation: int,
         expected_provider_user_id: int,
         client_factory: Callable[[Any], RuntimeClient],
         enabled: bool = False,
@@ -322,7 +321,6 @@ class RuCloudWorker:
             raise CommandRuntimeError("worker_configuration_invalid")
         self.store = store
         self.cipher = cipher
-        self.session_generation = session_generation
         self.expected_owner = expected_provider_user_id
         self.client_factory = client_factory
         self.enabled = enabled
@@ -592,7 +590,6 @@ class RuCloudWorker:
     async def _open_session(self, token: LeaseToken) -> Any:
         session = await open_encrypted_session(
             scope=self.store.scope,
-            generation=self.session_generation,
             cipher=self.cipher,
             repository=self.store,
         )

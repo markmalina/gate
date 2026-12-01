@@ -307,7 +307,9 @@ class MemoryRepository:
         if self.fail:
             raise RuntimeError("synthetic-sensitive-provider-detail")
         assert expected_revision == self.record.revision
-        self.record = EncryptedSessionRecord(ciphertext, expected_revision + 1, key_version, state)
+        self.record = EncryptedSessionRecord(
+            ciphertext, expected_revision + 1, key_version, state, self.record.generation,
+        )
         return self.record.revision
 
 
@@ -319,7 +321,7 @@ async def test_actual_telethon_callback_roundtrip_dc_change_close_and_transient_
 
     repo = MemoryRepository(await runtime.store.load(runtime.scope))
     session = await open_encrypted_session(
-        scope=runtime.scope, generation=1, cipher=runtime.cipher, repository=repo
+        scope=runtime.scope, cipher=runtime.cipher, repository=repo
     )
     session.set_dc(2, "149.154.167.51", 443)
     client = TelegramClient(session, 123, "a" * 32, receive_updates=False)
@@ -348,7 +350,7 @@ async def test_actual_telethon_callback_roundtrip_dc_change_close_and_transient_
 async def test_session_failure_poisoning_redaction_and_scope_tamper(runtime):
     repo = MemoryRepository(await runtime.store.load(runtime.scope))
     session = await open_encrypted_session(
-        scope=runtime.scope, generation=1, cipher=runtime.cipher, repository=repo
+        scope=runtime.scope, cipher=runtime.cipher, repository=repo
     )
     repo.fail = True
     for _ in range(2):
@@ -393,7 +395,6 @@ def worker(runtime, client, *, enabled=True, saved_messages=None, clock=lambda: 
     return RuCloudWorker(
         store=runtime.store,
         cipher=runtime.cipher,
-        session_generation=1,
         expected_provider_user_id=42,
         client_factory=lambda session: client,
         enabled=enabled,
@@ -411,6 +412,41 @@ async def test_worker_default_off_constructs_no_client_and_no_lease(runtime):
     token = await runtime.store.acquire_owner(now=NOW, ttl=TTL)
     await runtime.store.release_disconnected_owner(token)
     assert "a" * 32 not in repr(TelegramApplication(123, "a" * 32))
+
+
+@pytest.mark.anyio
+async def test_worker_opens_replaced_generation_and_persists_it(runtime):
+    from telethon.crypto import AuthKey
+    from telethon.sessions import StringSession
+
+    replacement = StringSession()
+    replacement.set_dc(2, "149.154.167.51", 443)
+    replacement.auth_key = AuthKey(bytes(range(256)))
+    assert await runtime.store.replace_disconnected_session(
+        cipher=runtime.cipher, session_value=replacement.save(), expected_generation=1,
+    ) == 2
+    stop = asyncio.Event()
+    client = FakeClient(stop)
+    runner = worker(runtime, client)
+    opened = []
+
+    def create_client(session):
+        opened.append(session)
+        return client
+
+    async def disconnect():
+        await opened[0].close()
+        client.connected = False
+
+    runner.client_factory = create_client
+    client.disconnect = disconnect
+    assert (await runner.run_until(stop)).state == "disconnected"
+    assert len(opened) == 1 and opened[0].auth_key.key == replacement.auth_key.key
+    record = await runtime.store.load(runtime.scope)
+    assert record.generation == 2 and record.revision == 2
+    assert runtime.cipher.unseal(
+        runtime.scope, ciphertext=record.ciphertext, generation=2,
+    ) == replacement.save()
 
 
 @pytest.mark.anyio
@@ -454,7 +490,7 @@ async def test_worker_disconnect_failure_latches_ownership(runtime):
 async def test_session_cancelled_commit_is_poisoned_and_preserves_cancellation(runtime):
     repo = MemoryRepository(await runtime.store.load(runtime.scope))
     session = await open_encrypted_session(
-        scope=runtime.scope, generation=1, cipher=runtime.cipher, repository=repo
+        scope=runtime.scope, cipher=runtime.cipher, repository=repo
     )
 
     async def cancelled_commit(*args, **kwargs):
@@ -471,7 +507,7 @@ async def test_session_cancelled_commit_is_poisoned_and_preserves_cancellation(r
 async def test_session_concurrent_saves_serialize_and_invalid_format_is_redacted(runtime):
     repo = MemoryRepository(await runtime.store.load(runtime.scope))
     session = await open_encrypted_session(
-        scope=runtime.scope, generation=1, cipher=runtime.cipher, repository=repo
+        scope=runtime.scope, cipher=runtime.cipher, repository=repo
     )
     await asyncio.gather(*(session.save() for _ in range(5)))
     assert repo.record.revision == 5 and repo.record.state == "transition"
@@ -480,10 +516,11 @@ async def test_session_concurrent_saves_serialize_and_invalid_format_is_redacted
         6,
         runtime.cipher.key_version,
         "prepared",
+        1,
     )
     with pytest.raises(CommandRuntimeError, match="session_format_invalid"):
         await open_encrypted_session(
-            scope=runtime.scope, generation=1, cipher=runtime.cipher, repository=repo
+            scope=runtime.scope, cipher=runtime.cipher, repository=repo
         )
 
 

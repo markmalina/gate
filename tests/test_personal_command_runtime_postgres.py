@@ -27,6 +27,7 @@ from app.personal_telegram.command_store import (
     PersonalRuntimeBase,
     RuntimeAttemptRow,
     RuntimeBindingRow,
+    RuntimeOperationRow,
     SqlCommandStore,
 )
 from app.personal_telegram.grant_registry import SqlGrantRegistry
@@ -37,6 +38,7 @@ from app.personal_telegram.saved_messages_dispatch import (
 from app.personal_telegram.session_persistence import SessionCipher
 from cryptography.fernet import Fernet
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 NOW = datetime(2026, 10, 11, 21, tzinfo=UTC)
@@ -257,6 +259,69 @@ async def test_postgres_stale_session_revision_cannot_overwrite_new_credential(p
         == 1
     )
     assert (await pg_runtime.store.load(pg_runtime.scope)).revision == 1
+
+
+@pytest.mark.anyio
+async def test_postgres_recovery_replaces_only_a_disconnected_generation(pg_runtime):
+    store, scope, cipher = pg_runtime.store, pg_runtime.scope, pg_runtime.cipher
+    operation = await prepare(pg_runtime, "preserve-unknown")
+    async with pg_runtime.sessions.begin() as session:
+        row = await session.get(RuntimeOperationRow, operation.operation_id)
+        row.state, row.error_code, row.receipt_ref = "unknown", "synthetic-unknown", "receipt-42"
+
+    async def replace(candidate="replacement"):
+        return await store.replace_disconnected_session(
+            cipher=cipher, session_value=candidate, expected_generation=1,
+        )
+
+    token = await store.acquire_owner(now=NOW, ttl=TTL)
+    await store.renew_owner(token, now=NOW, ttl=TTL, health="ready", verified=True)
+    async with pg_runtime.sessions.begin() as session:
+        binding = await session.get(RuntimeBindingRow, scope.binding_id)
+        binding.lease_expires_at = NOW - TTL
+    with pytest.raises(CommandRuntimeError, match="session_owner_unavailable"):
+        await replace()
+    await store.release_disconnected_owner(token)
+    await store.require_recovery_ready(1, cipher=cipher)
+
+    async with pg_runtime.sessions.begin() as session:
+        await session.execute(text("""
+            CREATE FUNCTION deny_test_rotation() RETURNS trigger AS $$
+            BEGIN RAISE EXCEPTION 'synthetic rollback'; END;
+            $$ LANGUAGE plpgsql
+        """))
+        await session.execute(text("""
+            CREATE TRIGGER deny_test_rotation BEFORE UPDATE OF session_generation
+            ON personal_command_bindings FOR EACH ROW EXECUTE FUNCTION deny_test_rotation()
+        """))
+    before = await store.load(scope)
+    with pytest.raises(DBAPIError, match="synthetic rollback"):
+        await replace()
+    assert await store.load(scope) == before
+    async with pg_runtime.sessions.begin() as session:
+        await session.execute(text("DROP TRIGGER deny_test_rotation ON personal_command_bindings"))
+
+    results = await asyncio.gather(replace(), replace(), return_exceptions=True)
+    assert results == [2, 2]
+    with pytest.raises(CommandRuntimeError, match="ru_recovery_generation_conflict"):
+        await replace("different-candidate")
+    record = await store.load(scope)
+    assert record.generation == 2 and record.revision == before.revision + 1
+    assert cipher.unseal(scope, ciphertext=record.ciphertext, generation=2) == "replacement"
+    with pytest.raises(CommandRuntimeError, match="session_revision_conflict"):
+        await store.compare_and_swap(
+            scope, expected_revision=before.revision, ciphertext=before.ciphertext,
+            key_version=before.key_version, state="prepared",
+        )
+    async with pg_runtime.sessions() as session:
+        binding = await session.get(RuntimeBindingRow, scope.binding_id)
+        assert binding.last_verified_at is None and binding.last_verified_generation is None
+        assert binding.lease_generation == token.generation
+        assert binding.health_state == "disconnected"
+        row = await session.get(RuntimeOperationRow, operation.operation_id)
+        assert (row.state, row.error_code, row.receipt_ref) == (
+            "unknown", "synthetic-unknown", "receipt-42",
+        )
 
 
 @pytest.mark.anyio

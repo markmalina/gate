@@ -23,6 +23,7 @@ from urllib.parse import parse_qs
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from sqlalchemy.exc import SQLAlchemyError
 from telethon import TelegramClient  # type: ignore[import-untyped]
 from telethon.errors import (  # type: ignore[import-untyped]
     FloodWaitError,
@@ -51,8 +52,10 @@ from app.personal_telegram.s2_lifecycle_canary import (
     start_s2_status_worker,
     stop_s2_status_worker,
 )
+from app.personal_telegram.s2_session_recovery import SessionRecovery
 from app.personal_telegram.s2_session_vault import (
     ENVELOPE,
+    RECOVERY_GENERATION,
     SESSION_REF,
     VAULT,
     read_s2_session,
@@ -108,6 +111,11 @@ class Config:
     origin: str
     vault: Path
     status_token: str = ""
+    recovery: SessionRecovery | None = None
+
+    @property
+    def envelope_path(self) -> Path:
+        return self.vault / (f"{self.recovery.session_ref}.bin" if self.recovery else ENVELOPE)
 
     @classmethod
     def read(cls) -> Config | None:
@@ -131,9 +139,14 @@ class Config:
             )
             app.validate()
             cipher = Fernet(os.environ["GATE_S2_SESSION_KEY"].encode("ascii"))
+            recovery = SessionRecovery.read(os.environ) if os.getenv(RECOVERY_GENERATION) else None
         except (KeyError, ValueError, RuntimeError, OSError):
             return None
-        return cls(app, phone[1:], access, cipher, f"https://{origin}", VAULT, status_token)
+        if recovery is not None:
+            status_token = ""
+        return cls(
+            app, phone[1:], access, cipher, f"https://{origin}", VAULT, status_token, recovery,
+        )
 
 
 def page(message: str, form: str = "", *, status: int = 200, refresh: bool = False) -> HTMLResponse:
@@ -169,7 +182,7 @@ def save_envelope(config: Config, *, owner_id: int, session: str) -> None:
         "schema": SCHEMA,
         "api_id": config.application.api_id,
         "owner_user_id": owner_id,
-        "session_ref": SESSION_REF,
+        "session_ref": config.recovery.session_ref if config.recovery else SESSION_REF,
         "session": session,
     }
     temporary = config.vault / f".enrollment-{secrets.token_hex(8)}"
@@ -179,7 +192,7 @@ def save_envelope(config: Config, *, owner_id: int, session: str) -> None:
             handle.write(config.cipher.encrypt(json.dumps(payload).encode()))
             handle.flush()
             os.fsync(handle.fileno())
-        os.link(temporary, config.vault / ENVELOPE)
+        os.link(temporary, config.envelope_path)
         fd = os.open(config.vault, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
@@ -275,7 +288,7 @@ class Enrollment:
 
     @property
     def enrolled(self) -> bool:
-        return (self.config.vault / ENVELOPE).is_file()
+        return self.config.envelope_path.is_file()
 
     async def sign_in_by_code(self, client: Any) -> None:
         phone = f"+{self.config.phone}"
@@ -337,6 +350,7 @@ class Enrollment:
         )
         stored = False
         acted = False
+        disconnected = False
         try:
             async with asyncio.timeout(180):
                 await client.connect()
@@ -362,10 +376,20 @@ class Enrollment:
                     else:
                         raise ValueError("password_attempts")
                 owner = verify_owner(await client.get_me(), self.config.phone)
-                save_envelope(self.config, owner_id=owner, session=client.session.save())
+                session_value = client.session.save()
+                if self.config.recovery is not None:
+                    self.config.recovery.require_owner(owner)
+                    await asyncio.wait_for(client.disconnect(), timeout=7)
+                    if client.is_connected():
+                        raise CommandRuntimeError("session_disconnect_unconfirmed")
+                    disconnected = True
+                save_envelope(self.config, owner_id=owner, session=session_value)
                 stored = True
                 self.state = "bound"
-                LOG.info("s2_ru_mtproto_owner_verified")
+                LOG.info(
+                    "s2_ru_recovery_candidate_ready" if self.config.recovery is not None
+                    else "s2_ru_mtproto_owner_verified"
+                )
         except (TimeoutError, PhoneCodeExpiredError):
             self.state = "expired"
         except FloodWaitError as exc:
@@ -377,14 +401,17 @@ class Enrollment:
                 "unsupported_code_delivery": "unsupported_code_delivery",
                 "code_attempts": "code_failed",
             }.get(str(exc), "failed")
+        except CommandRuntimeError as exc:
+            self.state = "mismatch" if str(exc) == "ru_recovery_owner_mismatch" else "failed"
         except Exception:
             self.state = "failed"
         finally:
             if acted and not stored:
                 with suppress(Exception):
                     await asyncio.wait_for(client.log_out(), timeout=7)
-            with suppress(Exception):
-                await asyncio.wait_for(client.disconnect(), timeout=7)
+            if not disconnected:
+                with suppress(Exception):
+                    await asyncio.wait_for(client.disconnect(), timeout=7)
             self.image = None
             self.code_length = 0
             self.code_hint = ""
@@ -616,6 +643,8 @@ async def index(request: Request) -> Response:
     if active(request) is None:
         return page("Доступ владельца. Для входа по коду достаточно одного телефона.", ACCESS)
     if current.enrolled:
+        if current.config.recovery is not None:
+            return page("Вход подтверждён. Новая сессия сохранена и ожидает активации Gate.")
         return page("Российский аккаунт подтверждён Telegram. Сессия сохранена зашифрованной.")
     if current.state == "qr":
         return page(
@@ -638,7 +667,7 @@ async def index(request: Request) -> Response:
         {
             "ready": "Подключение российского аккаунта.",
             "expired": "Время подтверждения истекло. Запусти вход заново.",
-            "mismatch": "Telegram подтвердил другой номер. Проверь активный аккаунт на телефоне.",
+            "mismatch": "Telegram подтвердил другой аккаунт. Проверь активный аккаунт на телефоне.",
             "failed": "Telegram не подтвердил вход. Можно повторить.",
             "unsupported_code_delivery": "Telegram предложил другой способ входа. Выбери QR.",
             "code_throttled": "Telegram ограничил запросы кода. Подожди перед повтором.",
@@ -687,6 +716,11 @@ async def start(request: Request) -> Response:
             return RedirectResponse("/", status_code=303, headers=HEADERS)
         if current.attempts >= 4 or current.deadline - monotonic() < 180:
             return page("Окно проверки закрыто.", status=409)
+        if current.config.recovery is not None:
+            try:
+                await current.config.recovery.preflight()
+            except (CommandRuntimeError, OSError, SQLAlchemyError, TimeoutError, ValueError):
+                return page("Gate пока не готов к замене сессии.", status=409)
         if method == "code":
             now = monotonic()
             if now < current.next_code_after:

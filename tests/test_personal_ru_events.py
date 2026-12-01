@@ -136,7 +136,6 @@ class Harness:
         self.worker = RuCloudWorker(
             store=runtime.store,
             cipher=runtime.cipher,
-            session_generation=1,
             expected_provider_user_id=OWNER,
             client_factory=lambda session: self.client,
             enabled=True,

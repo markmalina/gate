@@ -41,7 +41,11 @@ from app.personal_telegram.command_store import (
     RuntimeBindingRow,
     SqlCommandStore,
 )
-from app.personal_telegram.s2_session_vault import SESSION_REF, open_runtime_s2_session
+from app.personal_telegram.s2_session_vault import (
+    RECOVERY_GENERATION,
+    SESSION_REF,
+    open_runtime_s2_session,
+)
 from app.personal_telegram.session_persistence import SessionCipher
 
 S2_DB_HOST = "gate-ru-store.railway.internal"
@@ -218,6 +222,7 @@ async def inspect_runtime(
             "runtime_connected": connected,
             "owner_lease_present": row.lease_owner is not None,
             "lease_generation": row.lease_generation,
+            "session_generation": row.session_generation,
             "last_successful_check": _utc(verified).isoformat() if verified is not None else None,
             "state": row.health_state,
             "send_enabled": False,
@@ -280,6 +285,8 @@ async def run(
     *,
     s2_owner: bool = False,
 ) -> dict[str, Any]:
+    if action != "inspect" and environment.get(RECOVERY_GENERATION):
+        raise CommandRuntimeError("ru_recovery_runtime_disabled")
     if action == "run" and environment.get("GATE_PERSONAL_RUNTIME_ENABLED", "").lower() != "true":
         return {"account": "RU", "state": "disabled"}
     from_volume = action in {"import-volume", "bootstrap-volume"} or s2_owner
@@ -321,7 +328,6 @@ async def run(
                 ),
             ),
             cipher=config.cipher(),
-            session_generation=1,
             expected_provider_user_id=config.expected_provider_owner,
             client_factory=lambda session: TelethonRuntimeClient(session, app),
             enabled=config.enabled,

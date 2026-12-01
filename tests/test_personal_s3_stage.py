@@ -292,6 +292,10 @@ async def test_prepared_account_and_exact_migration_are_required(config, staging
         "provider_calls": 0,
     }
     async with staging_db.begin() as session:
+        binding = await session.get(RuntimeBindingRow, config.binding_id)
+        binding.session_generation = 2
+    await journal.check_binding()
+    async with staging_db.begin() as session:
         await session.execute(text("UPDATE alembic_version SET version_num='0125'"))
     with pytest.raises(CommandRuntimeError, match="s3_stage_schema_mismatch"):
         await journal.check_binding()

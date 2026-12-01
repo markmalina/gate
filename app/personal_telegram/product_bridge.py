@@ -114,7 +114,7 @@ from app.personal_telegram.rx_operations import (
     WorkFileOriginError,
 )
 from app.personal_telegram.rx_telegram import TelegramRx
-from app.personal_telegram.s2_session_vault import require_s2_mount
+from app.personal_telegram.s2_session_vault import RECOVERY_GENERATION, require_s2_mount
 from app.personal_telegram.s3_stage import (
     S3StageJournal,
     S3StageSettings,
@@ -327,7 +327,7 @@ class ProductJournal(S3StageJournal):
     ) -> RuCloudWorker:
         if self.shared_worker is not None:
             return self.shared_worker
-        runtime, application = enrolled_runtime(self, config, environment)
+        runtime, application = enrolled_runtime(config, environment)
 
         def create_client(session: Any) -> TelethonRuntimeClient:
             if updates:
@@ -337,7 +337,6 @@ class ProductJournal(S3StageJournal):
         return RuCloudWorker(
             store=self.store,
             cipher=runtime.cipher(),
-            session_generation=1,
             expected_provider_user_id=runtime.expected_provider_owner,
             client_factory=create_client,
             enabled=True,
@@ -557,7 +556,9 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
     if environment.get("GATE_PERSONAL_PRODUCT_ENABLED") != "true":
         yield
         return
-    if any(environment.get(key, "").lower() not in {"", "false"} for key in COMPETING_MODES):
+    if environment.get(RECOVERY_GENERATION) or any(
+        environment.get(key, "").lower() not in {"", "false"} for key in COMPETING_MODES
+    ):
         raise CommandRuntimeError("personal_product_competing_runtime")
     require_s2_mount(environment)
     config = load_product_settings(environment)

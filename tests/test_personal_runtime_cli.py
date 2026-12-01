@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -29,7 +31,13 @@ from app.personal_telegram.s2_lifecycle_canary import (
     claim_canary,
     unavailable_database_environment,
 )
-from app.personal_telegram.s2_session_vault import ENVELOPE, SESSION_REF, read_s2_session
+from app.personal_telegram.s2_session_recovery import SessionRecovery
+from app.personal_telegram.s2_session_vault import (
+    ENVELOPE,
+    RECOVERY_GENERATION,
+    SESSION_REF,
+    read_s2_session,
+)
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -84,6 +92,62 @@ async def isolated():
 @pytest.mark.anyio
 async def test_run_off_has_no_configuration_or_external_effect():
     assert await run("run", 60, {}) == {"account": "RU", "state": "disabled"}
+    with pytest.raises(CommandRuntimeError, match="ru_recovery_runtime_disabled"):
+        await run("run", 60, {RECOVERY_GENERATION: "1"})
+
+
+@pytest.mark.anyio
+async def test_recovery_activation_validates_staged_envelope_and_is_replayable(
+    isolated, tmp_path, monkeypatch,
+):
+    from telethon.crypto import AuthKey
+    from telethon.sessions import StringSession
+
+    sessions, config, environment = isolated
+    await import_existing(sessions, config, environment)
+
+    @asynccontextmanager
+    async def database(database_url):
+        assert database_url == "unused"
+        yield SimpleNamespace(session_factory=sessions)
+
+    monkeypatch.setattr(
+        "app.personal_telegram.s2_session_recovery.database_runtime_lifespan", database,
+    )
+    recovery = SessionRecovery(config, 1)
+    await recovery.preflight()
+    vault_key = Fernet(Fernet.generate_key())
+    candidate = tmp_path / f"{recovery.session_ref}.bin"
+    replacement = StringSession()
+    replacement.set_dc(2, "149.154.167.51", 443)
+    replacement.auth_key = AuthKey(bytes(range(256)))
+    serialized = replacement.save()
+
+    def stage(*, ref=recovery.session_ref, owner=40, value=serialized):
+        candidate.write_bytes(vault_key.encrypt(json.dumps({
+            "schema": SCHEMA, "api_id": 100, "owner_user_id": owner,
+            "session_ref": ref, "session": value,
+        }).encode()))
+
+    stage(ref=SESSION_REF)
+    with pytest.raises(PersonalTelegramTransportError, match="s2_vault_identity_mismatch"):
+        await recovery.apply(tmp_path, vault_key)
+    stage(owner=41)
+    with pytest.raises(CommandRuntimeError, match="ru_recovery_owner_mismatch"):
+        await recovery.apply(tmp_path, vault_key)
+    stage(value="malformed")
+    with pytest.raises(CommandRuntimeError, match="ru_recovery_candidate_invalid"):
+        await recovery.apply(tmp_path, vault_key)
+    assert (await inspect_runtime(sessions, config))["session_generation"] == 1
+    stage()
+    for _ in range(2):
+        assert await recovery.apply(tmp_path, vault_key) == 2
+    status = await inspect_runtime(sessions, config)
+    assert status["session_generation"] == 2 and not status["runtime_connected"]
+    assert status["last_successful_check"] is None
+    async with sessions() as session:
+        row = await session.get(RuntimeBindingRow, config.binding_id)
+        assert row.revision == 1 and row.owner_subject == config.owner
 
 
 @pytest.mark.anyio

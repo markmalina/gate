@@ -178,7 +178,6 @@ class S3StageJournal(StageJournal):
                     RuntimeBindingRow.workspace == self.scope.workspace,
                     RuntimeBindingRow.owner_subject == self.scope.owner_subject,
                     RuntimeBindingRow.custody_state == "prepared",
-                    RuntimeBindingRow.session_generation == 1,
                 )
             )
             if binding is None:
@@ -312,14 +311,13 @@ async def run_stage(
         if approval is None:
             raise CommandRuntimeError("s3_exact_operation_required")
         deadline = await journal.check_queued(approval, readback_only=readback_only)
-        runtime, application = enrolled_runtime(journal, config, environment)
+        runtime, application = enrolled_runtime(config, environment)
         seconds = min(300, (deadline - utc_now()).total_seconds())
         if seconds <= 0:
             raise CommandRuntimeError("s3_approval_window_invalid")
         worker = RuCloudWorker(
             store=journal.store,
             cipher=runtime.cipher(),
-            session_generation=1,
             expected_provider_user_id=runtime.expected_provider_owner,
             client_factory=lambda session: TelethonRuntimeClient(session, application),
             enabled=True,
@@ -340,13 +338,13 @@ async def run_stage(
 
 
 def enrolled_runtime(
-    journal: S3StageJournal, config: S3StageSettings, environment: Mapping[str, str]
+    config: S3StageSettings, environment: Mapping[str, str]
 ) -> tuple[RuntimeSettings, TelegramApplication]:
     vault = open_runtime_s2_session(environment)
     runtime = RuntimeSettings(expected_provider_owner=vault.owner_user_id)  # type: ignore[call-arg]
     if (
         not runtime.enabled
-        or runtime.scope() != journal.scope
+        or runtime.scope() != config.scope()
         or runtime.database_url.get_secret_value() != config.database_url.get_secret_value()
         or vault.api_id != runtime.api_id
         or vault.owner_user_id != config.expected_provider_owner
