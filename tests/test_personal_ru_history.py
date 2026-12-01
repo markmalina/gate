@@ -1,14 +1,26 @@
 """Stage 2 reads on real Telethon TL shapes without provider calls."""
 
+import asyncio
+import base64
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from app.api import personal_product_mcp as product
+from app.api.mcp_routes import mcp_endpoint
 from app.core.config import Settings
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram import product_bridge
+from app.personal_telegram.cloud_worker import RuCloudWorker, TelethonRuntimeClient
 from app.personal_telegram.command_scope import CommandRuntimeError
-from app.personal_telegram.dialog_catalog import BY_LABEL, CONTROL_GROUP_TITLE, SAVED_LABEL
+from app.personal_telegram.dialog_catalog import (
+    BY_LABEL,
+    CONTROL_GROUP_TITLE,
+    DIALOGS_TOOL,
+    SAVED_LABEL,
+)
+from app.personal_telegram.group_directory import COMMON_GROUPS_TOOL
 from app.personal_telegram.ru_history import (
     HISTORY_TOOL,
     INBOX_TOOL,
@@ -18,10 +30,11 @@ from app.personal_telegram.ru_history import (
     read_ru_inbox,
 )
 from app.personal_telegram.rx_operations import RxTokens
+from fastapi import FastAPI
 from jsonschema import Draft202012Validator
 from pydantic import SecretStr, ValidationError
 from telethon import utils
-from telethon.errors import ChannelPrivateError
+from telethon.errors import ChannelPrivateError, ChatIdInvalidError
 from telethon.tl import functions, types
 
 OWNER, BY, BOT, GROUP = 101, 102, 103, 200
@@ -109,12 +122,14 @@ class FakeTelegram:
 async def read(telegram, **arguments):
     return await read_ru_history(
         telegram, HistoryQuery(**arguments), tokens(), owner_id=OWNER, by_id=BY, bot_id=BOT,
+        group_peer_id=-GROUP,
     )
 
 
 async def inbox(telegram, **arguments):
     return await read_ru_inbox(
         telegram, InboxQuery(**arguments), tokens(), owner_id=OWNER, by_id=BY, bot_id=BOT,
+        group_peer_id=-GROUP,
     )
 
 
@@ -526,13 +541,7 @@ async def test_count_thirty_and_hard_scan_limit():
 @pytest.mark.anyio
 @pytest.mark.parametrize("tool", [HISTORY_TOOL, INBOX_TOOL])
 async def test_ru_bridge_uses_owner_bound_reference_and_checks_both_credentials(monkeypatch, tool):
-    import asyncio
-    import base64
-
-    import httpx
-    from app.personal_telegram import product_bridge
     from app.personal_telegram.ru_history import HISTORY_PATH
-    from fastapi import FastAPI
 
     calls = []
     peer = types.PeerUser(OWNER if tool == HISTORY_TOOL else BY)
@@ -547,10 +556,11 @@ async def test_ru_bridge_uses_owner_bound_reference_and_checks_both_credentials(
     async def check_binding():
         calls.append("binding")
 
-    async def read_once(query, codec, *, by_id, bot_id):
+    async def read_once(query, codec, *, by_id, bot_id, group_peer_id):
         read_command = read_ru_inbox if isinstance(query, InboxQuery) else read_ru_history
         return await read_command(
             telegram, query, codec, owner_id=OWNER, by_id=by_id, bot_id=bot_id,
+            group_peer_id=group_peer_id,
         )
 
     journal = SimpleNamespace(
@@ -568,6 +578,7 @@ async def test_ru_bridge_uses_owner_bound_reference_and_checks_both_credentials(
         if purpose == "dialog-catalog" else b"",
         expected_provider_owner=OWNER,
         by_peer_id=BY,
+        group_peer_id=-GROUP,
         rx_bot_id=BOT,
     )
     monkeypatch.setattr(product_bridge, "authenticate_mcp_oauth", authorize)
@@ -594,3 +605,228 @@ async def test_ru_bridge_uses_owner_bound_reference_and_checks_both_credentials(
     assert result.status_code == 200
     assert result.json()["items"][0]["message_id"] == 9
     assert calls == ["oauth", "client", "binding"]
+
+
+class CatalogTelegram(FakeTelegram):
+    def __init__(self, mode):
+        self.other_group = GROUP + 1
+        by = types.PeerUser(BY)
+        super().__init__(*(
+            message(msg, types.PeerChat(chat), sender=by, text=f"synthetic-{chat}-{msg}")
+            for chat in (GROUP, self.other_group) for msg in (1, 2)
+        ))
+        self.only_owners = mode != "changed"
+        self.mode = mode
+        self.title = "Renamed synthetic group" if mode == "renamed" else CONTROL_GROUP_TITLE
+
+    async def __call__(self, request):
+        if isinstance(request, functions.messages.GetFullChatRequest):
+            if request.chat_id == self.other_group:
+                self.calls.append(request)
+                members = [types.ChatParticipantCreator(BY), types.ChatParticipant(OWNER, BY, NOW)]
+                return types.messages.ChatFull(
+                    types.ChatFull(
+                        self.other_group, "", types.ChatParticipants(self.other_group, members, 1),
+                        types.PeerNotifySettings(),
+                    ),
+                    [types.Chat(
+                        self.other_group, CONTROL_GROUP_TITLE, types.ChatPhotoEmpty(), 2, NOW, 1,
+                    )], [],
+                )
+            if self.mode == "unavailable":
+                self.calls.append(request)
+                raise ChatIdInvalidError(request)
+            response = await super().__call__(request)
+            response.chats[0].title = self.title
+            if self.mode == "migrated":
+                response.chats[0].migrated_to = types.InputChannel(GROUP, 987654321)
+            return response
+        if isinstance(request, (functions.messages.GetDialogsRequest,
+                                functions.messages.GetCommonChatsRequest)):
+            self.calls.append(request)
+            chats = [
+                types.Chat(chat_id, title, types.ChatPhotoEmpty(), 2, NOW, 1)
+                for chat_id, title in ((self.other_group, CONTROL_GROUP_TITLE), (GROUP, self.title))
+            ]
+            if isinstance(request, functions.messages.GetCommonChatsRequest):
+                return types.messages.Chats(chats)
+            dialogs = [
+                types.Dialog(types.PeerChat(chat.id), 2, 0, 0, 0, 0, 0, 0,
+                             types.PeerNotifySettings())
+                for chat in chats
+            ]
+            return types.messages.Dialogs(dialogs, [], chats, [])
+        return await super().__call__(request)
+
+
+@pytest.fixture
+def group_mcp(monkeypatch):
+    def configure(telegram, group_peer_id):
+        class SyntheticRuntime(TelethonRuntimeClient):
+            def __init__(self):
+                self._client = telegram
+
+        class SyntheticWorker(RuCloudWorker):
+            def __init__(self):
+                self.expected_owner = OWNER
+
+            async def _run_read(self, operation, *, passthrough=()):
+                return await operation(SyntheticRuntime())
+
+        settings = Settings(
+            GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
+            MCP_PUBLIC_RESOURCE_URL=product.MCP_RESOURCE,
+            MCP_AUTHORIZATION_SERVER="https://auth.example.test",
+            MCP_OAUTH_JWKS_URL="https://auth.example.test/.well-known/jwks.json",
+            GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("q" * 43),
+        )
+        owner = SimpleNamespace(
+            workspace_id="mark-personal", account_ids=[TELEGRAM_MARK_RU_ACCOUNT_ID],
+        )
+
+        async def authenticate(**kwargs):
+            assert kwargs["required_scope"] == product.PRODUCT_OWNER_SCOPE
+            assert kwargs["authorization"] == "Bearer fixture"
+            return SimpleNamespace(access_scope=owner)
+
+        async def check_binding():
+            pass
+
+        journal = SimpleNamespace(
+            for_client=lambda _: None, store=SimpleNamespace(_principal=lambda *_: "owner"),
+            check_binding=check_binding, _read_worker=lambda *_: SyntheticWorker(),
+        )
+        config = SimpleNamespace(
+            bridge_token=settings.gate_personal_product_bridge_token,
+            dialog_catalog_enabled=True, ru_history_enabled=True,
+            oauth_settings=lambda: None, oauth_owner_subject=None,
+            key=lambda purpose: base64.urlsafe_b64encode(b"k" * 32)
+            if purpose == "dialog-catalog" else b"",
+            expected_provider_owner=OWNER, by_peer_id=BY, rx_bot_id=BOT,
+            group_peer_id=group_peer_id,
+        )
+        app = FastAPI()
+        app.include_router(product_bridge.router)
+        app.state.personal_product = product_bridge.ProductRuntime(
+            journal, config, asyncio.Event(), {},
+        )
+        async_client = httpx.AsyncClient
+        transport = httpx.ASGITransport(app=app)
+        monkeypatch.setattr(product, "authenticate_mcp_oauth", authenticate)
+        monkeypatch.setattr(product_bridge, "authenticate_mcp_oauth", authenticate)
+        monkeypatch.setattr(
+            product.httpx, "AsyncClient", lambda **kw: async_client(transport=transport, **kw),
+        )
+        schemas = {
+            tool["name"]: tool["outputSchema"] for tool in product.product_tools(settings)
+            if tool["name"] in {DIALOGS_TOOL, COMMON_GROUPS_TOOL, HISTORY_TOOL, INBOX_TOOL}
+        }
+
+        async def call(tool, **arguments):
+            response = await mcp_endpoint(
+                {"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+                settings=settings, authorization="Bearer fixture",
+            )
+            result = response["result"]["structuredContent"]
+            Draft202012Validator(schemas[tool]).validate(result)
+            return result
+
+        return call
+
+    return configure
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode,error", [
+    ("before", None),
+    ("renamed", None),
+    ("lookalike", None),
+    ("changed", "group_membership_changed"),
+    ("unavailable", "history_dialog_unavailable"),
+    ("migrated", "group_peer_migrated"),
+    ("missing", None),
+    ("legacy", None),
+])
+async def test_mcp_group_text_scope_and_public_projections(group_mcp, mode, error):
+    telegram = CatalogTelegram(mode)
+    call = group_mcp(telegram, None if mode == "missing" else -GROUP)
+    chat_id = telegram.other_group if mode == "lookalike" else GROUP
+    chat_index = int(chat_id == GROUP)
+    permitted = mode in {"before", "renamed", "legacy"}
+    label = CONTROL_GROUP_TITLE if permitted else None
+    catalog = await call(DIALOGS_TOOL, folder="main", query=CONTROL_GROUP_TITLE)
+    assert len(catalog["items"]) == 2
+    assert catalog["items"][0]["label"] is None
+    assert catalog["items"][chat_index]["label"] == label
+    directory = await call(COMMON_GROUPS_TOOL, peer_ref=target(types.PeerUser(BY), "person"))
+    assert directory["items"][chat_index]["label"] == label
+    assert directory["items"][0]["label"] is None
+
+    peer_ref = catalog["items"][chat_index]["peer_ref"]
+    if mode in {"legacy", "lookalike", "missing", "changed", "unavailable", "migrated"}:
+        # A signed v1 reference minted before the exact-peer policy takes effect.
+        peer_ref = target(types.PeerChat(chat_id), "group", CONTROL_GROUP_TITLE, old_ref=True)
+    selected = await call(DIALOGS_TOOL, peer_ref=peer_ref)
+    assert selected["items"] == [{
+        "peer_ref": peer_ref, "kind": "group", "folder": "main", "label": label,
+    }]
+
+    original_message_ref = tokens().encode({
+        "purpose": "ru-history-message-v1", "id": 2,
+        "target": [-chat_id, {"kind": "group", "folder": "main", "label": CONTROL_GROUP_TITLE},
+                   None],
+    })
+    first_message_read = len(telegram.calls)
+    history = await call(HISTORY_TOOL, peer_ref=peer_ref)
+    exact = await call(HISTORY_TOOL, message_ref=original_message_ref)
+    incoming = await call(INBOX_TOOL, peer_ref=peer_ref, **{
+        "from": (NOW - timedelta(minutes=1)).isoformat(),
+        "until": (NOW + timedelta(minutes=1)).isoformat(),
+    })
+    assert incoming["sources"][0]["chat"]["label"] == label
+    assert all(
+        req.chat_id == GROUP for req in telegram.calls
+        if isinstance(req, functions.messages.GetFullChatRequest)
+    )
+    if error:
+        assert history["error"] == exact["error"] == error
+        assert incoming["state"] == "no_access" and not incoming["items"]
+        assert incoming["sources"][0]["reason"] == error
+        assert all(isinstance(req, functions.messages.GetFullChatRequest)
+                   for req in telegram.calls[first_message_read:])
+        return
+
+    for page, ids in ((history, [2, 1]), (exact, [2]), (incoming, [2, 1])):
+        assert [item["message_id"] for item in page["items"]] == ids
+        assert all(item["chat"]["label"] == label for item in page["items"])
+        assert [item["text"] for item in page["items"]] == [
+            f"synthetic-{chat_id}-{msg}" if permitted else None for msg in ids
+        ]
+    if not permitted:
+        assert not any(isinstance(req, functions.messages.GetFullChatRequest)
+                       for req in telegram.calls[first_message_read:])
+
+
+@pytest.mark.anyio
+async def test_mcp_cursor_rechecks_group_membership_between_pages(group_mcp):
+    telegram = CatalogTelegram("before")
+    call = group_mcp(telegram, -GROUP)
+    catalog = await call(DIALOGS_TOOL, folder="main", page_size=1)
+    assert catalog["items"][0]["label"] is None and catalog["next_cursor"]
+    assert catalog["catalog_rpc_count"] == 1
+    ref = target(types.PeerChat(GROUP), "group", CONTROL_GROUP_TITLE, old_ref=True)
+    history = await call(HISTORY_TOOL, peer_ref=ref, page_size=1)
+    incoming = await call(INBOX_TOOL, peer_ref=ref, page_size=1, **{
+        "from": (NOW - timedelta(minutes=1)).isoformat(),
+        "until": (NOW + timedelta(minutes=1)).isoformat(),
+    })
+    assert all(page["items"][0]["text"] for page in (history, incoming))
+
+    telegram.only_owners = False
+    continued = await call(DIALOGS_TOOL, cursor=catalog["next_cursor"])
+    assert continued["items"][0]["label"] is None and continued["catalog_rpc_count"] == 1
+    denied = await call(HISTORY_TOOL, cursor=history["next_cursor"])
+    assert denied["error"] == "group_membership_changed"
+    denied = await call(INBOX_TOOL, cursor=incoming["next_cursor"])
+    assert denied["state"] == "no_access" and not denied["items"]
+    assert denied["sources"][0]["chat"]["label"] is None

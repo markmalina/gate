@@ -12,7 +12,15 @@ from app.core.config import Settings
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram import owner_media_bridge
 from app.personal_telegram.by_bridge import ByBridge, GroupBridge
-from app.personal_telegram.by_contract import BY_INPUTS, DIRECTION, ByExecute, ByRead, BySend
+from app.personal_telegram.by_contract import (
+    BY_EXECUTE,
+    BY_INPUTS,
+    BY_RESULT,
+    DIRECTION,
+    ByExecute,
+    ByRead,
+    BySend,
+)
 from app.personal_telegram.by_telegram import TelegramBy
 from app.personal_telegram.command_scope import CommandRuntimeError, RuCommandScope
 from app.personal_telegram.command_store import (
@@ -23,7 +31,9 @@ from app.personal_telegram.command_store import (
 )
 from app.personal_telegram.group_contract import (
     GROUP_DIRECTION,
+    GROUP_EXECUTE,
     GROUP_INPUTS,
+    GROUP_RESULT,
     GroupExecute,
     GroupRead,
     GroupResult,
@@ -38,12 +48,13 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_INPUTS,
     OWNER_MEDIA_OPEN,
     OWNER_MEDIA_PREPARE,
+    OWNER_MEDIA_RESULT,
     OwnerMediaExecute,
     OwnerMediaFind,
     OwnerMediaOpen,
     OwnerMediaSend,
 )
-from app.personal_telegram.rx_contract import RX_RESULT
+from app.personal_telegram.rx_contract import RX_EXECUTE, RX_RESULT
 from app.personal_telegram.rx_operations import (
     DialogJournalScope,
     RxOperations,
@@ -177,7 +188,22 @@ async def test_by_exact_peer_reply_and_durable_replay(journal, lose_readback):
 
 
 @pytest.mark.anyio
-async def test_mcp_keeps_unknown_receipt_and_disables_by_by_default(monkeypatch):
+@pytest.mark.parametrize("execute, result, prefix, target, payload", [
+    (RX_EXECUTE, RX_RESULT, "rx", {}, {
+        "direction": "ru_to_rx", "payload": {"kind": "text", "text": "fixture"},
+    }),
+    (BY_EXECUTE, BY_RESULT, "by", {"peer_id": BY}, {"text": "fixture"}),
+    (GROUP_EXECUTE, GROUP_RESULT, "group", {"peer_id": GROUP}, {"text": "fixture"}),
+    (OWNER_MEDIA_EXECUTE, OWNER_MEDIA_RESULT, "media", {"peer_id": GROUP}, {
+        "payload": {"kind": "document"},
+        "files": [{
+            "file_id": "file_fixture", "download_url": "https://files.oaiusercontent.com/fixture",
+        }],
+    }),
+])
+async def test_mcp_keeps_legacy_unknown_receipt(
+    monkeypatch, execute, result, prefix, target, payload,
+):
     settings = Settings(
         GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
         MCP_PUBLIC_RESOURCE_URL=product.MCP_RESOURCE,
@@ -185,11 +211,19 @@ async def test_mcp_keeps_unknown_receipt_and_disables_by_by_default(monkeypatch)
     )
     assert product.product_available(settings)
     assert not BY_INPUTS.keys() & {tool["name"] for tool in product.product_tools(settings)}
-    enabled = settings.model_copy(update={"gate_personal_by_tools_enabled": True})
+    enabled = settings.model_copy(update={
+        "gate_personal_by_tools_enabled": True,
+        "gate_personal_group_tools_enabled": True,
+        "gate_personal_owner_media_tools_enabled": True,
+    })
     assert BY_INPUTS.keys() <= {tool["name"] for tool in product.product_tools(enabled)}
 
-    operation_id = "rx_" + "a" * 32
-    receipt = {"state": "unknown", "operation_id": operation_id, "error": "rx_delivery_unknown"}
+    operation_id = prefix + "_" + "a" * 32
+    error_prefix = "owner_media" if prefix == "media" else prefix
+    receipt = {
+        "state": "unknown", "operation_id": operation_id,
+        "error": f"{error_prefix}_delivery_unknown", **target,
+    }
 
     async def authorize(**kwargs):
         assert kwargs["required_scope"] == product.PRODUCT_OWNER_SCOPE
@@ -208,17 +242,29 @@ async def test_mcp_keeps_unknown_receipt_and_disables_by_by_default(monkeypatch)
             pass
 
         async def post(self, url, **kwargs):
-            assert url.endswith("/gate-m/personal/rx")
+            assert url.endswith(f"/gate-m/personal/{prefix}")
+            if kwargs["json"]["tool"] == execute:
+                raise product.httpx.ReadTimeout("synthetic response loss")
+            assert kwargs["json"]["tool"] == result
+            assert kwargs["json"]["arguments"] == {**target, "operation_id": operation_id}
             return product.httpx.Response(
                 200, json=receipt, request=product.httpx.Request("POST", url),
             )
 
     monkeypatch.setattr(product, "authenticate_mcp_oauth", authorize)
     monkeypatch.setattr(product.httpx, "AsyncClient", Client)
+    lost = await product.dialog_product_call(
+        enabled, 1, execute, {**target, **payload, "approval": "x" * 64}, "Bearer fixture",
+    )
+    assert lost["result"]["structuredContent"] == {
+        "state": "unknown", "error": "ru_receipt_unconfirmed", "result_tool": result,
+        "result_arguments": target,
+    }
     envelope = await product.dialog_product_call(
-        settings, 1, RX_RESULT, {"operation_id": operation_id}, "Bearer fixture",
+        enabled, 1, result, {**target, "operation_id": operation_id}, "Bearer fixture",
     )
     assert envelope["result"]["structuredContent"] == receipt
+    assert "Исход уточняется" in envelope["result"]["content"][0]["text"]
 
 
 class GroupTelegram:

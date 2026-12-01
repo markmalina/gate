@@ -137,6 +137,8 @@ def _principal_from_claims(
             claims.get(settings.mcp_oauth_project_ids_claim),
             claim_name=settings.mcp_oauth_project_ids_claim,
         ),
+        account_ids_restricted=settings.mcp_oauth_account_ids_claim in claims,
+        project_ids_restricted=settings.mcp_oauth_project_ids_claim in claims,
     )
     issuer = claims.get("iss")
     client = claims.get("azp", claims.get("client_id"))

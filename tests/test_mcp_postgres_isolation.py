@@ -100,7 +100,7 @@ async def test_postgres_mcp_reads_and_drafts_cannot_cross_account_or_project(
                     Account(
                         id=allowed_account,
                         alias=f"allowed_{uuid4().hex}_ru",
-                        owner="mark",
+                        owner="mark-personal",
                         country_code="RU",
                         telegram_user_id=999,
                         account_type="telegram",

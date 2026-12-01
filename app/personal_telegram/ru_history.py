@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from math import ceil
@@ -290,6 +290,7 @@ def _is_access_error(error: Any) -> bool:
 
 async def _resolve(
     client: Any, target: HistoryTarget, owner_id: int, by_id: int | None, bot_id: int | None,
+    *, check_group: bool = False,
 ) -> ResolvedHistory:
     from telethon import utils  # type: ignore[import-untyped]
     from telethon.tl import types  # type: ignore[import-untyped]
@@ -299,7 +300,7 @@ async def _resolve(
     if kind == "saved" and peer_type is types.PeerUser and peer_id == owner_id:
         return ResolvedHistory(target, types.InputPeerSelf(), owner_id, by_id, bot_id, True)
     if peer_type is types.PeerChat and kind == "group":
-        if target.entry.label == CONTROL_GROUP_TITLE and by_id is not None:
+        if check_group and by_id is not None:
             group = TelegramOwnerGroup(client, owner_id, target.peer_id, by_id)
             await group.resolve()
             return ResolvedHistory(
@@ -318,6 +319,28 @@ async def _resolve(
         peer = types.InputPeerChannel(peer_id, target.access_hash)
         return ResolvedHistory(target, peer, owner_id, by_id, bot_id)
     raise CommandRuntimeError("history_peer_mismatch")
+
+
+def _is_control_group(
+    target: HistoryTarget, group_peer_id: int | None, by_id: int | None,
+) -> bool:
+    return target.entry.kind == "group" and target.peer_id == group_peer_id and by_id is not None
+
+
+async def resolve_history_target(
+    client: Any, target: HistoryTarget, owner_id: int, by_id: int | None, bot_id: int | None,
+    *, group_peer_id: int | None,
+) -> ResolvedHistory:
+    dialog = await _resolve(
+        client, target, owner_id, by_id, bot_id,
+        check_group=_is_control_group(target, group_peer_id, by_id),
+    )
+    if target.entry.kind != "group":
+        return dialog
+    # Older references carry a label from discovery. Project only the current decision.
+    label = CONTROL_GROUP_TITLE if dialog.share_text else None
+    entry = target.entry.model_copy(update={"label": label})
+    return replace(dialog, target=replace(target, entry=entry))
 
 
 async def _resolve_subscription(
@@ -702,7 +725,8 @@ async def _stream(
 
 async def _read_history(
     client: Any, requested: HistoryQuery, tokens: RxTokens, *,
-    owner_id: int, by_id: int | None, bot_id: int | None, inbox: InboxScan | None = None,
+    owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None,
+    inbox: InboxScan | None = None,
     subscription: bool = False, channel_grant: ChannelGrant | None = None,
 ) -> HistoryPage:
     from telethon.errors import RPCError
@@ -716,7 +740,9 @@ async def _read_history(
     positions: list[HistoryPosition] = []
     if query.message_ref is not None:
         target, message_id = target_from_message_ref(query.message_ref, tokens)
-        dialog = await _resolve(client, target, owner_id, by_id, bot_id)
+        dialog = await resolve_history_target(
+            client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
+        )
         exact = _project(dialog, await exact_message(client, dialog, message_id), tokens)
         assert exact is not None
         return HistoryPage(
@@ -744,7 +770,9 @@ async def _read_history(
             selected_target = next((t for t in targets if t.peer_id == origin.peer_id), None)
             if selected_target is None:
                 raise CommandRuntimeError("inbox_boundary_outside_selection")
-            boundary_dialog = await _resolve(client, selected_target, owner_id, by_id, bot_id)
+            boundary_dialog = await resolve_history_target(
+                client, selected_target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
+            )
             anchor = _project(
                 boundary_dialog, await exact_message(client, boundary_dialog, message_id), tokens,
             )
@@ -757,6 +785,10 @@ async def _read_history(
                 raise CommandRuntimeError("inbox_boundary_invalid")
             inbox.after = (anchor.sent_at, selected_target.peer_id, message_id)
             query = query.model_copy(update={"from_at": anchor.sent_at})
+    if sources is not None:
+        for source in sources:
+            if source.chat.kind == "group":
+                source.chat = source.chat.model_copy(update={"label": None})
     author_id = None
     if query.author_ref is not None:
         try:
@@ -788,16 +820,17 @@ async def _read_history(
                 )
                 calls += dialog.rpc_count
                 channel_text_reason = dialog.channel_text_reason
-            elif boundary_dialog is not None and target == boundary_dialog.target:
+            elif boundary_dialog is not None and target.peer_id == boundary_dialog.target.peer_id:
                 dialog = boundary_dialog
             else:
                 # Control basic groups check membership before scanning any messages.
-                if (
-                    target.entry.kind == "group" and target.entry.label == CONTROL_GROUP_TITLE
-                    and by_id is not None
-                ):
+                if _is_control_group(target, group_peer_id, by_id):
                     calls += 1
-                dialog = await _resolve(client, target, owner_id, by_id, bot_id)
+                dialog = await resolve_history_target(
+                    client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
+                )
+            if sources is not None:
+                sources[index].chat = dialog.target.entry
             if query.text is not None and (not dialog.share_text or dialog.restricted):
                 raise CommandRuntimeError("history_search_requires_control_dialog")
             first_rows = None
@@ -844,6 +877,8 @@ async def _read_history(
                 raise
             sources[index].coverage = "no_access"
             sources[index].reason = reason
+            if sources[index].chat.kind == "group":
+                sources[index].chat = target.entry.model_copy(update={"label": None})
             if index == len(positions):
                 positions.append(HistoryPosition(0, 0, True))
             else:
@@ -935,7 +970,8 @@ async def _read_history(
 
 async def read_ru_history(
     client: Any, query: HistoryQuery, tokens: RxTokens, *, owner_id: int,
-    by_id: int | None, bot_id: int | None, subscription: bool = False,
+    by_id: int | None, bot_id: int | None, group_peer_id: int | None = None,
+    subscription: bool = False,
     channel_grant: ChannelGrant | None = None,
 ) -> HistoryPage:
     from telethon.errors import RPCError
@@ -943,7 +979,7 @@ async def read_ru_history(
     try:
         return await _read_history(
             client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
-            subscription=subscription, channel_grant=channel_grant,
+            group_peer_id=group_peer_id, subscription=subscription, channel_grant=channel_grant,
         )
     except RPCError as error:
         if _is_access_error(error):
@@ -953,7 +989,7 @@ async def read_ru_history(
 
 async def read_ru_inbox(
     client: Any, requested: InboxQuery, tokens: RxTokens, *, owner_id: int,
-    by_id: int | None, bot_id: int | None,
+    by_id: int | None, bot_id: int | None, group_peer_id: int | None = None,
 ) -> InboxPage:
     from telethon.errors import RPCError
 
@@ -965,7 +1001,8 @@ async def read_ru_inbox(
     inbox = InboxScan(snapshot_at, requested.timezone, requested.after_message_ref)
     try:
         history = await _read_history(
-            client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id, inbox=inbox,
+            client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+            group_peer_id=group_peer_id, inbox=inbox,
         )
     except RPCError as error:
         if _is_access_error(error):

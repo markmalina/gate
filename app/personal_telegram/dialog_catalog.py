@@ -249,13 +249,21 @@ def decode_dialog_ref(
     return ref["peer"], entry, ref.get("access_hash"), ref["as_of"]
 
 
-def _select(query: DialogQuery, tokens: RxTokens, now: int) -> DialogPage:
+async def _select(
+    client: Any, query: DialogQuery, tokens: RxTokens, now: int, *,
+    owner_id: int, by_id: int | None, group_peer_id: int | None,
+) -> DialogPage:
     assert query.peer_ref is not None
-    ref = read_dialog_peer(query.peer_ref, tokens, now)
+    peer_id, entry, _, as_of = decode_dialog_ref(query.peer_ref, tokens, now)
+    label, calls = await _catalog_label(
+        client, peer_id, entry, owner_id=owner_id, by_id=by_id, group_peer_id=group_peer_id,
+    )
     return DialogPage(
-        state="selected", as_of=datetime.fromtimestamp(ref["as_of"], UTC),
-        coverage="complete", items=[DialogCard(**ref["entry"], peer_ref=query.peer_ref)],
-        next_cursor=None, scanned=0, catalog_rpc_count=0,
+        state="selected", as_of=datetime.fromtimestamp(as_of, UTC), coverage="complete",
+        items=[DialogCard(
+            kind=entry.kind, folder=entry.folder, label=label, peer_ref=query.peer_ref,
+        )],
+        next_cursor=None, scanned=0, catalog_rpc_count=calls,
     )
 
 
@@ -274,7 +282,8 @@ def dialog_access_hash(entity: Any) -> int | None:
 
 async def _scan(
     client: Any, state: dict[str, Any], *, owner_id: int, by_id: int | None, bot_id: int | None,
-) -> int:
+    group_peer_id: int | None,
+) -> None:
     from telethon import utils
     from telethon.tl import functions, types
 
@@ -295,7 +304,6 @@ async def _scan(
     }
     seen = set(state["seen"])
     filters = state["filter"]
-    calls = 1
     for row in rows:
         peer_id = utils.get_peer_id(row.peer)
         if peer_id in seen:
@@ -310,19 +318,12 @@ async def _scan(
             continue
         label = _public_label(kind, entity, by_id, bot_id)
         search = filters["query"]
-        if search is not None and not _matches_name(search, kind, entity, label):
+        search_label = (
+            CONTROL_GROUP_TITLE if kind == "group" and peer_id == group_peer_id
+            and by_id is not None else label
+        )
+        if search is not None and not _matches_name(search, kind, entity, search_label):
             continue
-        if (
-            kind == "group" and entity.title == CONTROL_GROUP_TITLE
-            and by_id is not None and calls == 1
-        ):
-            calls += 1
-            try:
-                await TelegramOwnerGroup(client, owner_id, peer_id, by_id).resolve()
-            except CommandRuntimeError:
-                pass
-            else:
-                label = CONTROL_GROUP_TITLE
         entry = CatalogEntry(kind=kind, folder=state["folder"], label=label)
         state["pending"].append([peer_id, entry.model_dump(), dialog_access_hash(entity)])
     state["seen"] = sorted(seen)
@@ -342,40 +343,79 @@ async def _scan(
             state["folder"], state["offset"] = "archive", None
     else:
         state["exhausted"] = True
-    return calls
 
 
-def _pending_card(row: list[Any], tokens: RxTokens, as_of: int) -> DialogCard:
-    peer_id, fields, *hashes = row
-    entry = CatalogEntry.model_validate({
-        key: value for key, value in fields.items() if key != "access_hash"
-    })
-    access_hash = hashes[0] if hashes else fields.get("access_hash")
-    return make_dialog_card(peer_id, entry, tokens, as_of, access_hash=access_hash)
+async def _catalog_label(
+    client: Any, peer_id: int, entry: CatalogEntry, *,
+    owner_id: int, by_id: int | None, group_peer_id: int | None,
+) -> tuple[str | None, int]:
+    if entry.kind != "group":
+        return entry.label, 0
+    if peer_id != group_peer_id or by_id is None:
+        return None, 0
+    return await control_group_label(client, owner_id, peer_id, by_id), 1
+
+
+async def control_group_label(client: Any, owner_id: int, peer_id: int, by_id: int) -> str | None:
+    from telethon.errors import (  # type: ignore[import-untyped]
+        ChatAdminRequiredError,
+        ChatIdInvalidError,
+        PeerIdInvalidError,
+        UserNotParticipantError,
+    )
+
+    try:
+        await TelegramOwnerGroup(client, owner_id, peer_id, by_id).resolve()
+    except (
+        CommandRuntimeError, ChatAdminRequiredError, ChatIdInvalidError, PeerIdInvalidError,
+        UserNotParticipantError,
+    ):
+        return None
+    return CONTROL_GROUP_TITLE
 
 
 async def read_dialog_catalog(
     client: Any, query: DialogQuery, tokens: RxTokens, *,
-    owner_id: int, by_id: int | None, bot_id: int | None,
+    owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None = None,
 ) -> DialogPage:
     now = int(datetime.now(UTC).timestamp())
     if query.peer_ref is not None:
-        return _select(query, tokens, now)
+        return await _select(
+            client, query, tokens, now, owner_id=owner_id, by_id=by_id, group_peer_id=group_peer_id,
+        )
     state = _continuation(query, tokens, now)
     calls = 0
     # Drain each bounded Telegram page before fetching more. Newly active
     # dialogs cannot displace already observed entries from this snapshot.
     if not state["pending"] and not state["exhausted"]:
-        calls = await _scan(client, state, owner_id=owner_id, by_id=by_id, bot_id=bot_id)
+        await _scan(
+            client, state, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+            group_peer_id=group_peer_id,
+        )
+        calls += 1
     pending = state["pending"][:query.page_size]
     state["pending"] = state["pending"][query.page_size:]
     has_next = bool(state["pending"]) or not state["exhausted"]
     coverage = state["coverage"]
     if not has_next and coverage == "more":
         coverage = "complete"
+    items = []
+    for peer_id, fields, *hashes in pending:
+        entry = CatalogEntry.model_validate({
+            key: value for key, value in fields.items() if key != "access_hash"
+        })
+        access_hash = hashes[0] if hashes else fields.get("access_hash")
+        label, label_calls = await _catalog_label(
+            client, peer_id, entry, owner_id=owner_id, by_id=by_id, group_peer_id=group_peer_id,
+        )
+        calls += label_calls
+        items.append(make_dialog_card(
+            peer_id, entry.model_copy(update={"label": label}), tokens, state["as_of"],
+            access_hash=access_hash,
+        ))
     return DialogPage(
         state="ok", as_of=datetime.fromtimestamp(state["as_of"], UTC), coverage=coverage,
-        items=[_pending_card(row, tokens, state["as_of"]) for row in pending],
+        items=items,
         next_cursor=tokens.encode(state) if has_next else None,
         scanned=state["scanned"], catalog_rpc_count=calls,
     )

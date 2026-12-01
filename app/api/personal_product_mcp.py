@@ -152,6 +152,32 @@ PRODUCT_READ_TOOLS: dict[
     str, type[SavedRead] | type[SavedSearch] | type[SavedList] | type[SavedGet]
     | type[SavedMediaRequest]
 ] = {**READ_INPUTS, **HISTORY_INPUTS}
+DIALOG_EXECUTE_RESULTS = {
+    TEXT_EXECUTE: TEXT_RESULT,
+    RX_EXECUTE: RX_RESULT,
+    BY_EXECUTE: BY_RESULT,
+    GROUP_EXECUTE: GROUP_RESULT,
+    OWNER_MEDIA_EXECUTE: OWNER_MEDIA_RESULT,
+}
+DIALOG_RESULT_TOOLS = frozenset(DIALOG_EXECUTE_RESULTS.values())
+# These bare RU errors originate before dispatch. Generic worker errors can
+# also come from a timeout or failed journal write after dispatch.
+PRE_DISPATCH_ERRORS = frozenset({
+    "ru_scope_denied", "ru_binding_not_found", "ru_text_approval_invalid",
+    "rx_reference_invalid_or_expired", "rx_approval_invalid", "rx_approval_payload_changed",
+    "by_approval_payload_changed", "group_approval_payload_changed", "owner_media_approval_changed",
+    "by_peer_not_configured", "group_peer_not_configured", "rx_peer_not_configured",
+    "by_peer_mismatch", "group_peer_mismatch", "owner_media_peer_mismatch",
+    "rx_operator_unavailable", "rx_untrusted_work_file", "rx_work_file_host_unconfigured",
+    "rx_work_file_unavailable", "rx_work_file_size_limit", "rx_work_file_empty",
+    "rx_work_file_name_invalid", "ru_text_rate_limited", "rx_rate_limited",
+    "rx_acceptance_expired", "rx_acceptance_limit", "ru_text_reconciliation_required",
+    "rx_delivery_reconciliation_required",
+})
+EXECUTE_RECEIPT_GUIDANCE = (
+    " Keep operation_id from prepare. If the outcome is uncertain, report «Исход уточняется» "
+    "and use {result_tool} with that same operation_id. Do not prepare or execute again."
+)
 READ_TOOL_DESCRIPTIONS = {
     LIST_TOOL: (
         "List the newest messages in your RU Saved Messages, including forwarded text. "
@@ -356,8 +382,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             TEXT_EXECUTE: (
                 "Send an approved RU text, reply or forward draft once. Pass the approval for "
-                "the owner-approved draft. On unknown delivery, only read the result. "
-                "Never prepare another send to retry the same intent."
+                "the owner-approved draft."
             ),
             TEXT_RESULT: (
                 "Read the durable RU text, reply or forward receipt without sending anything. "
@@ -417,7 +442,10 @@ def owner_text_tools[T: RxInput](
     return [
         {
             "name": name,
-            "description": descriptions[name],
+            "description": descriptions[name] + (
+                EXECUTE_RECEIPT_GUIDANCE.format(result_tool=DIALOG_EXECUTE_RESULTS[name])
+                if name == execute else ""
+            ),
             "inputSchema": model.model_json_schema(),
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -446,7 +474,8 @@ def rx_tools() -> list[dict[str, Any]]:
         ),
         RX_EXECUTE: (
             "Execute the unchanged RX draft approved by the owner. Use the approval from "
-            "prepare and the identical payload and files. Reuse the same approval on a retry."
+            "prepare and the identical payload and files."
+            + EXECUTE_RECEIPT_GUIDANCE.format(result_tool=RX_RESULT)
         ),
         RX_RESULT: "Read the durable receipt for an RX operation. This tool does not send.",
     }
@@ -953,6 +982,41 @@ def channel_tools() -> list[dict[str, Any]]:
     } for name, model in CHANNEL_INPUTS.items()]
 
 
+def _dialog_outcome_pending(
+    request_id: Any, result_tool: str, query: RxInput,
+) -> dict[str, Any]:
+    arguments = query.model_dump(mode="json", include={"operation_id", "peer_id"})
+    return tool_result(
+        {"state": "unknown", "error": "ru_receipt_unconfirmed", "result_tool": result_tool,
+         "result_arguments": arguments},
+        "Исход уточняется. Прочитайте квитанцию той же операции через "
+        f"{result_tool} с исходным operation_id. Не повторяйте отправку и не создавайте черновик.",
+        request_id,
+    )
+
+
+def _dialog_rejected_before_dispatch(exc: httpx.HTTPError | ValueError | RecursionError) -> bool:
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+        return True
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    # These are emitted by the RU bridge before handing off to the worker.
+    details = {
+        403: {"Forbidden"}, 404: {"Not Found"}, 413: {"MCP request is too large"},
+        422: {"Unprocessable Entity", "Invalid JSON-RPC body"},
+    }.get(exc.response.status_code)
+    if details is None:
+        return False
+    try:
+        body = exc.response.json()
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(body, dict) and set(body) == {"detail"}
+        and isinstance(body["detail"], str) and body["detail"] in details
+    )
+
+
 async def dialog_product_call(
     settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
 ) -> dict[str, Any]:
@@ -1010,6 +1074,8 @@ async def dialog_product_call(
         or TELEGRAM_MARK_RU_ACCOUNT_ID not in principal.access_scope.account_ids
     ):
         return _failure(request_id, "ru_scope_denied")
+    execute_result = DIALOG_EXECUTE_RESULTS.get(name)
+    result_tool = name if name in DIALOG_RESULT_TOOLS else execute_result
     try:
         async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
             response = await client.post(
@@ -1027,9 +1093,13 @@ async def dialog_product_call(
             )
             response.raise_for_status()
             payload = response.json()
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, RecursionError) as exc:
+        if result_tool and not (execute_result and _dialog_rejected_before_dispatch(exc)):
+            return _dialog_outcome_pending(request_id, result_tool, query)
         return _failure(request_id, "rx_worker_unavailable")
     if not isinstance(payload, dict):
+        if result_tool:
+            return _dialog_outcome_pending(request_id, result_tool, query)
         return _failure(request_id, "rx_worker_unavailable")
     if is_catalog:
         if payload.get("error") == "dialog_catalog_rate_limited":
@@ -1123,12 +1193,16 @@ async def dialog_product_call(
                 request_id,
             )
     if (
-        is_ru_text and "operation_id" not in payload
+        is_ru_text and name not in DIALOG_RESULT_TOOLS
+        and "operation_id" not in payload and "state" not in payload
         and payload.get("error") == "ru_text_rate_limited"
     ):
         wait = payload.get("retry_at") or payload.get("retry_after")
-        if isinstance(wait, (str, int)):
-            field = "retry_after" if isinstance(wait, int) else "retry_at"
+        if (type(wait) is int and wait > 0) or (
+            isinstance(wait, str)
+            and re.fullmatch(r"\d{4}-\d\d-\d\dT[0-9:.]{8,15}\+00:00", wait, re.ASCII)
+        ):
+            field = "retry_after" if type(wait) is int else "retry_at"
             return tool_error_result(
                 request_id=request_id, code="ru_text_rate_limited",
                 message=(
@@ -1139,17 +1213,30 @@ async def dialog_product_call(
             )
     operation_id = payload.get("operation_id")
     receipt = (
-        name in {
-            RX_EXECUTE, RX_RESULT, BY_EXECUTE, BY_RESULT, GROUP_EXECUTE, GROUP_RESULT,
-            OWNER_MEDIA_EXECUTE, OWNER_MEDIA_RESULT, *TEXT_INPUTS,
-        }
+        (result_tool is not None or is_ru_text)
         and isinstance(operation_id, str)
         and re.fullmatch(receipt_prefix + r"[0-9a-f]{32}", operation_id) is not None
+        and operation_id == getattr(query, "operation_id", operation_id)
         and (
-            payload.get("state") in ("succeeded", "rejected", "unknown")
-            or (is_ru_text and payload.get("state") in ("prepared", "running", "expired"))
+            payload.get("state") in ("succeeded", "rejected", "unknown", "running")
+            or (is_ru_text and payload.get("state") in ("prepared", "expired"))
         )
     )
+    if result_tool and not receipt:
+        code = payload.get("error")
+        if (
+            execute_result and "state" not in payload and "operation_id" not in payload
+            and isinstance(code, str) and code in PRE_DISPATCH_ERRORS
+        ):
+            return _failure(request_id, code)
+        return _dialog_outcome_pending(request_id, result_tool, query)
+    if is_ru_text and result_tool and payload.get("state") == "succeeded":
+        delivered = payload.get("telegram_message_ids")
+        if (
+            payload.get("error") is not None or not isinstance(delivered, list) or not delivered
+            or any(type(message_id) is not int or message_id <= 0 for message_id in delivered)
+        ):
+            return _dialog_outcome_pending(request_id, result_tool, query)
     if "error" in payload and not receipt:
         code = payload["error"]
         if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
@@ -1177,17 +1264,23 @@ async def dialog_product_call(
         return result
     payload.pop("verification", None)
     receipt_summary = f"{dialog}: {payload.get('state', 'ok')}"
+    pending = receipt and payload.get("state") in ("unknown", "running")
     if receipt and is_ru_text and payload.get("action") == "forward":
         if payload["state"] == "prepared":
             receipt_summary = "Черновик нативной пересылки из Telegram RU готов."
         else:
             delivered = payload.get("telegram_message_ids")
             items = payload.get("items")
-            if not isinstance(delivered, list) or not isinstance(items, list):
+            if (
+                not isinstance(delivered, list) or not isinstance(items, list)
+                or (payload["state"] == "succeeded" and len(delivered) != len(items))
+            ):
+                if result_tool:
+                    return _dialog_outcome_pending(request_id, result_tool, query)
                 return _failure(request_id, "ru_forward_receipt_invalid")
             receipt_summary = f"Пересылка RU. Подтверждено {len(delivered)} из {len(items)}."
-            if payload["state"] == "unknown":
-                receipt_summary += " Исход операции требует сверки. Повторная отправка остановлена."
+    if pending:
+        receipt_summary += " Исход уточняется. Повторная отправка остановлена."
     result = tool_result(payload, receipt_summary, request_id)
     if name in {RX_OPEN, OWNER_MEDIA_OPEN}:
         result["result"]["_meta"] = {"media": payload}

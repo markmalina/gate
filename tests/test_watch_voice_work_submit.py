@@ -23,6 +23,7 @@ from app.models.watch_voice import WatchEarlyCard, WatchEarlyCursor, WatchVoiceN
 from fastapi import FastAPI
 from jsonschema import Draft202012Validator, FormatChecker
 
+from test_mcp_oauth import create_workspace_grant_tables
 from test_watch_voice import database
 
 OWNER = "test-owner"
@@ -58,6 +59,7 @@ async def setup(tmp_path, monkeypatch, anyio_backend):
     source = {"id": "id:synthetic", "rev": REVISION, "server_modified": now.isoformat()}
     card = card_values(settings, source, now)
     event_id = card["id"]
+    mcp_account_id = uuid4()
 
     async def authenticate(*, authorization, settings, required_scope):
         kind = authorization.removeprefix("Bearer ")
@@ -68,12 +70,26 @@ async def setup(tmp_path, monkeypatch, anyio_backend):
             raise McpOAuthError(error="insufficient_scope", description="Scope is absent")
         return Principal(
             "different-owner" if kind == "foreign" else OWNER, "oauth2", permitted,
-            AccessScope(WORKSPACE, frozenset({uuid4()}), frozenset({UNCLASSIFIED_PROJECT_ID})),
+            AccessScope(
+                WORKSPACE, frozenset({mcp_account_id}), frozenset({UNCLASSIFIED_PROJECT_ID}),
+            ),
         )
 
     monkeypatch.setattr(mcp_routes, "authenticate_mcp_oauth", authenticate)
     async with database(tmp_path) as factory:
         async with factory.begin() as session:
+            accounts, projects, _ = await create_workspace_grant_tables(session)
+            await session.execute(projects.insert(), {
+                "id": UNCLASSIFIED_PROJECT_ID,
+                "is_active": True,
+            })
+            await session.execute(accounts.insert(), {
+                "id": mcp_account_id,
+                "owner": WORKSPACE,
+                "linked_project_id": UNCLASSIFIED_PROJECT_ID,
+                "is_active": True,
+                "read_enabled": True,
+            })
             for model in (WatchEarlyCard, WatchWorkText):
                 await session.run_sync(lambda sync, m=model: m.__table__.create(sync.connection()))
             session.add(WatchEarlyCursor(
