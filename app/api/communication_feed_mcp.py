@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, Header, Request
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.api import mcp_routes
 from app.api.audio_processing_history import (
@@ -384,6 +385,7 @@ async def _build_feed_payload(
     )
     voice_result = await session.execute(
         select(TelegramVoiceArchive, Account, Message, Person)
+        .options(defer(TelegramVoiceArchive.data, raiseload=True))
         .join(Account, Account.id == TelegramVoiceArchive.account_id)
         .outerjoin(Message, voice_message_join)
         .outerjoin(Person, Person.id == Message.person_id)
@@ -399,6 +401,7 @@ async def _build_feed_payload(
 
     call_result = await session.execute(
         select(PhoneCallRecording)
+        .options(defer(PhoneCallRecording.data, raiseload=True))
         .where(
             PhoneCallRecording.workspace_key == principal.access_scope.workspace_id,
             PhoneCallRecording.project_id.in_(principal.access_scope.project_ids),

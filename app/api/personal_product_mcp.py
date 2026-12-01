@@ -130,8 +130,9 @@ OWNER_MEDIA_UI_LEGACY_URIS = (
     "ui://gate-m/owner-media-v2.html",
     "ui://gate-m/owner-media-v3.html",
     "ui://gate-m/owner-media-v4.html",
+    "ui://gate-m/owner-media-v5.html",
 )
-OWNER_MEDIA_UI_URI = "ui://gate-m/owner-media-v5.html"
+OWNER_MEDIA_UI_URI = "ui://gate-m/owner-media-v6.html"
 SAVED_MEDIA_UI_MIME = "text/html;profile=mcp-app"
 SAVED_MEDIA_CHUNK_TOOL = "gate_saved_media_view_chunk"
 PRODUCT_OWNER_SCOPE = "gate:personal:owner"
