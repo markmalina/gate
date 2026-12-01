@@ -22,6 +22,7 @@ from app.application.telegram_message_content import read_telegram_message_text
 from app.application.telegram_replies import extract_scoped_telegram_reply
 from app.core.mcp_security import AccessScope
 from app.infrastructure.dialog_snapshots import (
+    dialog_event_revision,
     dialog_read_issue,
     dialog_snapshot,
     recent_dialog_events,
@@ -290,6 +291,7 @@ async def get_reply_context(
         resolved_contact_name,
     ) = row
 
+    initial_revision = await dialog_event_revision(session, conversation=conversation)
     initial_snapshot = await dialog_snapshot(
         session,
         scope=scope,
@@ -633,9 +635,10 @@ async def get_reply_context(
         latest_message_id=initial_snapshot,
     )
     final_snapshot = await dialog_snapshot(session, scope=scope, conversation=conversation)
+    final_revision = await dialog_event_revision(session, conversation=conversation)
     reason = (
         "context_changed_during_read"
-        if final_snapshot != initial_snapshot
+        if final_snapshot != initial_snapshot or final_revision != initial_revision
         else "historical_page"
         if cursor is not None or dialog_events_cursor is not None
         else "context_scope_incomplete"
@@ -668,6 +671,7 @@ async def get_reply_context(
     content.update(
         {
             "context_snapshot": final_snapshot if context_ready else None,
+            "context_revision": final_revision if context_ready else None,
             "context_ready": context_ready,
             "context_reason": reason,
             "dialog_events": events,

@@ -1,6 +1,7 @@
 """Last message IDs shared by dialog reads and reply-send admission."""
 
 from datetime import datetime
+from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.dialog_snapshots import (
     DIALOG_EVENT_KINDS,
+    REVISION_KEY,
     SNAPSHOT_KEY,
     snapshot_matches,
 )
@@ -140,6 +142,56 @@ def _receipt_matches_dialog(event: Any, *, connections: Any, conversation: Conve
     )
 
 
+async def dialog_event_revision(
+    session: AsyncSession,
+    *,
+    conversation: Conversation,
+    own_messages: set[UUID] | None = None,
+) -> str:
+    """Track accepted events even when the last message ID stays the same."""
+    connections = select(TelegramBusinessConnection.business_connection_id).where(
+        TelegramBusinessConnection.account_id == conversation.account_id,
+    )
+    # A recorded echo of a confirmed Gate delivery does not add a new
+    # dialog event. The delivery itself is represented by its outbound row.
+    receipt_refs = select(AuditLog.metadata_["receipt_id"].as_string()).where(
+        AuditLog.action == "reply_sequence_own_echo",
+        AuditLog.account_id == conversation.account_id,
+        AuditLog.metadata_["chat_id"].as_string() == conversation.chat_id,
+        AuditLog.metadata_["receipt_id"].as_string().is_not(None),
+    )
+    receipt_count, newest = (await session.execute(
+        select(func.count(), func.max(TelegramReceipt.received_at)).where(
+            TelegramReceipt.bot_key == TelegramConnectorKey.BUSINESS.value,
+            cast(TelegramReceipt.id, Text).not_in(receipt_refs),
+            or_(*(
+                _receipt_matches_dialog(
+                    TelegramReceipt.payload[kind],
+                    connections=connections, conversation=conversation,
+                )
+                for kind in DIALOG_EVENT_KINDS
+            )),
+        )
+    )).one()
+    # Gate deliveries can appear in history before, or without, a Telegram echo.
+    outbound_count, latest_outbound = (await session.execute(
+        select(func.count(), func.max(Message.created_at)).where(
+            Message.account_id == conversation.account_id,
+            Message.chat_id == conversation.chat_id,
+            Message.direction == MessageDirection.OUTBOUND.value,
+            Message.source.in_((
+                "gate-approved-draft", "gate-approved-document", "gate-approved-media",
+            )),
+            Message.id.not_in(own_messages or ()),
+        )
+    )).one()
+    binding = (
+        conversation.account_id, conversation.chat_id, receipt_count, newest,
+        outbound_count, latest_outbound,
+    )
+    return sha256(repr(binding).encode()).hexdigest()
+
+
 async def require_dialog_snapshot(
     session: AsyncSession,
     *,
@@ -148,6 +200,7 @@ async def require_dialog_snapshot(
     expected: object,
     lock: bool = False,
     require_readable: bool = False,
+    expected_revision: str | None = None,
     own_messages: set[UUID] | None = None,
     own_receipts: set[str] | None = None,
 ) -> str:
@@ -161,13 +214,19 @@ async def require_dialog_snapshot(
             session, scope=scope, conversation=conversation, lock=lock,
             own_messages=own_messages, own_receipts=own_receipts,
         )
+        revision_changed = (
+            expected_revision is not None
+            and expected_revision != await dialog_event_revision(
+                session, conversation=conversation, own_messages=own_messages,
+            )
+        )
         if await known_dialog_gap(session, scope=scope, conversation=conversation):
             raise ReplySendError(code="context_unavailable", message="known_ingress_gap")
     except (SQLAlchemyError, OSError, TimeoutError) as exc:
         raise ReplySendError(
             code="context_unavailable", message="authoritative_version_unavailable",
         ) from exc
-    if current is None or not snapshot_matches(expected, current):
+    if current is None or not snapshot_matches(expected, current) or revision_changed:
         raise ReplySendError(
             code="context_changed",
             message="Отправка остановлена: диалог изменился. Прочитайте новые сообщения "
@@ -203,7 +262,6 @@ async def require_saved_dialog_snapshot(
     current_attempt_id: UUID | None = None,
 ) -> None:
     context: dict[str, Any] = draft.prompt_context or {}
-    expected = context.get(SNAPSHOT_KEY)
     sequence = context.get("reply_sequence")
     own_messages, own_receipts = None, None
     if isinstance(sequence, dict):
@@ -214,6 +272,7 @@ async def require_saved_dialog_snapshot(
         if lock:
             await lock_dialog_ingress(session)
             await session.refresh(draft)
+            context = draft.prompt_context or {}
         if await known_dialog_gap(session, scope=scope, conversation=conversation):
             raise ReplySendError(code="context_unavailable", message="known_ingress_gap")
         own_messages, own_receipts = await sequence_progress(
@@ -223,7 +282,8 @@ async def require_saved_dialog_snapshot(
         session,
         scope=scope,
         conversation=conversation,
-        expected=expected,
+        expected=context.get(SNAPSHOT_KEY),
+        expected_revision=context.get(REVISION_KEY),
         lock=lock,
         own_messages=own_messages, own_receipts=own_receipts,
     )

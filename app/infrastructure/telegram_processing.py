@@ -30,6 +30,7 @@ from app.infrastructure.dialog_snapshots import (
 )
 from app.infrastructure.reply_sequence_state import confirmed_echo_sequence, stop_sequences
 from app.models.domain import (
+    Account,
     TelegramBusinessConnection,
     TelegramOutboxEvent,
     TelegramOutboxStatus,
@@ -178,20 +179,40 @@ class SqlTelegramReceiptStore(TelegramReceiptStore):
                 if isinstance(event, dict) and type(event.get("message_id")) is int:
                     message_id = event["message_id"]
                     if message_id > 0:
+                        owner_id = await self._session.scalar(
+                            select(Account.telegram_user_id).where(Account.id == account_id)
+                        )
                         own_sequence = await confirmed_echo_sequence(
                             self._session, account_id=account_id, connection_id=dialog_key[0],
                             chat_id=dialog_key[1], payload=command.payload, receipt_id=receipt_id,
+                            owner_id=owner_id,
                         )
+                        sender = event.get("from")
+                        reason = "context_changed"
+                        if isinstance(sender, dict) and type(sender.get("id")) is int:
+                            reason = (
+                                "owner_sent" if sender["id"] == owner_id else "recipient_replied"
+                            )
                         await stop_sequences(
                             self._session, account_id=account_id, chat_id=dialog_key[1],
                             except_sequence=own_sequence, event_ref=str(receipt_id),
-                            incoming_message_id=message_id,
+                            incoming_message_id=message_id, revision_reason=reason,
                         )
+                if any(
+                    isinstance(command.payload.get(kind), dict)
+                    for kind in ("edited_business_message", "edited_message")
+                ):
+                    await stop_sequences(
+                        self._session, account_id=account_id, chat_id=dialog_key[1],
+                        event_ref=str(receipt_id), revision_only=True,
+                        revision_reason="dialog_edited",
+                    )
                 deletion = command.payload.get("deleted_business_messages")
                 if isinstance(deletion, dict) and isinstance(deletion.get("message_ids"), list):
                     await stop_sequences(
                         self._session, account_id=account_id, chat_id=dialog_key[1],
-                        event_ref=str(receipt_id), deleted_message_ids={
+                        event_ref=str(receipt_id), revision_reason="dialog_deleted",
+                        deleted_message_ids={
                             str(item) for item in deletion["message_ids"] if type(item) is int
                         },
                     )

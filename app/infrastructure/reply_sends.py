@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.application.account_labels import account_label
-from app.application.dialog_snapshots import SNAPSHOT_KEY
+from app.application.dialog_snapshots import REVISION_KEY, SNAPSHOT_KEY
 from app.application.document_formats import DOCUMENT_TYPES
 from app.application.reply_sends import (
     ReplySendError,
@@ -111,6 +111,7 @@ class _SendContextSnapshot:
     document_expires_at: datetime | None = None
     formatting: FormattingPreview | None = None
     dialog_snapshot: str | None = None
+    dialog_revision: str | None = None
     media: dict[str, Any] | None = None
 
     @property
@@ -390,6 +391,8 @@ class SqlTelegramReplySender:
             if (
                 (draft.prompt_context or {}).get(SNAPSHOT_KEY)
                 != reservation.context.dialog_snapshot
+                or (draft.prompt_context or {}).get(REVISION_KEY)
+                != reservation.context.dialog_revision
             ):
                 raise ReplySendError(
                     code="context_changed", message="Saved dialog snapshot changed",
@@ -404,7 +407,7 @@ class SqlTelegramReplySender:
                 await require_dialog_snapshot(
                     self._session, scope=command.principal.access_scope,
                     conversation=conversation, expected=reservation.context.dialog_snapshot,
-                    lock=True,
+                    expected_revision=reservation.context.dialog_revision, lock=True,
                 )
             # Read scalar flags after the fence: the ORM Account above may
             # predate a committed disable while admission waited for that lock.
@@ -1583,6 +1586,28 @@ class SqlTelegramReplySender:
             display_name = conversation.title
 
         raw_context = draft.prompt_context if isinstance(draft.prompt_context, dict) else {}
+        sequence = raw_context.get("reply_sequence")
+        if (
+            raw_context.get(REVISION_KEY) is not None
+            or command.sequence_id is not None
+            or (isinstance(sequence, dict) and sequence.get("dispatch_mode") == "work")
+        ):
+            if (
+                not isinstance(sequence, dict)
+                or sequence.get("workspace_id") != command.principal.access_scope.workspace_id
+                or sequence.get("principal_subject") != command.principal.subject
+                or (
+                    (sequence.get("dispatch_mode") == "work" or command.sequence_id is not None)
+                    and (
+                        command.sequence_id is None
+                        or str(command.sequence_id) != sequence.get("id")
+                    )
+                )
+            ):
+                raise ReplySendError(
+                    code="sequence_approval_required",
+                    message="Register the exact drafts and use the confirmed Work sequence ID",
+                )
         is_document = (
             raw_context.get("kind") == "document" or draft.source == "chatgpt-mcp-document"
         )
@@ -1644,6 +1669,7 @@ class SqlTelegramReplySender:
                 )
         return _SendContextSnapshot(
             dialog_snapshot=raw_context.get(SNAPSHOT_KEY),
+            dialog_revision=raw_context.get(REVISION_KEY),
             formatting=formatting,
             media=media,
             draft_id=draft.id,
@@ -2262,6 +2288,7 @@ def _snapshot_attempt(attempt: SendAttempt) -> _AttemptSnapshot:
 def _send_fingerprint(context: _SendContextSnapshot) -> tuple[Any, ...]:
     return (
         context.dialog_snapshot,
+        context.dialog_revision,
         context.draft_id,
         context.draft_text,
         context.draft_status,

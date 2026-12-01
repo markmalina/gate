@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from app.application.dialog_snapshots import REVISION_PATTERN
 from app.core.mcp_security import Principal
 
 QUEUE_SEQUENCE_SCOPE = "gate:messages:send"
@@ -24,14 +26,17 @@ class ReplySequenceError(Exception):
         self.message = message
 
 
-def validate_sequence_draft_ids(draft_ids: tuple[UUID, ...]) -> None:
+def validate_sequence_draft_ids(
+    draft_ids: tuple[UUID, ...], *, allow_single: bool = False,
+) -> None:
     """Enforce the same sequence bounds at the application and SQL boundaries."""
 
-    if not MIN_SEQUENCE_DRAFTS <= len(draft_ids) <= MAX_SEQUENCE_DRAFTS:
+    minimum = 1 if allow_single else MIN_SEQUENCE_DRAFTS
+    if not minimum <= len(draft_ids) <= MAX_SEQUENCE_DRAFTS:
         raise ReplySequenceError(
             code="invalid_sequence",
             message=(
-                f"A reply sequence must contain {MIN_SEQUENCE_DRAFTS} to "
+                f"A reply sequence must contain {minimum} to "
                 f"{MAX_SEQUENCE_DRAFTS} drafts"
             ),
         )
@@ -70,6 +75,9 @@ class QueueApprovedReplySequenceCommand:
     expected_recipient_chat_id: str
     interval_seconds: int = SEQUENCE_INTERVAL_SECONDS
     expected_payload_sha256s: tuple[str, ...] | None = None
+    dispatch_mode: str = "scheduled"
+    expected_context_revision: str | None = None
+    continues_sequence_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +99,7 @@ class QueuedReplySequence:
     recipient_chat_id: str
     interval_seconds: int
     items: tuple[QueuedReplySequenceItem, ...]
+    dispatch_mode: str = "scheduled"
 
 
 class ReplySequenceWriter(Protocol):
@@ -120,7 +129,24 @@ class QueueApprovedReplySequenceService:
                 code="confirmation_required",
                 message="Explicit confirmation of the complete ordered sequence is required",
             )
-        validate_sequence_draft_ids(command.draft_ids)
+        if command.dispatch_mode not in ("scheduled", "work"):
+            raise ReplySequenceError(code="invalid_arguments", message="Unknown dispatch mode")
+        if (
+            command.dispatch_mode == "work" or command.continues_sequence_id is not None
+            or command.expected_context_revision is not None
+        ) and (
+            command.expected_context_revision is None
+            or re.fullmatch(REVISION_PATTERN, command.expected_context_revision) is None
+        ):
+            raise ReplySequenceError(
+                code="context_snapshot_required", message="Confirm a reviewed context_revision",
+            )
+        validate_sequence_draft_ids(
+            command.draft_ids,
+            allow_single=(
+                command.dispatch_mode == "work" or command.continues_sequence_id is not None
+            ),
+        )
         validate_sequence_payload_digests(command.draft_ids, command.expected_payload_sha256s)
         if command.interval_seconds != SEQUENCE_INTERVAL_SECONDS:
             raise ReplySequenceError(
@@ -148,5 +174,8 @@ class QueueApprovedReplySequenceService:
                 expected_recipient_chat_id=recipient,
                 interval_seconds=SEQUENCE_INTERVAL_SECONDS,
                 expected_payload_sha256s=command.expected_payload_sha256s,
+                dispatch_mode=command.dispatch_mode,
+                expected_context_revision=command.expected_context_revision,
+                continues_sequence_id=command.continues_sequence_id,
             )
         )
