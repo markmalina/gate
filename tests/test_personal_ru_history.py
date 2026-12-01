@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from app.api import mcp_routes
 from app.api import personal_product_mcp as product
-from app.api.mcp_routes import mcp_endpoint
 from app.core.config import Settings
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram import product_bridge
@@ -661,7 +661,7 @@ class CatalogTelegram(FakeTelegram):
 
 @pytest.fixture
 def group_mcp(monkeypatch):
-    def configure(telegram, group_peer_id):
+    def configure(telegram, group_peer_id, *, legacy_worker=False):
         class SyntheticRuntime(TelethonRuntimeClient):
             def __init__(self):
                 self._client = telegram
@@ -712,24 +712,52 @@ def group_mcp(monkeypatch):
         )
         async_client = httpx.AsyncClient
         transport = httpx.ASGITransport(app=app)
+
+        async def bridge_response(response):
+            stop = response.headers.get("X-Gate-History-Stop")
+            if stop is not None:
+                # A pre-change Gate must still be able to validate the bridge body.
+                await response.aread()
+                assert response.json()["coverage"] == "complete"
+            if legacy_worker:
+                response.headers.pop("X-Gate-History-Stop", None)
+
         monkeypatch.setattr(product, "authenticate_mcp_oauth", authenticate)
         monkeypatch.setattr(product_bridge, "authenticate_mcp_oauth", authenticate)
         monkeypatch.setattr(
-            product.httpx, "AsyncClient", lambda **kw: async_client(transport=transport, **kw),
+            product.httpx, "AsyncClient",
+            lambda **kw: async_client(
+                transport=transport, event_hooks={"response": [bridge_response]}, **kw,
+            ),
         )
         schemas = {
             tool["name"]: tool["outputSchema"] for tool in product.product_tools(settings)
             if tool["name"] in {DIALOGS_TOOL, COMMON_GROUPS_TOOL, HISTORY_TOOL, INBOX_TOOL}
         }
 
-        async def call(tool, **arguments):
-            response = await mcp_endpoint(
-                {"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
-                settings=settings, authorization="Bearer fixture",
-            )
-            result = response["result"]["structuredContent"]
+        gate = FastAPI()
+        gate.include_router(mcp_routes.router)
+        gate.dependency_overrides[mcp_routes.get_settings] = lambda: settings
+        gate.dependency_overrides[mcp_routes.get_db_session] = lambda: None
+        gate.dependency_overrides[mcp_routes.get_telegram_client] = lambda: None
+
+        async def call(tool, *, with_summary=False, **arguments):
+            async with async_client(
+                transport=httpx.ASGITransport(app=gate), base_url="https://gate.example.test",
+            ) as client:
+                response = await client.post(
+                    "/mcp",
+                    headers={"Authorization": "Bearer fixture"},
+                    json={
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": tool, "arguments": arguments},
+                    },
+                )
+            response.raise_for_status()
+            output = response.json()["result"]
+            result = output["structuredContent"]
             Draft202012Validator(schemas[tool]).validate(result)
-            return result
+            return (result, output["content"][0]["text"]) if with_summary else result
 
         return call
 
@@ -830,3 +858,103 @@ async def test_mcp_cursor_rechecks_group_membership_between_pages(group_mcp):
     denied = await call(INBOX_TOOL, cursor=incoming["next_cursor"])
     assert denied["state"] == "no_access" and not denied["items"]
     assert denied["sources"][0]["chat"]["label"] is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("legacy_worker", [False, True])
+async def test_mcp_history_count_and_verified_range(group_mcp, legacy_worker):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(*(
+        message(i, peer, date=NOW + timedelta(minutes=i), out=True) for i in range(1, 5)
+    ))
+    call = group_mcp(telegram, None, legacy_worker=legacy_worker)
+    ref = target(peer, "saved")
+    one, summary = await call(HISTORY_TOOL, with_summary=True, peer_ref=ref, count=1)
+    assert [item["message_id"] for item in one["items"]] == [4]
+    assert one["state"] == "ok"
+    assert one["coverage"] == ("unverified" if legacy_worker else "count_limit")
+    assert one["next_cursor"] is None
+    assert "Выдано запрошенное число сообщений — 1." in summary
+
+    bounded, summary = await call(
+        HISTORY_TOOL, with_summary=True, peer_ref=ref, count=5,
+        **{"from": (NOW + timedelta(minutes=2)).isoformat(),
+           "until": (NOW + timedelta(minutes=4)).isoformat()},
+    )
+    assert [item["message_id"] for item in bounded["items"]] == [3, 2]
+    assert bounded["state"] == "ok" and bounded["coverage"] == "complete"
+    assert bounded["next_cursor"] is None
+    assert "Выбранный диапазон проверен полностью." in summary
+
+    tied, summary = await call(
+        HISTORY_TOOL, with_summary=True, peer_ref=ref, count=2,
+        **{"from": (NOW + timedelta(minutes=2)).isoformat(),
+           "until": (NOW + timedelta(minutes=4)).isoformat()},
+    )
+    assert [item["message_id"] for item in tied["items"]] == [3, 2]
+    assert tied["coverage"] == ("unverified" if legacy_worker else "complete")
+    assert tied["next_cursor"] is None
+
+    empty, summary = await call(
+        HISTORY_TOOL, with_summary=True, peer_ref=ref, text="no such fixture",
+    )
+    assert empty["state"] == "empty" and empty["coverage"] == "complete"
+    assert not empty["items"] and empty["next_cursor"] is None
+    assert "В выбранном диапазоне совпадений нет." in summary
+
+    telegram.calls.clear()
+    exact, summary = await call(
+        HISTORY_TOOL, with_summary=True, message_ref=one["items"][0]["message_ref"],
+    )
+    assert exact["coverage"] == "complete" and exact["applied"] == {}
+    assert exact["next_cursor"] is None
+    original, = one["items"]
+    selected, = exact["items"]
+    for field in ("message_id", "chat", "sent_at", "author", "text"):
+        assert selected[field] == original[field]
+    assert summary == "Сообщение RU прочитано по точной ссылке."
+    assert len(telegram.calls) == 1 and telegram.calls[0][1] == 4
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("legacy_worker", [False, True])
+async def test_mcp_history_continues_pre_change_cursor(group_mcp, legacy_worker):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(*(message(i, peer, out=True) for i in range(1, 6)))
+    call = group_mcp(telegram, None, legacy_worker=legacy_worker)
+    # The pre-change v1 cursor stores the original limit and the number already emitted.
+    cursor = tokens().encode({
+        "purpose": "ru-history-page-v1", "at": int(datetime.now(UTC).timestamp()),
+        "targets": [[OWNER, {"kind": "saved", "folder": "main", "label": None}, None]],
+        "positions": [[4, 4, False]], "scanned": 1, "emitted": 1, "size": 1,
+        "filter": {"order": "newest_first", "count": 3},
+    })
+    continued, summary = await call(HISTORY_TOOL, with_summary=True, cursor=cursor)
+    assert [item["message_id"] for item in continued["items"]] == [3]
+    assert continued["coverage"] == "more" and continued["next_cursor"]
+    assert "Доступно продолжение" in summary
+    last, summary = await call(
+        HISTORY_TOOL, with_summary=True, cursor=continued["next_cursor"],
+    )
+    assert [item["message_id"] for item in last["items"]] == [2]
+    assert last["state"] == "ok" and last["next_cursor"] is None
+    assert last["coverage"] == ("unverified" if legacy_worker else "count_limit")
+    assert "Выбранный диапазон проверен полностью." not in summary
+    if not legacy_worker:
+        assert "Выдано запрошенное число сообщений — 3." in summary
+
+
+@pytest.mark.anyio
+async def test_mcp_history_reports_scan_limit_without_claiming_an_empty_range(group_mcp):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(*(message(i, peer, out=True) for i in range(1, 402)))
+    call = group_mcp(telegram, None)
+    page, summary = await call(
+        HISTORY_TOOL, with_summary=True, peer_ref=target(peer, "saved"), text="missing",
+    )
+    for _ in range(7):
+        assert page["coverage"] == "more" and page["next_cursor"]
+        page, summary = await call(HISTORY_TOOL, with_summary=True, cursor=page["next_cursor"])
+    assert page["state"] == "partial" and page["coverage"] == "scan_limit"
+    assert page["scanned"] == 400 and not page["items"] and page["next_cursor"] is None
+    assert "Достигнут технический предел проверки" in summary

@@ -26,6 +26,7 @@ from app.personal_telegram.saved_messages_read import is_owned_saved_message
 
 HISTORY_TOOL = "gate_personal_ru_messages"
 HISTORY_PATH = "/gate-m/personal/ru-messages"
+HISTORY_STOP_HEADER = "X-Gate-History-Stop"
 INBOX_TOOL = "gate_personal_ru_inbox"
 _SCAN_PAGE = 50
 _SCAN_LIMIT = 400
@@ -38,7 +39,7 @@ MessageKind = Literal[
     "sticker", "animation", "media", "service",
 ]
 Author = Literal["ru", "by", "bot", "channel", "anonymous", "other"]
-_COVERAGE = Literal["complete", "more", "scan_limit"]
+_COVERAGE = Literal["complete", "more", "scan_limit", "count_limit"]
 _INBOX_COVERAGE = Literal["complete", "more", "scan_limit", "count_limit", "access_limited"]
 _ACCESS_ERRORS = {
     "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID",
@@ -175,17 +176,23 @@ class ChannelGrant(RxInput):
         return self
 
 
-class HistoryPage(RxInput):
-    _count_limited: bool = PrivateAttr(default=False)
-    _channel_text_reason: str = PrivateAttr(default="content_not_granted")
-
+class HistoryPageFields(RxInput):
     state: Literal["ok", "empty", "partial"]
     items: list[HistoryItem] = Field(max_length=20)
     next_cursor: str | None = Field(max_length=18000)
-    coverage: _COVERAGE
     scanned: int = Field(ge=0, le=_SCAN_LIMIT)
     history_rpc_count: int = Field(ge=0, le=4 * _MAX_PEERS)
     applied: dict[str, Any]
+
+
+class HistoryPage(HistoryPageFields):
+    _channel_text_reason: str = PrivateAttr(default="content_not_granted")
+
+    coverage: _COVERAGE
+
+
+class McpHistoryPage(HistoryPageFields):
+    coverage: _COVERAGE | Literal["unverified"]
 
 
 class InboxSource(RxInput):
@@ -632,7 +639,6 @@ class InboxScan:
     after_ref: str | None
     after: MessageOrder | None = None
     sources: list[InboxSource] | None = None
-    coverage: _INBOX_COVERAGE = "complete"
     matched: int = 0
     item_refs: list[str] = field(default_factory=list)
 
@@ -930,15 +936,13 @@ async def _read_history(
     emitted += len(items)
     remaining = any(not position.exhausted for position in positions)
     pending = emitted < query.count and remaining
-    coverage: _COVERAGE = "complete"
+    coverage: _COVERAGE = "count_limit" if remaining else "complete"
     cursor = None
     if inbox is not None and sources is not None:
         inbox.matched = emitted
         for source, position in zip(sources, positions, strict=True):
             if source.coverage != "no_access":
                 source.coverage = "complete" if position.exhausted else "partial"
-        if any(not position.exhausted for position in positions) and not pending:
-            inbox.coverage = "count_limit"
     if pending:
         coverage = "scan_limit" if scanned >= _SCAN_LIMIT else "more"
         if coverage == "more":
@@ -963,7 +967,6 @@ async def _read_history(
         state=state, items=items, next_cursor=cursor, coverage=coverage, scanned=scanned,
         history_rpc_count=calls, applied=query.filters(),
     )
-    page._count_limited = not pending and remaining
     page._channel_text_reason = channel_text_reason
     return page
 
@@ -1009,7 +1012,7 @@ async def read_ru_inbox(
             raise CommandRuntimeError("inbox_boundary_unavailable") from None
         raise
     assert inbox.sources is not None
-    coverage = inbox.coverage if history.coverage == "complete" else history.coverage
+    coverage: _INBOX_COVERAGE = history.coverage
     inaccessible = sum(source.coverage == "no_access" for source in inbox.sources)
     if inaccessible and coverage == "complete":
         coverage = "access_limited"

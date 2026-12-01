@@ -15,7 +15,7 @@ from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from jwt import InvalidTokenError
 from jwt import decode as decode_jwt
 from pydantic import Field, SecretStr, ValidationError, model_validator
@@ -81,9 +81,11 @@ from app.personal_telegram.ru_event_store import EVENT_BRIDGE_PATH, EventStore
 from app.personal_telegram.ru_events import RuEvents
 from app.personal_telegram.ru_history import (
     HISTORY_PATH,
+    HISTORY_STOP_HEADER,
     HISTORY_TOOL,
     INBOX_TOOL,
     ChannelGrant,
+    HistoryPage,
     HistoryQuery,
     InboxQuery,
 )
@@ -700,7 +702,7 @@ async def bridge(request: Request) -> dict[str, Any]:
 @router.post(GROUP_BRIDGE_PATH, include_in_schema=False)
 @router.post(BY_BRIDGE_PATH, include_in_schema=False)
 @router.post(RX_BRIDGE_PATH, include_in_schema=False)
-async def dialog_bridge(request: Request) -> dict[str, Any]:
+async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
     state = getattr(request.app.state, "personal_product", None)
     if not isinstance(state, ProductRuntime):
         raise HTTPException(404)
@@ -803,7 +805,14 @@ async def dialog_bridge(request: Request) -> dict[str, Any]:
                     )
                 except FloodWaitError as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.seconds}
-                return page_history.model_dump(mode="json")
+                result = page_history.model_dump(mode="json")
+                if isinstance(page_history, HistoryPage) and page_history.coverage in {
+                    "complete", "count_limit",
+                }:
+                    # Older Gate versions still validate the legacy bridge body.
+                    response.headers[HISTORY_STOP_HEADER] = page_history.coverage
+                    result["coverage"] = "complete"
+                return result
             if isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult)):
                 def tokens_for(purpose: str) -> RxTokens:
                     return RxTokens(

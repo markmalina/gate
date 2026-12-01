@@ -63,12 +63,13 @@ from app.personal_telegram.ru_channels import (
 )
 from app.personal_telegram.ru_history import (
     HISTORY_PATH,
+    HISTORY_STOP_HEADER,
     HISTORY_TOOL,
     INBOX_TOOL,
-    HistoryPage,
     HistoryQuery,
     InboxPage,
     InboxQuery,
+    McpHistoryPage,
 )
 from app.personal_telegram.ru_text_contract import (
     FORWARD_PREPARE,
@@ -312,7 +313,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         })
         tools.extend(group_directory_tools())
     if settings.gate_personal_ru_history_enabled:
-        output = HistoryPage.model_json_schema()
+        output = McpHistoryPage.model_json_schema()
         definitions = output.pop("$defs")
         tools.append({
             "name": HISTORY_TOOL,
@@ -323,7 +324,11 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "Dates require a UTC offset. The start is inclusive and the end exclusive. "
                 "Filter a single dialog by an author_ref from a previous result if needed. "
                 "Text search covers enrolled owner controls. Other peers return metadata "
-                "and authorized navigation links. Never marks messages read or sends."
+                "and authorized navigation links. Report full coverage only for the selected "
+                "range with complete coverage. A count_limit means the requested number was "
+                "returned, with part of the range still unchecked. Use a next_cursor for more. "
+                "Report scan_limit and unverified as limits on coverage. For an exact lookup, "
+                "report only the selected message. Never marks messages read or sends."
             ),
             "inputSchema": HistoryQuery.model_json_schema(),
             "outputSchema": {
@@ -1017,6 +1022,49 @@ def _dialog_rejected_before_dispatch(exc: httpx.HTTPError | ValueError | Recursi
     )
 
 
+def _ru_history_result(
+    request_id: Any, query: HistoryQuery, page: McpHistoryPage, stop: str | None,
+) -> dict[str, Any]:
+    if query.message_ref is not None:
+        return tool_result(
+            page.model_dump(mode="json"), "Сообщение RU прочитано по точной ссылке.", request_id,
+        )
+
+    size = len(page.items)
+    first_page_reached_count = not query.cursor and size == query.count
+    if page.coverage == "complete":
+        if stop == "count_limit":
+            page.coverage = "count_limit"
+        elif stop != "complete" and (query.cursor or first_page_reached_count):
+            # A legacy bridge used "complete" both for exhaustion and for count.
+            # Only the worker knows how many items preceded a cursor.
+            page.coverage = "unverified"
+
+    if page.coverage == "complete" and page.state == "empty":
+        summary = "В выбранном диапазоне совпадений нет."
+    elif page.coverage == "count_limit":
+        count = page.applied.get("count")
+        summary = "Выдано запрошенное число сообщений."
+        if type(count) is int:
+            summary = f"Выдано запрошенное число сообщений — {count}."
+            if count > size:
+                summary += f" На этой странице — {size}."
+    else:
+        details = {
+            "complete": "Выбранный диапазон проверен полностью.",
+            "more": "Доступно продолжение по курсору.",
+            "scan_limit": "Достигнут технический предел проверки истории.",
+            "unverified": "Полнота проверки выбранного диапазона не подтверждена.",
+        }
+        prefix = (
+            f"Выдано запрошенное число сообщений — {size}."
+            if page.coverage == "unverified" and first_page_reached_count
+            else f"Сообщений на странице истории RU — {size}."
+        )
+        summary = f"{prefix} {details[page.coverage]}"
+    return tool_result(page.model_dump(mode="json"), summary, request_id)
+
+
 async def dialog_product_call(
     settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
 ) -> dict[str, Any]:
@@ -1183,14 +1231,13 @@ async def dialog_product_call(
                     f"Постов в просмотренной выборке RU: {channel_page.post_count}.",
                     request_id,
                 )
+            assert isinstance(query, HistoryQuery)
             try:
-                history_page = HistoryPage.model_validate(payload)
+                history_page = McpHistoryPage.model_validate(payload)
             except ValidationError:
                 return _failure(request_id, "history_response_invalid")
-            return tool_result(
-                history_page.model_dump(mode="json"),
-                f"История RU: {len(history_page.items)}. Охват: {history_page.coverage}.",
-                request_id,
+            return _ru_history_result(
+                request_id, query, history_page, response.headers.get(HISTORY_STOP_HEADER),
             )
     if (
         is_ru_text and name not in DIALOG_RESULT_TOOLS
