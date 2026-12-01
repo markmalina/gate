@@ -31,8 +31,9 @@ class NoQuerySession:
 
 
 class CountSession:
-    def __init__(self) -> None:
+    def __init__(self, account_id: UUID, project_id: UUID) -> None:
         self.query_count = 0
+        self.grants = iter((account_id, project_id))
 
     async def execute(self, _statement: object) -> Any:
         self.query_count += 1
@@ -44,6 +45,10 @@ class CountSession:
             def all(self) -> list[object]:
                 return []
 
+            def scalars(self) -> list[UUID]:
+                return [next(grants)]
+
+        grants = self.grants
         return Result()
 
     async def scalar(self, _statement: object) -> int:
@@ -90,8 +95,9 @@ def _voice_status_payload() -> dict[str, Any]:
     }
 
 
-class CommitSession:
-    def __init__(self) -> None:
+class CommitSession(CountSession):
+    def __init__(self, account_id: UUID, project_id: UUID) -> None:
+        super().__init__(account_id, project_id)
         self.commits = 0
 
     async def commit(self) -> None:
@@ -312,7 +318,9 @@ async def test_tool_call_returns_chatgpt_oauth_challenge_without_data() -> None:
 async def test_verified_oauth_principal_can_call_scoped_read_tool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = CountSession()
+    account_id = UUID("22222222-2222-2222-2222-222222222222")
+    project_id = UUID("33333333-3333-3333-3333-333333333333")
+    session = CountSession(account_id, project_id)
 
     async def override_session() -> AsyncIterator[CountSession]:
         yield session
@@ -326,8 +334,8 @@ async def test_verified_oauth_principal_can_call_scoped_read_tool(
             scopes=frozenset({"gate:status:read"}),
             access_scope=AccessScope(
                 workspace_id="mark-personal",
-                account_ids=frozenset({UUID("22222222-2222-2222-2222-222222222222")}),
-                project_ids=frozenset({UUID("33333333-3333-3333-3333-333333333333")}),
+                account_ids=frozenset({account_id}),
+                project_ids=frozenset({project_id}),
             ),
         )
 
@@ -658,7 +666,7 @@ async def test_verified_oauth_principal_can_call_scoped_read_tool(
     result = response.json()["result"]
     assert result["isError"] is False
     assert result["structuredContent"]["mcp"]["auth"] == "oauth2_enforced"
-    assert session.query_count == 33
+    assert session.query_count == 35
 
 
 @pytest.mark.anyio
@@ -668,10 +676,10 @@ async def test_verified_oauth_principal_can_save_draft_without_sending(
     from app.application.telegram_formatting import compile_text
 
     expected_preview = compile_text("  Привет!  ")
-    session = CommitSession()
     task_id = UUID("11111111-1111-1111-1111-111111111111")
     account_id = UUID("22222222-2222-2222-2222-222222222222")
     project_id = UUID("33333333-3333-3333-3333-333333333333")
+    session = CommitSession(account_id, project_id)
 
     async def override_session() -> AsyncIterator[CommitSession]:
         yield session

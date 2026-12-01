@@ -2,6 +2,7 @@
 # ruff: noqa
 """Scoped Gate MCP endpoint for inbox, drafts and explicit reply sending."""
 
+from dataclasses import replace
 from typing import Annotated, Any
 
 import httpx
@@ -618,8 +619,6 @@ async def _require_mcp_principal(
             settings=settings,
             required_scope=required_scope,
         )
-        if principal.access_scope.is_explicit:
-            return principal
         if session is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -661,16 +660,17 @@ async def _resolve_workspace_principal(
     session: AsyncSession,
     principal: Principal,
 ) -> Principal:
-    """Resolve current Gate grants from workspace-owned database records."""
+    """Resolve workspace grants within every signed OAuth restriction."""
 
-    workspace_id = principal.access_scope.workspace_id
-    account_result = await session.execute(
-        select(Account.id).where(
-            Account.owner == workspace_id,
-            Account.is_active.is_(True),
-            Account.read_enabled.is_(True),
-        )
+    scope = principal.access_scope
+    account_query = select(Account.id).where(
+        Account.owner == scope.workspace_id,
+        Account.is_active.is_(True),
+        Account.read_enabled.is_(True),
     )
+    if scope.account_ids_restricted:
+        account_query = account_query.where(Account.id.in_(scope.account_ids))
+    account_result = await session.execute(account_query)
     account_ids = frozenset(account_result.scalars())
     if not account_ids:
         raise McpOAuthError(
@@ -693,12 +693,13 @@ async def _resolve_workspace_principal(
             ReplyDraft.account_id.in_(account_ids),
         ),
     ).subquery()
-    project_result = await session.execute(
-        select(Project.id).where(
-            Project.id.in_(select(project_grants.c.project_id)),
-            Project.is_active.is_(True),
-        )
+    project_query = select(Project.id).where(
+        Project.id.in_(select(project_grants.c.project_id)),
+        Project.is_active.is_(True),
     )
+    if scope.project_ids_restricted:
+        project_query = project_query.where(Project.id.in_(scope.project_ids))
+    project_result = await session.execute(project_query)
     project_ids = frozenset(project_result.scalars())
     if not project_ids:
         raise McpOAuthError(
@@ -706,12 +707,10 @@ async def _resolve_workspace_principal(
             description="The Gate workspace has no active projects",
         )
 
-    return Principal(
-        subject=principal.subject,
-        auth_method=principal.auth_method,
-        scopes=principal.scopes,
+    return replace(
+        principal,
         access_scope=AccessScope(
-            workspace_id=workspace_id,
+            workspace_id=scope.workspace_id,
             account_ids=account_ids,
             project_ids=project_ids,
         ),
