@@ -327,6 +327,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "and authorized navigation links. Report full coverage only for the selected "
                 "range with complete coverage. A count_limit means the requested number was "
                 "returned, with part of the range still unchecked. Use a next_cursor for more. "
+                "An empty continuation page does not erase earlier matches. "
                 "Report scan_limit and unverified as limits on coverage. For an exact lookup, "
                 "report only the selected message. Never marks messages read or sends."
             ),
@@ -1031,17 +1032,20 @@ def _ru_history_result(
         )
 
     size = len(page.items)
-    first_page_reached_count = not query.cursor and size == query.count
+    first_page_reached_count = query.cursor is None and size == query.count
     if page.coverage == "complete":
         if stop == "count_limit":
             page.coverage = "count_limit"
-        elif stop != "complete" and (query.cursor or first_page_reached_count):
+        elif stop != "complete" and size and (query.cursor or first_page_reached_count):
             # A legacy bridge used "complete" both for exhaustion and for count.
-            # Only the worker knows how many items preceded a cursor.
+            # An empty continuation cannot reach count, since its cursor was issued below it.
             page.coverage = "unverified"
 
     if page.coverage == "complete" and page.state == "empty":
-        summary = "В выбранном диапазоне совпадений нет."
+        summary = (
+            "В оставшейся части диапазона совпадений нет. Проверка диапазона завершена."
+            if query.cursor else "В выбранном диапазоне совпадений нет."
+        )
     elif page.coverage == "count_limit":
         count = page.applied.get("count")
         summary = "Выдано запрошенное число сообщений."

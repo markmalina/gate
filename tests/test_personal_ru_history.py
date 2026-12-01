@@ -958,3 +958,25 @@ async def test_mcp_history_reports_scan_limit_without_claiming_an_empty_range(gr
     assert page["state"] == "partial" and page["coverage"] == "scan_limit"
     assert page["scanned"] == 400 and not page["items"] and page["next_cursor"] is None
     assert "Достигнут технический предел проверки" in summary
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("legacy_worker", [False, True])
+async def test_mcp_history_empty_continuation_does_not_discard_earlier_matches(
+    group_mcp, legacy_worker,
+):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(
+        message(2, peer, out=True, text="needle"),
+        message(1, peer, out=True, text="haystack"),
+    )
+    call = group_mcp(telegram, None, legacy_worker=legacy_worker)
+    first = await call(
+        HISTORY_TOOL, peer_ref=target(peer, "saved"), text="needle", page_size=1,
+    )
+    assert [item["message_id"] for item in first["items"]] == [2]
+    assert first["next_cursor"]
+    last, summary = await call(HISTORY_TOOL, with_summary=True, cursor=first["next_cursor"])
+    assert last["state"] == "empty" and last["coverage"] == "complete"
+    assert not last["items"] and last["next_cursor"] is None
+    assert "В оставшейся части диапазона совпадений нет." in summary
