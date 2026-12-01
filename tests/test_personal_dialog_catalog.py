@@ -76,6 +76,7 @@ def tokens(audience="owner"):
 async def read(telegram, **args):
     return await read_dialog_catalog(
         telegram, DialogQuery(**args), tokens(), owner_id=OWNER, by_id=BY, bot_id=BOT,
+        group_peer_id=-201,
     )
 
 
@@ -134,7 +135,7 @@ async def test_voice_search_selection_and_cursor_binding():
     selected = await read(telegram, peer_ref=first.items[0].peer_ref)
     assert selected.state == "selected"
     assert selected.items == first.items
-    assert len(telegram.requests) == 2
+    assert selected.catalog_rpc_count == 1 and len(telegram.requests) == 3
 
 
 @pytest.mark.anyio

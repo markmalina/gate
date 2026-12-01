@@ -92,7 +92,7 @@ class FakeTelegram(TelethonRuntimeClient):
     async def disconnect(self):
         self.connected = False
 
-    async def resolve_event_target(self, target, *, owner_id, by_id, bot_id, grant):
+    async def resolve_event_target(self, target, *, owner_id, by_id, bot_id, grant, group_peer_id):
         peer_id, peer_type = utils.resolve_id(target.peer_id)
         peer = (
             types.InputPeerChat(peer_id)

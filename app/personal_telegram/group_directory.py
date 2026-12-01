@@ -11,15 +11,14 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.dialog_catalog import (
-    CONTROL_GROUP_TITLE,
     SNAPSHOT_SECONDS,
     CatalogEntry,
     DialogCard,
+    control_group_label,
     dialog_access_hash,
     make_dialog_card,
     read_dialog_peer,
 )
-from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.rx_contract import RxInput
 from app.personal_telegram.rx_operations import RxTokens, canonical
 
@@ -250,13 +249,11 @@ async def _supergroup_members(
 
 async def _common_groups(
     client: Any, state: dict[str, Any], tokens: RxTokens, page_size: int,
-    owner_id: int, by_id: int | None,
+    owner_id: int, by_id: int | None, group_peer_id: int | None,
 ) -> GroupDirectoryPage:
     from telethon import utils
     from telethon.errors import (
         ChannelPrivateError,
-        ChatAdminRequiredError,
-        ChatIdInvalidError,
         UserIdInvalidError,
     )
     from telethon.tl import functions, types
@@ -294,15 +291,10 @@ async def _common_groups(
         label = None
         if (
             kind == "group" and by_id is not None and state["peer"] == by_id
-            and row.title == CONTROL_GROUP_TITLE and calls == 1
+            and peer_id == group_peer_id and calls == 1
         ):
             calls += 1
-            try:
-                await TelegramOwnerGroup(client, owner_id, peer_id, by_id).resolve()
-            except (CommandRuntimeError, ChatAdminRequiredError, ChatIdInvalidError):
-                pass
-            else:
-                label = CONTROL_GROUP_TITLE
+            label = await control_group_label(client, owner_id, peer_id, by_id)
         card = make_dialog_card(
             peer_id, CatalogEntry(kind=kind, folder=None, label=label), tokens, state["as_of"],
             access_hash=dialog_access_hash(row),
@@ -328,7 +320,7 @@ async def _common_groups(
 
 async def read_group_directory(
     client: Any, tool: str, query: GroupLookup, tokens: RxTokens, *,
-    owner_id: int, by_id: int | None,
+    owner_id: int, by_id: int | None, group_peer_id: int | None = None,
 ) -> GroupDirectoryPage:
     from telethon import utils
     from telethon.tl import types
@@ -339,7 +331,9 @@ async def read_group_directory(
     state = _start_or_continue(cast(GroupTool, tool), query, tokens, now)
     peer_id, peer_type = utils.resolve_id(state["peer"])
     if tool == COMMON_GROUPS_TOOL and peer_type is types.PeerUser and peer_id != owner_id:
-        return await _common_groups(client, state, tokens, query.page_size, owner_id, by_id)
+        return await _common_groups(
+            client, state, tokens, query.page_size, owner_id, by_id, group_peer_id,
+        )
     if state["kind"] == "group" and peer_type is types.PeerChat:
         return await _basic_members(
             client, peer_id, state, tokens, query.page_size, owner_id, by_id,

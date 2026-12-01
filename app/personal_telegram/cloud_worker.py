@@ -31,10 +31,10 @@ from app.personal_telegram.ru_history import (
     InboxPage,
     InboxQuery,
     ResolvedHistory,
-    _resolve,
     _resolve_subscription,
     read_ru_history,
     read_ru_inbox,
+    resolve_history_target,
 )
 from app.personal_telegram.ru_text_telegram import TelegramRuText
 from app.personal_telegram.rx_operations import RxTokens
@@ -125,11 +125,13 @@ class TelethonRuntimeClient:
 
     async def resolve_event_target(
         self, target: HistoryTarget, *, owner_id: int, by_id: int | None, bot_id: int | None,
-        grant: ChannelGrant | None,
+        grant: ChannelGrant | None, group_peer_id: int | None,
     ) -> ResolvedHistory:
         if target.entry.kind == "channel":
             return await _resolve_subscription(self._client, target, owner_id, by_id, bot_id, grant)
-        return await _resolve(self._client, target, owner_id, by_id, bot_id)
+        return await resolve_history_target(
+            self._client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
+        )
 
     async def event_history(
         self, dialog: ResolvedHistory, *, after: int, limit: int, latest: bool = False,
@@ -211,18 +213,20 @@ class TelethonRuntimeClient:
 
     async def read_dialogs(
         self, query: DialogQuery, tokens: RxTokens, *, owner_id: int,
-        by_id: int | None, bot_id: int | None,
+        by_id: int | None, bot_id: int | None, group_peer_id: int | None,
     ) -> DialogPage:
         return await read_dialog_catalog(
             self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+            group_peer_id=group_peer_id,
         )
 
     async def read_group_directory(
         self, tool: str, query: GroupLookup, tokens: RxTokens, *, owner_id: int,
-        by_id: int | None,
+        by_id: int | None, group_peer_id: int | None,
     ) -> GroupDirectoryPage:
         return await read_group_directory(
             self._client, tool, query, tokens, owner_id=owner_id, by_id=by_id,
+            group_peer_id=group_peer_id,
         )
 
     async def read_ru_channels(
@@ -236,14 +240,16 @@ class TelethonRuntimeClient:
 
     async def read_ru_history(
         self, query: HistoryQuery | InboxQuery, tokens: RxTokens, *, owner_id: int,
-        by_id: int | None, bot_id: int | None,
+        by_id: int | None, bot_id: int | None, group_peer_id: int | None,
     ) -> HistoryPage | InboxPage:
         if isinstance(query, InboxQuery):
             return await read_ru_inbox(
                 self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+                group_peer_id=group_peer_id,
             )
         return await read_ru_history(
             self._client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
+            group_peer_id=group_peer_id,
         )
 
     @asynccontextmanager
@@ -409,6 +415,7 @@ class RuCloudWorker:
 
     async def read_dialogs_once(
         self, query: DialogQuery, tokens: RxTokens, *, by_id: int | None, bot_id: int | None,
+        group_peer_id: int | None,
     ) -> DialogPage:
         from telethon.errors import RPCError  # type: ignore[import-untyped]
 
@@ -417,12 +424,14 @@ class RuCloudWorker:
                 raise CommandRuntimeError("dialog_catalog_worker_unavailable")
             return await client.read_dialogs(
                 query, tokens, owner_id=self.expected_owner, by_id=by_id, bot_id=bot_id,
+                group_peer_id=group_peer_id,
             )
 
         return await self._run_read(call, passthrough=(RPCError,))
 
     async def read_group_directory_once(
         self, tool: str, query: GroupLookup, tokens: RxTokens, *, by_id: int | None,
+        group_peer_id: int | None,
     ) -> GroupDirectoryPage:
         from telethon.errors import RPCError
 
@@ -431,6 +440,7 @@ class RuCloudWorker:
                 raise CommandRuntimeError("group_directory_worker_unavailable")
             return await client.read_group_directory(
                 tool, query, tokens, owner_id=self.expected_owner, by_id=by_id,
+                group_peer_id=group_peer_id,
             )
 
         return await self._run_read(call, passthrough=(RPCError,))
@@ -453,7 +463,7 @@ class RuCloudWorker:
 
     async def read_ru_history_once(
         self, query: HistoryQuery | InboxQuery, tokens: RxTokens, *,
-        by_id: int | None, bot_id: int | None,
+        by_id: int | None, bot_id: int | None, group_peer_id: int | None,
     ) -> HistoryPage | InboxPage:
         from telethon.errors import RPCError
 
@@ -462,6 +472,7 @@ class RuCloudWorker:
                 raise CommandRuntimeError("history_worker_unavailable")
             return await client.read_ru_history(
                 query, tokens, owner_id=self.expected_owner, by_id=by_id, bot_id=bot_id,
+                group_peer_id=group_peer_id,
             )
 
         return await self._run_read(call, passthrough=(RPCError,))
