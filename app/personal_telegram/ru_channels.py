@@ -216,10 +216,9 @@ async def read_ru_channels(
         state.post_count += len(page.items)
         state.scanned = page.scanned
         total += len(page.items)
-        coverage: Coverage = "count_limit" if page._count_limited else page.coverage
         official_client = page._channel_text_reason == "official_telegram_required"
         items.append(ChannelResult(
-            peer_ref=state.peer_ref, coverage=coverage,
+            peer_ref=state.peer_ref, coverage=page.coverage,
             post_count=state.post_count, scanned=state.scanned,
             oldest_post_at=state.oldest_post_at, newest_post_at=state.newest_post_at,
             sources=[_source(post, official_client=official_client) for post in page.items],
