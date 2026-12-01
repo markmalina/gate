@@ -300,32 +300,7 @@ async def mcp_endpoint(
             )
         return _jsonrpc_result(
             request_id=request_id,
-            result={
-                "tools": [
-                    _gate_status_tool(settings),
-                    _gate_list_unanswered_tool(settings),
-                    _gate_get_reply_context_tool(settings),
-                    *work_submit_tool(settings),
-                    _gate_owner_reply_readiness_tool(settings),
-                    _gate_save_reply_draft_tool(settings),
-                    _gate_prepare_reply_document_tool(settings),
-                    _gate_prepare_reply_media_tool(settings),
-                    _gate_preview_reply_media_tool(settings),
-                    _gate_send_approved_reply_tool(settings),
-                    _gate_send_approved_document_tool(settings),
-                    _gate_queue_approved_reply_sequence_tool(settings),
-                    _gate_alpha_list_installations_tool(settings),
-                    _gate_alpha_get_webhook_status_tool(settings),
-                    _gate_alpha_control_installation_tool(settings),
-                    _gate_alpha_run_model_preflight_tool(settings),
-                    _gate_alpha_list_shadow_reviews_tool(settings),
-                    _gate_alpha_get_test_group_presence_tool(settings),
-                    _gate_alpha_send_review_tool(settings),
-                    _gate_alpha_verify_review_replay_tool(settings),
-                    _gate_beta_export_space_checkpoint_tool(settings),
-                    _gate_beta_get_provider_probe_tool(settings),
-                ] + personal_command_tools(settings) + product_tools(settings)
-            },
+            result={"tools": mcp_tool_catalog(settings)},
         )
     if method == "resources/list" and product_available(settings):
         resources = [saved_media_ui(), saved_media_ui(rx=True)]
@@ -881,6 +856,36 @@ async def _alpha_model_preflight_tool_result(
         f"Alpha provider preflight: {preflight['state']}",
         request_id,
     )
+
+
+def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
+    """Build the descriptors advertised by tools/list for the given settings."""
+    return [
+        _gate_status_tool(settings),
+        _gate_list_unanswered_tool(settings),
+        _gate_get_reply_context_tool(settings),
+        *work_submit_tool(settings),
+        _gate_owner_reply_readiness_tool(settings),
+        _gate_save_reply_draft_tool(settings),
+        _gate_prepare_reply_document_tool(settings),
+        _gate_prepare_reply_media_tool(settings),
+        _gate_preview_reply_media_tool(settings),
+        _gate_send_approved_reply_tool(settings),
+        _gate_send_approved_document_tool(settings),
+        _gate_queue_approved_reply_sequence_tool(settings),
+        _gate_alpha_list_installations_tool(settings),
+        _gate_alpha_get_webhook_status_tool(settings),
+        _gate_alpha_control_installation_tool(settings),
+        _gate_alpha_run_model_preflight_tool(settings),
+        _gate_alpha_list_shadow_reviews_tool(settings),
+        _gate_alpha_get_test_group_presence_tool(settings),
+        _gate_alpha_send_review_tool(settings),
+        _gate_alpha_verify_review_replay_tool(settings),
+        _gate_beta_export_space_checkpoint_tool(settings),
+        _gate_beta_get_provider_probe_tool(settings),
+        *personal_command_tools(settings),
+        *product_tools(settings),
+    ]
 
 
 def _gate_status_tool(settings: Settings) -> JsonObject:
