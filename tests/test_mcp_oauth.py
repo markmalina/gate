@@ -18,7 +18,7 @@ from app.core.mcp_security import Principal
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import Boolean, Column, MetaData, String, Table, Uuid
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 ACCOUNT_ID = "22222222-2222-2222-2222-222222222222"
@@ -200,31 +200,44 @@ async def test_workspace_only_token_defers_grants_to_gate_database(signing_key: 
     assert not principal.access_scope.project_ids_restricted
 
 
+async def create_workspace_grant_tables(session: AsyncSession) -> tuple[Table, Table, Table]:
+    """Create the columns used by the workspace resolver in a disposable test database."""
+    metadata = MetaData()
+    accounts = Table(
+        "accounts",
+        metadata,
+        Column("id", Uuid, primary_key=True),
+        Column("owner", String),
+        Column("linked_project_id", Uuid),
+        Column("is_active", Boolean),
+        Column("read_enabled", Boolean),
+    )
+    projects = Table(
+        "projects", metadata, Column("id", Uuid, primary_key=True), Column("is_active", Boolean)
+    )
+    messages = Table("messages", metadata, Column("account_id", Uuid), Column("project_id", Uuid))
+    for name in ("reply_tasks", "reply_drafts"):
+        Table(name, metadata, Column("account_id", Uuid), Column("project_id", Uuid))
+    connection = await session.connection()
+    await connection.run_sync(metadata.create_all)
+    return accounts, projects, messages
+
+
 @pytest.fixture
 async def workspace_session() -> AsyncIterator[AsyncSession]:
     engine = create_async_engine("sqlite+aiosqlite://")
     try:
         async with async_sessionmaker(engine)() as session:
+            accounts, projects, messages = await create_workspace_grant_tables(session)
             await session.execute(
-                text(
-                    "CREATE TABLE accounts (id TEXT, owner TEXT, linked_project_id TEXT,"
-                    " is_active BOOLEAN, read_enabled BOOLEAN)"
-                )
-            )
-            await session.execute(text("CREATE TABLE projects (id TEXT, is_active BOOLEAN)"))
-            for table in ("messages", "reply_tasks", "reply_drafts"):
-                await session.execute(
-                    text(f"CREATE TABLE {table} (account_id TEXT, project_id TEXT)")
-                )
-            await session.execute(
-                text("INSERT INTO accounts VALUES (:id, :owner, :project, :active, :readable)"),
+                accounts.insert(),
                 [
                     {
-                        "id": UUID(account).hex,
+                        "id": UUID(account),
                         "owner": owner,
-                        "project": UUID(project).hex,
-                        "active": active,
-                        "readable": readable,
+                        "linked_project_id": UUID(project),
+                        "is_active": active,
+                        "read_enabled": readable,
                     }
                     for account, owner, project, active, readable in (
                         (ACCOUNT_ID, "mark-personal", PROJECT_ID, True, True),
@@ -236,9 +249,9 @@ async def workspace_session() -> AsyncIterator[AsyncSession]:
                 ],
             )
             await session.execute(
-                text("INSERT INTO projects VALUES (:id, :active)"),
+                projects.insert(),
                 [
-                    {"id": UUID(project).hex, "active": project != INACTIVE_PROJECT}
+                    {"id": UUID(project), "is_active": project != INACTIVE_PROJECT}
                     for project in (
                         PROJECT_ID,
                         SECOND_PROJECT,
@@ -249,9 +262,9 @@ async def workspace_session() -> AsyncIterator[AsyncSession]:
                 ],
             )
             await session.execute(
-                text("INSERT INTO messages VALUES (:account, :project)"),
+                messages.insert(),
                 [
-                    {"account": UUID(ACCOUNT_ID).hex, "project": UUID(project).hex}
+                    {"account_id": UUID(ACCOUNT_ID), "project_id": UUID(project)}
                     for project in (ROUTED_PROJECT, INACTIVE_PROJECT)
                 ],
             )
