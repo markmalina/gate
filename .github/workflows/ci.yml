@@ -88,7 +88,7 @@ jobs:
           retention-days: 30
       - name: Ensure real audio regression tools
         # Allow three bounded index attempts and a slow install.
-        timeout-minutes: 6
+        timeout-minutes: 7
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             . /etc/os-release
@@ -117,17 +117,19 @@ jobs:
             )
             # Read a consistent set of signed pockets from one archive mirror.
             gate_audio_index_ready=false
+            gate_audio_index_timeout=90s
             for mirror in \
+              https://mirrors.mit.edu/ubuntu \
               https://archive.ubuntu.com/ubuntu \
-              https://us.archive.ubuntu.com/ubuntu \
-              https://mirrors.mit.edu/ubuntu; do
+              https://us.archive.ubuntu.com/ubuntu; do
               gate_audio_sources "$mirror"
               printf 'Updating signed Ubuntu indexes from %s\n' "$mirror"
-              if sudo timeout --kill-after=5s 50s \
+              if sudo timeout --kill-after=5s "$gate_audio_index_timeout" \
                 apt-get "${gate_audio_apt_options[@]}" update --error-on=any -q; then
                 gate_audio_index_ready=true
                 break
               fi
+              gate_audio_index_timeout=50s
             done
             if [[ "$gate_audio_index_ready" != true ]]; then
               printf '%s\n' 'No Ubuntu archive supplied all signed indexes.' >&2
