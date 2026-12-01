@@ -3,6 +3,7 @@ import logging
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic, sleep
+from uuid import uuid4
 
 import pytest
 from cryptography.fernet import Fernet
@@ -12,6 +13,8 @@ pytest.importorskip("telethon")
 
 from app.personal_telegram import s2_enrollment_web as web
 from app.personal_telegram.cloud_worker import TelegramApplication
+from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.runtime_cli import RuntimeSettings
 from app.personal_telegram.s2_enrollment_web import (
     ENVELOPE,
     Config,
@@ -20,6 +23,8 @@ from app.personal_telegram.s2_enrollment_web import (
     verify_owner,
     verify_saved_session,
 )
+from app.personal_telegram.s2_session_recovery import SessionRecovery
+from app.personal_telegram.s2_session_vault import read_recovery_session
 from telethon.tl.types import User
 from telethon.tl.types.auth import SentCode, SentCodeTypeApp
 
@@ -55,6 +60,96 @@ def test_envelope_is_encrypted_and_a_second_login_cannot_replace_it(config: Conf
     with pytest.raises(FileExistsError):
         save_envelope(config, owner_id=123, session="fake-session-two")
     assert file.read_bytes() == payload
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_owner", [123, 124])
+async def test_recovery_stages_only_the_original_owner_after_disconnect(
+    config: Config, monkeypatch: pytest.MonkeyPatch, provider_owner: int,
+) -> None:
+    save_envelope(config, owner_id=123, session="original-synthetic-session")
+    original = config.envelope_path.read_bytes()
+    runtime = RuntimeSettings(
+        database_url="unused",
+        workspace="mark-personal",
+        owner="fixture-owner",
+        binding_id=uuid4(),
+        session_key=Fernet.generate_key().decode(),
+        command_key=Fernet.generate_key().decode(),
+        expected_provider_owner=123,
+        GATE_PERSONAL_TELEGRAM_API_ID=config.application.api_id,
+        GATE_PERSONAL_TELEGRAM_API_HASH=config.application.api_hash,
+    )
+    recovery = SessionRecovery(runtime, 1)
+    recovery_config = replace(config, recovery=recovery)
+    events = []
+
+    class Telegram:
+        class session:
+            @staticmethod
+            def save():
+                return "new-synthetic-session"
+
+        async def connect(self):
+            events.append("connect")
+
+        async def get_me(self):
+            return User(id=provider_owner, is_self=True, phone=config.phone)
+
+        async def log_out(self):
+            events.append("logout")
+
+        async def disconnect(self):
+            assert not recovery_config.envelope_path.exists()
+            events.append("disconnect")
+
+        def is_connected(self):
+            return False
+
+    async def authorize(self, client):
+        events.append("owner_confirmation")
+
+    monkeypatch.setattr(web, "TelegramClient", lambda *args, **kwargs: Telegram())
+    monkeypatch.setattr(web.Enrollment, "sign_in_by_code", authorize)
+    enrollment = web.Enrollment(recovery_config)
+    await enrollment.run("code")
+    assert config.envelope_path.read_bytes() == original
+    if provider_owner == 123:
+        assert events == ["connect", "owner_confirmation", "disconnect"]
+        assert enrollment.enrolled and enrollment.state == "bound"
+        snapshot = read_recovery_session(
+            config.vault, config.cipher, api_id=config.application.api_id,
+            binding_id=runtime.binding_id, expected_generation=1,
+        )
+        assert snapshot.owner_user_id == 123 and snapshot.session == "new-synthetic-session"
+        assert b"new-synthetic-session" not in recovery_config.envelope_path.read_bytes()
+    else:
+        assert events == ["connect", "owner_confirmation", "logout", "disconnect"]
+        assert not enrollment.enrolled and enrollment.state == "mismatch"
+
+
+def test_recovery_checks_disconnected_binding_before_starting_login(
+    config: Config, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BusyRecovery:
+        session_ref = "session_gate_s2_ru_recovery_fixture"
+
+        async def preflight(self):
+            raise CommandRuntimeError("session_owner_unavailable")
+
+    secured = replace(config, recovery=BusyRecovery())
+    monkeypatch.setattr(Config, "read", staticmethod(lambda: secured))
+
+    def unexpected_client(*args, **kwargs):
+        pytest.fail("No Telegram calls allowed while another worker owns the session")
+
+    monkeypatch.setattr(web, "TelegramClient", unexpected_client)
+    headers = {"Origin": config.origin}
+    with TestClient(app, base_url=config.origin) as client:
+        assert client.post("/unlock", data={"access": config.access}, headers=headers).is_success
+        response = client.post("/start-code", headers=headers)
+    assert response.status_code == 409
+    assert "Gate пока не готов" in response.text
 
 
 def test_browser_controls_are_owner_only(

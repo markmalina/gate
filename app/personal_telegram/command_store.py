@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -45,7 +46,7 @@ from app.personal_telegram.command_scope import (
     personal_client_namespace,
     require_request_key,
 )
-from app.personal_telegram.session_persistence import EncryptedSessionRecord
+from app.personal_telegram.session_persistence import EncryptedSessionRecord, SessionCipher
 
 if TYPE_CHECKING:
     from app.personal_telegram.grant_registry import SqlGrantRegistry
@@ -316,7 +317,77 @@ class SqlCommandStore:
                 row.revision,
                 row.key_version,
                 row.custody_state,
+                row.session_generation,
             )
+
+    async def require_recovery_ready(
+        self, expected_generation: int, *, cipher: SessionCipher,
+    ) -> None:
+        async with self.sessions.begin() as session:
+            row = await self._binding(session)
+            self._require_disconnected_binding(row)
+            if row.session_generation != expected_generation:
+                raise CommandRuntimeError("ru_recovery_generation_conflict")
+            self._open_current_session(row, cipher)
+
+    @staticmethod
+    def _require_disconnected_binding(row: RuntimeBindingRow) -> None:
+        if row.lease_owner is not None:
+            raise CommandRuntimeError("session_owner_unavailable")
+        if row.custody_state not in {"prepared", "transition"}:
+            raise CommandRuntimeError("ru_recovery_binding_unavailable")
+
+    def _open_current_session(self, row: RuntimeBindingRow, cipher: SessionCipher) -> str:
+        if row.key_version != cipher.key_version:
+            raise CommandRuntimeError("session_key_version_invalid")
+        return cipher.unseal(
+            self.scope, ciphertext=row.ciphertext, generation=row.session_generation,
+        )
+
+    async def replace_disconnected_session(
+        self, *, cipher: SessionCipher, session_value: str, expected_generation: int,
+    ) -> int:
+        """Replace only the credential. The binding and journal keep their identity."""
+        if not 1 <= expected_generation < 2**31 - 1 or not session_value:
+            raise CommandRuntimeError("ru_recovery_candidate_invalid")
+        generation = expected_generation + 1
+        async with self.sessions.begin() as session:
+            row = await self._binding(session)
+            self._require_disconnected_binding(row)
+            current = self._open_current_session(row, cipher)
+            same_session = secrets.compare_digest(current.encode(), session_value.encode())
+            if row.session_generation == generation and row.custody_state == "prepared":
+                if same_session:
+                    return generation
+                raise CommandRuntimeError("ru_recovery_generation_conflict")
+            if row.session_generation != expected_generation:
+                raise CommandRuntimeError("ru_recovery_generation_conflict")
+            if same_session:
+                raise CommandRuntimeError("ru_recovery_candidate_unchanged")
+            ciphertext = cipher.seal(self.scope, session=session_value, generation=generation)
+            updated = await session.scalar(
+                update(RuntimeBindingRow)
+                .where(
+                    RuntimeBindingRow.id == row.id,
+                    RuntimeBindingRow.lease_owner.is_(None),
+                    RuntimeBindingRow.revision == row.revision,
+                    RuntimeBindingRow.session_generation == expected_generation,
+                )
+                .values(
+                    ciphertext=ciphertext,
+                    session_generation=generation,
+                    revision=RuntimeBindingRow.revision + 1,
+                    custody_state="prepared",
+                    health_state="disconnected",
+                    lease_expires_at=None,
+                    last_verified_at=None,
+                    last_verified_generation=None,
+                )
+                .returning(RuntimeBindingRow.session_generation)
+            )
+            if updated != generation:
+                raise CommandRuntimeError("ru_recovery_generation_conflict")
+        return generation
 
     async def compare_and_swap(
         self,

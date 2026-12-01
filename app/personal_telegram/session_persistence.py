@@ -22,6 +22,7 @@ class EncryptedSessionRecord:
     revision: int
     key_version: str
     state: str
+    generation: int
 
 
 class SessionRepository(Protocol):
@@ -92,7 +93,6 @@ class SessionCipher:
 async def open_encrypted_session(
     *,
     scope: RuCommandScope,
-    generation: int,
     cipher: SessionCipher,
     repository: SessionRepository,
 ) -> Any:
@@ -108,6 +108,7 @@ async def open_encrypted_session(
     if telethon.__version__ not in SUPPORTED_TELETHON:
         raise CommandRuntimeError("telethon_session_contract_unverified")
     record = await repository.load(scope)
+    generation = record.generation
     if record.key_version != cipher.key_version or record.state == "revoked":
         raise CommandRuntimeError("session_record_unavailable")
     value = cipher.unseal(scope, ciphertext=record.ciphertext, generation=generation)

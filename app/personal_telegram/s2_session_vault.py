@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 from stat import S_ISREG
+from uuid import UUID
 
 from cryptography.fernet import Fernet
 
@@ -17,6 +18,7 @@ SERVICE_ID = "0a53bcba-9be8-459d-bca9-14c55c4b1b96"
 VAULT = Path("/gate-vault")
 ENVELOPE = "ru-session.bin"
 SESSION_REF = "session_gate_s2_ru"
+RECOVERY_GENERATION = "GATE_PERSONAL_RU_RECOVERY_GENERATION"
 
 
 def require_s2_mount(environment: Mapping[str, str]) -> None:
@@ -37,8 +39,25 @@ def require_s2_mount(environment: Mapping[str, str]) -> None:
 
 
 def read_s2_session(vault: Path, cipher: Fernet, *, api_id: int) -> StoredCloudSession:
+    return _read_session(vault / ENVELOPE, cipher, api_id=api_id, session_ref=SESSION_REF)
+
+
+def recovery_session_ref(binding_id: UUID, expected_generation: int) -> str:
+    return f"session_gate_s2_ru_recovery_{binding_id.hex}_{expected_generation}"
+
+
+def read_recovery_session(
+    vault: Path, cipher: Fernet, *, api_id: int, binding_id: UUID, expected_generation: int,
+) -> StoredCloudSession:
+    ref = recovery_session_ref(binding_id, expected_generation)
+    return _read_session(vault / f"{ref}.bin", cipher, api_id=api_id, session_ref=ref)
+
+
+def _read_session(
+    path: Path, cipher: Fernet, *, api_id: int, session_ref: str,
+) -> StoredCloudSession:
     try:
-        fd = os.open(vault / ENVELOPE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as handle:
             if not S_ISREG(os.fstat(handle.fileno()).st_mode):
                 raise OSError
@@ -46,7 +65,7 @@ def read_s2_session(vault: Path, cipher: Fernet, *, api_id: int) -> StoredCloudS
     except OSError:
         raise PersonalTelegramTransportError("s2_vault_unavailable") from None
     value = open_cloud_session(cipher, encrypted)
-    if (value.api_id, value.session_ref) != (api_id, SESSION_REF):
+    if (value.api_id, value.session_ref) != (api_id, session_ref):
         raise PersonalTelegramTransportError("s2_vault_identity_mismatch")
     return value
 
