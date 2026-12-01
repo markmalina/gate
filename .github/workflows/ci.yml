@@ -87,7 +87,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Ensure real audio regression tools
-        timeout-minutes: 4
+        # Allow both index attempts and a slow install to finish within this step.
+        timeout-minutes: 5
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             . /etc/os-release
@@ -121,7 +122,7 @@ jobs:
               sudo timeout --kill-after=5s 50s \
                 apt-get "${gate_audio_apt_options[@]}" update --error-on=any -qq
             fi
-            sudo timeout --kill-after=5s 105s \
+            sudo timeout --kill-after=5s 165s \
               apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -version
