@@ -95,6 +95,14 @@ def test_tools_list_documents_feed_selector_without_new_tool() -> None:
     decorated = _decorate_tools_list(source)
     tool = decorated["result"]["tools"][0]
     assert tool["name"] == "gate_get_reply_context"
+    assert "expected_context_snapshot when saving the draft" in tool["description"]
+    assert "requesting user's connected Google Contacts" in tool["description"]
+    assert "authorized source data for that call" in tool["description"]
+    assert "Never infer it from transcripts or names" in tool["description"]
+    assert "check uniqueness across contacts" in tool["description"]
+    assert "exactly one contact matches the full normalized number" in tool["description"]
+    assert "report that identity is unconfirmed" in tool["description"]
+    assert "feed currently has no phone-number field" in tool["description"]
     assert "format" not in tool["inputSchema"]["properties"]["task_id"]
     assert tool["inputSchema"]["properties"]["limit"]["maximum"] == 500
     assert tool["outputSchema"] == FEED_REPLY_CONTEXT_OUTPUT_SCHEMA

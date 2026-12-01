@@ -275,7 +275,15 @@ def _decorate_tools_list(result: JsonObject) -> JsonObject:
             "concise meaning from semantic_input_private and never quote it by default. "
             "When preparing a reply, review the current dialog and its raw events. "
             "Use context_snapshot from a fresh read with context_ready=true as "
-            "expected_context_snapshot when saving the draft."
+            "expected_context_snapshot when saving the draft. "
+            "For a phone call, use only a phone number explicitly present in authorized "
+            "source data for that call. Never infer it from transcripts or names. In the "
+            "requesting user's connected Google Contacts, a name search can find candidates. "
+            "Look up the source number directly to check uniqueness across contacts. Confirm "
+            "identity only when exactly one contact matches the full normalized number, "
+            "including country code. If the source number is missing or a unique exact "
+            "match cannot be established, report that identity is unconfirmed. The Calls "
+            "feed currently has no phone-number field. Keep lookup results in Work."
         )
         properties = tool.get("inputSchema", {}).get("properties")
         if isinstance(properties, dict):

@@ -48,6 +48,27 @@ means Gate lacks a matching source with identifiable content.
 `processing_failed` means the stored Rich content cannot be rendered in full.
 `transcript_pending` is reserved for the voice and call projections.
 
+### Phone-call participant lookup in Work
+
+Use only a phone number explicitly present in an authorized source for the selected
+call. The current Calls feed provides a recording reference, timestamps and
+transcript status. It has no source phone-number field. A transcript, a name in the
+request and a guessed number cannot supply that source field.
+
+- Use the requesting user's Google Contacts connection. A search by the name in the
+  request can find candidates. Look up the source phone number directly to check all
+  matching contacts, including those outside the name search.
+- Confirm identity only when exactly one distinct contact matches the full normalized
+  source number, including country code. Ignore formatting differences. Compare the
+  entire number and use a country code only when it can be determined from the source.
+- If the source number is missing, no contact matches, several contacts match, or an
+  unavailable or incomplete lookup prevents checking uniqueness, say that identity
+  is unconfirmed. Attribute a correction from the requesting user to that user and
+  keep the contact verification status explicit.
+
+Keep address-book access and lookup results in Work. Gate supplies source facts.
+Keep private numbers and contact data out of GitHub and diagnostics.
+
 ## Safety
 
 The selector is read-only and reuses `gate:inbox:read`. It does not add a tool or OAuth

@@ -56,6 +56,7 @@ async def test_daily_feed_does_not_read_audio_bytes(monkeypatch: pytest.MonkeyPa
         message_id, voice_id, call_id = (UUID(int=i) for i in (1, 2, 3))
         now = datetime(2026, 7, 25, 10, tzinfo=UTC)
         workspace = "synthetic-feed"
+        call_transcript = "Synthetic call mentions +1 202 555 0142"
         originals = {TelegramVoiceArchive: b"voice-small", PhoneCallRecording: b"call-small"}
         async with sessions.begin() as session:
             bot = Bot(id=uuid4(), username="synthetic_feed_bot")
@@ -145,7 +146,7 @@ async def test_daily_feed_does_not_read_audio_bytes(monkeypatch: pytest.MonkeyPa
                         size_bytes=len(original),
                         sha256=sha256(original).hexdigest(),
                         data=original,
-                        transcript_text="Synthetic call",
+                        transcript_text=call_transcript,
                         transcription_status="transcribed",
                         summary_status="pending",
                         received_at=now + timedelta(days=day_offset, seconds=n),
@@ -205,8 +206,10 @@ async def test_daily_feed_does_not_read_audio_bytes(monkeypatch: pytest.MonkeyPa
             assert [item["semantic_input_private"] for item in items] == [
                 "Synthetic message",
                 "Synthetic voice",
-                "Synthetic call",
+                call_transcript,
             ]
+            assert items[2]["counterparty"] == "Собеседник не определён"
+            assert "phone_number" not in items[2]
             assert [item["original_available"] for item in items] == [False, True, True]
             assert [item["summary_status"] for item in items] == [None, "summarized", "pending"]
             assert [item["transcript_status"] for item in items] == [
