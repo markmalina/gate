@@ -2,13 +2,18 @@
 
 import asyncio
 import base64
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from app.api import mcp_routes
 from app.api import personal_product_mcp as product
-from app.core.config import Settings
+from app.api.deps import get_db_session
+from app.api.routes import get_telegram_client
+from app.core.config import Settings, get_settings
+from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram import product_bridge
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import CommandPayloadCipher, RuntimeOperationRow
@@ -356,7 +361,12 @@ async def test_expired_dispatch_after_restart_is_fenced_by_attempt_checkpoint(jo
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_forward", [False, True])
-async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch, is_forward):
+@pytest.mark.parametrize(
+    "response_mode", ["normal", "lost", "malformed", "invalid", "http_error", "worker_error"],
+)
+async def test_public_mcp_reads_same_operation_after_ru_response_loss(
+    journal, monkeypatch, is_forward, response_mode,
+):
     if is_forward:
         from test_personal_ru_forward import ForwardTelegram, draft_for
 
@@ -373,15 +383,20 @@ async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch, is_forwar
         MCP_PUBLIC_RESOURCE_URL=product.MCP_RESOURCE,
         GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("q" * 43),
         MCP_AUTH_MODE="oauth",
+        MCP_AUTHORIZATION_SERVER="https://oauth.example",
+        MCP_OAUTH_JWKS_URL="https://oauth.example/jwks.json",
     )
     names = {entry["name"]: entry for entry in product.product_tools(settings)}
     assert names[TEXT_EXECUTE]["annotations"]["openWorldHint"]
     assert set(names) >= {TEXT_PREPARE, TEXT_EXECUTE, TEXT_RESULT, FORWARD_PREPARE}
+    assert TEXT_RESULT in names[TEXT_EXECUTE]["description"]
 
     async def authorize(**kwargs):
         assert kwargs["authorization"] == "Bearer fixture"
         assert kwargs["required_scope"] == product.PRODUCT_OWNER_SCOPE
-        return SimpleNamespace()
+        return SimpleNamespace(access_scope=SimpleNamespace(
+            workspace_id="mark-personal", account_ids=[TELEGRAM_MARK_RU_ACCOUNT_ID],
+        ))
 
     async def check_binding():
         return None
@@ -416,42 +431,99 @@ async def test_bridge_ingress_auth_and_discovery(journal, monkeypatch, is_forwar
         ),
     )
     monkeypatch.setattr(product_bridge, "authenticate_mcp_oauth", authorize)
-    app = FastAPI()
-    app.include_router(product_bridge.router)
-    app.state.personal_product = product_bridge.ProductRuntime(
+    monkeypatch.setattr(product, "authenticate_mcp_oauth", authorize)
+    ru_app = FastAPI()
+    ru_app.include_router(product_bridge.router)
+    ru_app.state.personal_product = product_bridge.ProductRuntime(
         state_journal, config, asyncio.Event(), {}
     )
     args = query.model_dump(exclude_none=True)
-    headers = {product.BRIDGE_HEADER: "q" * 43, "Authorization": "Bearer fixture"}
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="https://ru"
-    ) as client:
+    http_client = httpx.AsyncClient
+    ru_transport = httpx.ASGITransport(app=ru_app)
+    async with http_client(transport=ru_transport, base_url="https://ru") as client:
         denied = await client.post(TEXT_PATH, json={"tool": prepare_name, "arguments": args})
         assert denied.status_code == 403
-        draft = (
-            await client.post(
-                TEXT_PATH,
-                json={"tool": prepare_name, "arguments": args},
-                headers=headers,
-            )
-        ).json()
-        result = (
-            await client.post(
-                TEXT_PATH,
-                json={"tool": TEXT_EXECUTE, "arguments": {"approval": draft["approval"]}},
-                headers=headers,
-            )
-        ).json()
-        stored = (
-            await client.post(
-                TEXT_PATH,
-                json={"tool": TEXT_RESULT, "arguments": {"operation_id": draft["operation_id"]}},
-                headers=headers,
-            )
-        ).json()
-    assert stored == result and result["state"] == "succeeded"
+
+    calls = []
+    accepted = []
+
+    async def simulate_ru(request):
+        command = json.loads(request.content)
+        calls.append(command["tool"])
+        response = await ru_transport.handle_async_request(request)
+        await response.aread()
+        if command["tool"] == TEXT_EXECUTE and response.json().get("state") == "succeeded":
+            accepted.append(response.json())
+            if response_mode == "lost":
+                raise httpx.ReadTimeout("response lost after durable write", request=request)
+            if response_mode == "malformed":
+                return httpx.Response(200, content=b"{", request=request)
+            if response_mode == "invalid":
+                return httpx.Response(200, json={
+                    "operation_id": accepted[0]["operation_id"], "state": "succeeded",
+                }, request=request)
+            if response_mode == "http_error":
+                return httpx.Response(502, request=request)
+            if response_mode == "worker_error":
+                return httpx.Response(200, json={"error": "rx_worker_unavailable"}, request=request)
+        if (
+            command["tool"] == TEXT_RESULT and response_mode == "lost"
+            and calls.count(TEXT_RESULT) == 1
+        ):
+            raise httpx.RemoteProtocolError("receipt lookup interrupted", request=request)
+        return response
+
+    monkeypatch.setattr(product.httpx, "AsyncClient", lambda **kwargs: http_client(
+        transport=httpx.MockTransport(simulate_ru), **kwargs,
+    ))
+    app = FastAPI()
+    app.include_router(mcp_routes.router)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_db_session] = lambda: None
+    app.dependency_overrides[get_telegram_client] = lambda: None
+    async with http_client(
+        transport=httpx.ASGITransport(app=app), base_url="https://gate",
+    ) as client:
+        async def call(tool, arguments):
+            response = await client.post("/mcp", headers={"Authorization": "Bearer fixture"}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments},
+            })
+            assert response.status_code == 200
+            return response.json()["result"]
+
+        denied = await call(TEXT_EXECUTE, {"approval": "short"})
+        assert denied["isError"] and denied["structuredContent"]["sent"] is False
+        assert not calls
+        denied = await call(TEXT_EXECUTE, {"approval": "x" * 64})
+        assert denied["isError"] and denied["structuredContent"]["sent"] is False
+        assert denied["structuredContent"]["error"] == "ru_text_approval_invalid"
+        assert not telegram.sent and not accepted
+        calls.clear()
+
+        draft = (await call(prepare_name, args))["structuredContent"]
+        operation = {"operation_id": draft["operation_id"]}
+        result = await call(TEXT_EXECUTE, {"approval": draft["approval"]})
+        assert not result["isError"]
+        if response_mode == "normal":
+            assert result["structuredContent"] == accepted[0]
+        else:
+            assert "Исход уточняется" in result["content"][0]["text"]
+            assert result["structuredContent"] == {
+                "state": "unknown", "error": "ru_receipt_unconfirmed", "result_tool": TEXT_RESULT,
+                "result_arguments": {},
+            }
+        if response_mode == "lost":
+            pending = await call(TEXT_RESULT, operation)
+            assert pending["structuredContent"] == {
+                **result["structuredContent"], "result_arguments": operation,
+            }
+        stored = await asyncio.gather(call(TEXT_RESULT, operation), call(TEXT_RESULT, operation))
+    assert len(accepted) == 1 and accepted[0]["state"] == "succeeded"
+    assert all(receipt["structuredContent"] == accepted[0] for receipt in stored)
+    assert calls.count(prepare_name) == calls.count(TEXT_EXECUTE) == 1
     if is_forward:
-        assert result["action"] == "forward" and len(telegram.forwards) == 1
+        assert accepted[0]["action"] == "forward" and len(telegram.forwards) == 1
         assert not telegram.sent
     else:
         assert len(telegram.sent) == 1

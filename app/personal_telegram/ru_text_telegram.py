@@ -148,8 +148,15 @@ class TelegramRuText:
         return message_id if message_id is not None and message_id < 2**31 - 1 else None
 
     async def reconcile(self, draft: TextDraft, topic: int | None, message_id: int) -> datetime:
-        dialog = await _resolve(self.client, draft.target, self.owner_id, self.by_id, None)
+        dialog = await self.resolve_readback(draft.target)
         return await self.verify(dialog, draft, topic, message_id)
+
+    async def resolve_readback(self, target: HistoryTarget) -> ResolvedHistory:
+        # Preserve the group verification used by existing outgoing operations.
+        return await _resolve(
+            self.client, target, self.owner_id, self.by_id, None,
+            check_group=target.entry.label == CONTROL_GROUP_TITLE,
+        )
 
     async def verify(
         self, dialog: ResolvedHistory, draft: TextDraft, topic: int | None, message_id: int,

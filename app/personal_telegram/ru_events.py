@@ -164,6 +164,7 @@ class RuEvents:
             by_id=self.by_id,
             bot_id=self.bot_id,
             grant=self.channel_grant,
+            group_peer_id=self.group_peer_id,
         )
         if target.entry.kind == "group" and not resolved.share_text:
             raise CommandRuntimeError("ru_event_target_not_granted")
