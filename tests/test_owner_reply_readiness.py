@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 import jsonschema
 import pytest
+from app.application.mcp_inbox import find_ru_business_reply_task
 from app.application.owner_reply_readiness import (
     OWNER_REPLY_READINESS_INPUT_SCHEMA,
     OWNER_REPLY_READINESS_OUTPUT_SCHEMA,
@@ -339,6 +340,70 @@ async def _read(session: AsyncSession, **kwargs: Any) -> dict[str, Any]:
         now=NOW,
         **kwargs,
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_exact_ru_reply_task_requires_only_the_scoped_active_ru_dialog(
+    backend: str,
+) -> None:
+    async with _database(backend) as session:
+        ids = await _seed(session, backend=backend)
+        scope = replace(
+            _principal().access_scope, account_ids=frozenset({TELEGRAM_MARK_RU_ACCOUNT_ID})
+        )
+        await session.execute(
+            update(TelegramBusinessConnection)
+            .where(TelegramBusinessConnection.account_id == TELEGRAM_MARK_BY_ACCOUNT_ID)
+            .values(is_enabled=False)
+        )
+
+        assert await find_ru_business_reply_task(
+            session=session, scope=scope, chat_id=RECIPIENT
+        ) == ids["task"]
+        assert await find_ru_business_reply_task(
+            session=session, scope=scope, chat_id="30303"
+        ) is None
+        for denied_scope in (
+            replace(scope, account_ids=frozenset({TELEGRAM_MARK_BY_ACCOUNT_ID})),
+            replace(scope, project_ids=frozenset({uuid4()})),
+        ):
+            assert await find_ru_business_reply_task(
+                session=session, scope=denied_scope, chat_id=RECIPIENT
+            ) is None
+
+        other_project = uuid4()
+        await session.execute(
+            insert(Project).values(
+                id=other_project, alias="other-project", name="Other project",
+                adapter_type="telegram", is_active=True,
+            )
+        )
+        await session.execute(
+            insert(Conversation).values(
+                bot_id=ids["bot"], account_id=TELEGRAM_MARK_RU_ACCOUNT_ID,
+                project_id=other_project, chat_id=RECIPIENT,
+                business_connection_id=ids["connection"],
+                status="open", requires_reply=False, last_message_at=NOW,
+            )
+        )
+        assert await find_ru_business_reply_task(
+            session=session, scope=scope, chat_id=RECIPIENT
+        ) == ids["task"]
+        assert await find_ru_business_reply_task(
+            session=session,
+            scope=replace(scope, project_ids=scope.project_ids | {other_project}),
+            chat_id=RECIPIENT,
+        ) is None
+
+        await session.execute(
+            update(TelegramBusinessConnection)
+            .where(TelegramBusinessConnection.account_id == TELEGRAM_MARK_RU_ACCOUNT_ID)
+            .values(is_enabled=False)
+        )
+        assert await find_ru_business_reply_task(
+            session=session, scope=scope, chat_id=RECIPIENT
+        ) is None
 
 
 @pytest.mark.anyio

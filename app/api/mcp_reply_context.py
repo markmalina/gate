@@ -1,5 +1,6 @@
 """Resolve MCP reply context and dispatch its exact read selectors."""
 
+import re
 from typing import Any
 from uuid import UUID
 
@@ -22,11 +23,15 @@ from app.api.mcp_telegram_voice import (
     _parse_latest_voice_transcript_selector,
     _voice_reply_context_tool_result,
 )
-from app.application.mcp_inbox import get_reply_context
+from app.application.mcp_inbox import find_ru_business_reply_task, get_reply_context
+from app.application.telegram_ingress_identity import TELEGRAM_SAFE_PROVIDER_ID_MAX
 from app.application.telegram_replies import format_telegram_reply
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.models.domain import MessageDirection
+
+_RU_BUSINESS_CHAT_SELECTOR_PREFIX = "ru:chat:"
+RU_BUSINESS_CHAT_SELECTOR_PATTERN = rf"^{_RU_BUSINESS_CHAT_SELECTOR_PREFIX}[1-9][0-9]{{0,15}}$"
 
 
 async def _get_reply_context_tool_result(
@@ -115,6 +120,33 @@ async def _get_reply_context_tool_result(
             principal=principal,
             session=session,
         )
+    if raw_task_id.startswith(_RU_BUSINESS_CHAT_SELECTOR_PREFIX):
+        chat_id = raw_task_id.removeprefix(_RU_BUSINESS_CHAT_SELECTOR_PREFIX)
+        if (
+            re.fullmatch(RU_BUSINESS_CHAT_SELECTOR_PATTERN, raw_task_id) is None
+            or int(chat_id) > TELEGRAM_SAFE_PROVIDER_ID_MAX
+            or arguments.get("cursor") is not None
+            or arguments.get("dialog_events_cursor") is not None
+        ):
+            return _tool_error_result(
+                request_id=request_id,
+                code="invalid_arguments",
+                message=(
+                    "Use ru:chat:<positive Telegram chat ID> for a fresh read "
+                    "and the returned task UUID for cursor pages"
+                ),
+            )
+        resolved_task_id = await find_ru_business_reply_task(
+            session=session, scope=principal.access_scope, chat_id=chat_id,
+        )
+        if resolved_task_id is None:
+            return _tool_error_result(
+                request_id=request_id,
+                code="task_not_found",
+                message="Reply task not found in the allowed scope",
+            )
+        raw_task_id = str(resolved_task_id)
+
     try:
         task_id, voice_message_id, attachment_selection = (
             _parse_reply_context_selector(raw_task_id)
@@ -124,7 +156,7 @@ async def _get_reply_context_tool_result(
             request_id=request_id,
             code="invalid_arguments",
             message=(
-                "task_id must be a UUID or an exact task:voice:message "
+                "task_id must be a UUID or an exact ru:chat:<chat_id>, task:voice:message "
                 "or task:attachment:message:index selector"
             ),
         )

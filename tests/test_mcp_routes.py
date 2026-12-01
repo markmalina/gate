@@ -1318,11 +1318,14 @@ async def test_mcp_list_unanswered_returns_only_query_scoped_items(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("changed", [None, "snapshot", "revision"])
+@pytest.mark.parametrize("selector", ["11111111-1111-1111-1111-111111111111", "ru:chat:20202"])
 async def test_mcp_reply_context_shows_account_and_chronological_history(
     reply_context: FakeMcpSession,
     monkeypatch: pytest.MonkeyPatch,
     changed: str | None,
+    selector: str,
 ) -> None:
+    task_id = UUID("11111111-1111-1111-1111-111111111111")
     snapshots = iter(("101", "102" if changed == "snapshot" else "101"))
     revisions = iter(("a" * 64, ("b" if changed == "revision" else "a") * 64))
 
@@ -1334,7 +1337,13 @@ async def test_mcp_reply_context_shows_account_and_chronological_history(
         return [], False, True
     async def read_issue(*args, **kwargs):
         return None
+    async def find_exact_task(*, session, scope, chat_id):
+        assert session is reply_context
+        assert scope.account_ids == {UUID(ACCOUNT_ID)}
+        assert chat_id == "20202"
+        return task_id
     # Chronology/schema unit test; real revision SQL is covered in PostgreSQL.
+    monkeypatch.setattr("app.api.mcp_reply_context.find_ru_business_reply_task", find_exact_task)
     monkeypatch.setattr("app.application.mcp_inbox.dialog_read_issue", read_issue)
     monkeypatch.setattr("app.application.mcp_inbox.dialog_event_revision", revision)
     monkeypatch.setattr("app.application.mcp_inbox.dialog_snapshot", snapshot)
@@ -1347,7 +1356,7 @@ async def test_mcp_reply_context_shows_account_and_chronological_history(
             "params": {
                 "name": "gate_get_reply_context",
                 "arguments": {
-                    "task_id": "11111111-1111-1111-1111-111111111111",
+                    "task_id": selector,
                     "limit": 10,
                 },
             },
@@ -1357,6 +1366,7 @@ async def test_mcp_reply_context_shows_account_and_chronological_history(
     result = response.json()["result"]
     structured = result["structuredContent"]
     _assert_valid_output("gate_get_reply_context", structured)
+    assert structured["task_id"] == str(task_id)
     assert structured["context_ready"] is (changed is None)
     assert structured["context_snapshot"] == ("101" if changed is None else None)
     assert structured["context_revision"] == ("a" * 64 if changed is None else None)
@@ -1377,6 +1387,32 @@ async def test_mcp_reply_context_shows_account_and_chronological_history(
     assert "reply_drafts.project_id IN" in series_query
     assert "reply_drafts.reply_task_id =" in series_query
     assert "workspace_id" in str(reply_context.statements[2].compile().params)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"task_id": "ru:chat:-20202"},
+        {"task_id": "ru:chat:020202"},
+        {"task_id": "ru:chat:4503599627370496"},
+        {"task_id": "ru:chat:20202", "cursor": "old-task-cursor"},
+        {"task_id": "ru:chat:20202", "dialog_events_cursor": "old-events-cursor"},
+    ],
+)
+async def test_mcp_reply_context_rejects_invalid_exact_chat_before_query(
+    mcp_context: FakeMcpSession, arguments: dict[str, str]
+) -> None:
+    response = await _post(
+        {
+            "jsonrpc": "2.0",
+            "id": "invalid-chat",
+            "method": "tools/call",
+            "params": {"name": "gate_get_reply_context", "arguments": arguments},
+        }
+    )
+    assert response.json()["result"]["structuredContent"] == {"error": "invalid_arguments"}
+    assert mcp_context.statements == []
 
 
 @pytest.mark.anyio
