@@ -63,9 +63,12 @@ def test_envelope_is_encrypted_and_a_second_login_cannot_replace_it(config: Conf
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("provider_owner", [123, 124])
+@pytest.mark.parametrize(
+    ("provider_owner", "save_failure"), [(123, False), (124, False), (123, True)],
+)
 async def test_recovery_stages_only_the_original_owner_after_disconnect(
-    config: Config, monkeypatch: pytest.MonkeyPatch, provider_owner: int,
+    config: Config, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    provider_owner: int, save_failure: bool,
 ) -> None:
     save_envelope(config, owner_id=123, session="original-synthetic-session")
     original = config.envelope_path.read_bytes()
@@ -109,12 +112,22 @@ async def test_recovery_stages_only_the_original_owner_after_disconnect(
     async def authorize(self, client):
         events.append("owner_confirmation")
 
+    def deny_save(*args, **kwargs):
+        raise PermissionError("fixture-private-value")
+
+    if save_failure:
+        monkeypatch.setattr(web, "save_envelope", deny_save)
     monkeypatch.setattr(web, "TelegramClient", lambda *args, **kwargs: Telegram())
     monkeypatch.setattr(web.Enrollment, "sign_in_by_code", authorize)
     enrollment = web.Enrollment(recovery_config)
     await enrollment.run("code")
     assert config.envelope_path.read_bytes() == original
-    if provider_owner == 123:
+    if save_failure:
+        assert events == ["connect", "owner_confirmation", "disconnect", "logout"]
+        assert not enrollment.enrolled and enrollment.state == "authorized_but_unsaved"
+        assert "stage=save_candidate error_type=PermissionError" in caplog.text
+        assert "fixture-private-value" not in caplog.text
+    elif provider_owner == 123:
         assert events == ["connect", "owner_confirmation", "disconnect"]
         assert enrollment.enrolled and enrollment.state == "bound"
         snapshot = read_recovery_session(

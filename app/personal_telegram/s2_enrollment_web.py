@@ -351,9 +351,13 @@ class Enrollment:
         stored = False
         acted = False
         disconnected = False
+        authorized = False
+        stage = "connect"
+        failure_type = None
         try:
             async with asyncio.timeout(180):
                 await client.connect()
+                stage = "confirm_code" if method == "code" else "confirm_qr"
                 try:
                     if method == "code":
                         await self.sign_in_by_code(client)
@@ -362,6 +366,7 @@ class Enrollment:
                     acted = True
                 except SessionPasswordNeededError:
                     acted = True
+                    stage = "confirm_password"
                     for _ in range(3):
                         self.state = "password"
                         value = await self.password.get()
@@ -375,14 +380,20 @@ class Enrollment:
                         break
                     else:
                         raise ValueError("password_attempts")
+                authorized = True
+                stage = "verify_owner"
                 owner = verify_owner(await client.get_me(), self.config.phone)
+                stage = "export_session"
                 session_value = client.session.save()
                 if self.config.recovery is not None:
+                    stage = "verify_binding_owner"
                     self.config.recovery.require_owner(owner)
+                    stage = "disconnect_client"
                     await asyncio.wait_for(client.disconnect(), timeout=7)
                     if client.is_connected():
                         raise CommandRuntimeError("session_disconnect_unconfirmed")
                     disconnected = True
+                stage = "save_candidate"
                 save_envelope(self.config, owner_id=owner, session=session_value)
                 stored = True
                 self.state = "bound"
@@ -390,22 +401,35 @@ class Enrollment:
                     "s2_ru_recovery_candidate_ready" if self.config.recovery is not None
                     else "s2_ru_mtproto_owner_verified"
                 )
-        except (TimeoutError, PhoneCodeExpiredError):
+        except (TimeoutError, PhoneCodeExpiredError) as exc:
             self.state = "expired"
+            if authorized:
+                failure_type = type(exc).__name__
         except FloodWaitError as exc:
             self.next_code_after = max(self.next_code_after, monotonic() + exc.seconds)
-            self.state = "code_throttled"
+            if authorized:
+                self.state = "failed"
+                failure_type = type(exc).__name__
+            else:
+                self.state = "code_throttled"
         except ValueError as exc:
             self.state = {
                 "owner_mismatch": "mismatch",
                 "unsupported_code_delivery": "unsupported_code_delivery",
                 "code_attempts": "code_failed",
             }.get(str(exc), "failed")
+            failure_type = type(exc).__name__
         except CommandRuntimeError as exc:
             self.state = "mismatch" if str(exc) == "ru_recovery_owner_mismatch" else "failed"
-        except Exception:
+            failure_type = type(exc).__name__
+        except Exception as exc:
             self.state = "failed"
+            failure_type = type(exc).__name__
         finally:
+            if failure_type is not None and self.state in {"failed", "expired"}:
+                LOG.warning("s2_ru_enrollment_failed stage=%s error_type=%s", stage, failure_type)
+                if authorized:
+                    self.state = "authorized_but_unsaved"
             if acted and not stored:
                 with suppress(Exception):
                     await asyncio.wait_for(client.log_out(), timeout=7)
@@ -663,12 +687,14 @@ async def index(request: Request) -> Response:
         return page(message, CODE)
     if current.task and not current.task.done():
         return page("Telegram обрабатывает запрос.", refresh=True)
+    if current.state == "authorized_but_unsaved":
+        return page("Telegram подтвердил вход, но Gate не сохранил сессию. Сообщи оператору Gate.")
     return page(
         {
             "ready": "Подключение российского аккаунта.",
             "expired": "Время подтверждения истекло. Запусти вход заново.",
             "mismatch": "Telegram подтвердил другой аккаунт. Проверь активный аккаунт на телефоне.",
-            "failed": "Telegram не подтвердил вход. Можно повторить.",
+            "failed": "Gate не завершил вход. Можно повторить.",
             "unsupported_code_delivery": "Telegram предложил другой способ входа. Выбери QR.",
             "code_throttled": "Telegram ограничил запросы кода. Подожди перед повтором.",
             "code_failed": "Три введённых кода не подошли. Запроси новый код.",
