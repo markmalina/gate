@@ -415,6 +415,36 @@ async def test_worker_default_off_constructs_no_client_and_no_lease(runtime):
 
 
 @pytest.mark.anyio
+async def test_recovery_readback_and_worker_generation_fail_closed(runtime):
+    store = runtime.store
+
+    async def activated(candidate, generation=1):
+        return await store.recovery_activated(
+            cipher=runtime.cipher, session_value=candidate, expected_generation=generation,
+        )
+
+    assert not await activated("replacement")
+    store.expected_session_generation = 2
+    with pytest.raises(CommandRuntimeError, match="ru_recovery_generation_conflict"):
+        await store.acquire_owner(now=NOW, ttl=TTL)
+    assert await store.replace_disconnected_session(
+        cipher=runtime.cipher, session_value="replacement", expected_generation=1,
+    ) == 2
+    assert await activated("replacement")
+    with pytest.raises(CommandRuntimeError, match="ru_recovery_generation_conflict"):
+        await activated("different-candidate")
+    with pytest.raises(CommandRuntimeError, match="ru_recovery_generation_conflict"):
+        await activated("replacement", generation=3)
+    token = await store.acquire_owner(now=NOW, ttl=TTL)
+    with pytest.raises(CommandRuntimeError, match="session_owner_unavailable"):
+        await store.acquire_owner(now=NOW + TTL * 2, ttl=TTL)
+    with pytest.raises(CommandRuntimeError, match="session_owner_unavailable"):
+        await activated("replacement")
+    await store.release_disconnected_owner(token)
+    assert await activated("replacement")
+
+
+@pytest.mark.anyio
 async def test_worker_opens_replaced_generation_and_persists_it(runtime):
     from telethon.crypto import AuthKey
     from telethon.sessions import StringSession

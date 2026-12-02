@@ -63,6 +63,7 @@ from app.personal_telegram.s2_session_vault import (
 )
 
 COOKIE = "__Host-gate-s2"
+RECOVERY_CHECK_INTERVAL = 5
 LOG = logging.getLogger("uvicorn.error")
 HEADERS = {
     "Cache-Control": "no-store, private",
@@ -527,11 +528,56 @@ async def read_s2_work_status(environment: dict[str, str]) -> dict[str, object]:
     }
 
 
+async def resume_recovered_product(
+    app: FastAPI, current: Enrollment, recovery: SessionRecovery, stop: asyncio.Event,
+) -> None:
+    """Wait for the operator's committed replacement before handing off to the worker."""
+    while not stop.is_set():
+        async with current.lock:
+            try:
+                if (
+                    current.enrolled
+                    and (current.task is None or current.task.done())
+                    and await recovery.activated(current.config.vault, current.config.cipher)
+                ):
+                    if stop.is_set():
+                        return
+                    app.state.enrollment = None
+                    break
+            except (
+                CommandRuntimeError, PersonalTelegramTransportError,
+                OSError, SQLAlchemyError, TimeoutError, ValueError,
+            ):
+                if current.state != "activation_blocked":
+                    LOG.warning("s2_ru_recovery_activation_unconfirmed")
+                    current.state = "activation_blocked"
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), RECOVERY_CHECK_INTERVAL)
+    else:
+        return
+
+    environment = dict(os.environ)
+    environment.pop(RECOVERY_GENERATION, None)
+    environment["GATE_PERSONAL_PRODUCT_ENABLED"] = "true"
+    try:
+        async with product_lifespan(
+            app, environment, expected_session_generation=recovery.expected_generation + 1,
+        ):
+            LOG.info("s2_ru_recovery_product_resumed")
+            await stop.wait()
+    except (
+        CommandRuntimeError, PersonalTelegramTransportError,
+        OSError, SQLAlchemyError, TimeoutError, ValueError,
+    ):
+        LOG.warning("s2_ru_recovery_product_unavailable")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     product_enabled = os.getenv("GATE_PERSONAL_PRODUCT_ENABLED") == "true"
     config = None if product_enabled else Config.read()
-    app.state.enrollment = Enrollment(config) if config else None
+    current = Enrollment(config) if config else None
+    app.state.enrollment = current
     if os.getenv("GATE_S2_BOOTSTRAP_COMMAND_STORE", "").lower() == "true":
         if config is None:
             LOG.warning("s2_ru_command_store_bootstrap_configuration_missing")
@@ -575,11 +621,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     run_id = os.getenv("GATE_S2_VERIFY_SAVED_SESSION", "")
     if config is not None and run_id:
         probe = asyncio.create_task(verify_saved_session(config, run_id))
+    recovery_resume = None
+    recovery_stop = asyncio.Event()
+    if current is not None and current.config.recovery is not None:
+        recovery_resume = asyncio.create_task(
+            resume_recovered_product(app, current, current.config.recovery, recovery_stop)
+        )
     try:
         async with product_lifespan(app, os.environ):
             yield
     finally:
-        current = app.state.enrollment
+        recovery_stop.set()
+        if recovery_resume is not None:
+            await recovery_resume
         if current and current.task and not current.task.done():
             current.task.cancel()
             with suppress(asyncio.CancelledError):
@@ -663,12 +717,17 @@ async def work_status(request: Request) -> Response:
 async def index(request: Request) -> Response:
     current = enrollment(request)
     if current is None:
+        if getattr(request.app.state, "personal_product", None) is not None:
+            return page("Gate работает в рабочем режиме.")
         return page("Стенд запущен. Ожидает защищённые настройки Railway.")
     if active(request) is None:
         return page("Доступ владельца. Для входа по коду достаточно одного телефона.", ACCESS)
     if current.enrolled:
         if current.config.recovery is not None:
-            return page("Вход подтверждён. Новая сессия сохранена и ожидает активации Gate.")
+            return page(
+                "Вход подтверждён. Новая сессия сохранена и ожидает активации Gate.",
+                refresh=True,
+            )
         return page("Российский аккаунт подтверждён Telegram. Сессия сохранена зашифрованной.")
     if current.state == "qr":
         return page(
@@ -714,6 +773,8 @@ async def unlock(request: Request) -> Response:
     if not value:
         return page("Ключ не принят.", ACCESS, status=403)
     async with current.lock:
+        if enrollment(request) is not current:
+            return RedirectResponse("/", status_code=303, headers=HEADERS)
         if monotonic() < current.unlock_after:
             return page("Повтори через несколько секунд.", status=429)
         current.unlock_after = monotonic() + 3
@@ -736,7 +797,7 @@ async def start(request: Request) -> Response:
         return page("Открой стенд и введи ключ доступа.", status=403)
     method: Literal["qr", "code"] = "code" if request.url.path == "/start-code" else "qr"
     async with current.lock:
-        if current.enrolled:
+        if enrollment(request) is not current or current.enrolled:
             return RedirectResponse("/", status_code=303, headers=HEADERS)
         if current.task and not current.task.done():
             return RedirectResponse("/", status_code=303, headers=HEADERS)

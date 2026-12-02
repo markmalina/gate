@@ -265,6 +265,7 @@ async def run_stage(
     approval: SavedMessagesApproval | None = None,
     readback_only: bool = False,
     worker_runner: Callable[[RuCloudWorker, float], Awaitable[WorkerExit]] = run_worker,
+    expected_session_generation: int | None = None,
 ) -> dict[str, Any]:
     config.require_enabled()
     config.require_source(environment)
@@ -286,6 +287,7 @@ async def run_stage(
     dsn = config.database_url.get_secret_value()
     async with database_runtime_lifespan(dsn) as db:
         journal = S3StageJournal(db.session_factory, config)
+        journal.store.expected_session_generation = expected_session_generation
         await journal.check_binding()
         if action == "preflight":
             return {

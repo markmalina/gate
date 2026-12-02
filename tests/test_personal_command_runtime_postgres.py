@@ -274,6 +274,11 @@ async def test_postgres_recovery_replaces_only_a_disconnected_generation(pg_runt
             cipher=cipher, session_value=candidate, expected_generation=1,
         )
 
+    async def activated(candidate="replacement"):
+        return await store.recovery_activated(
+            cipher=cipher, session_value=candidate, expected_generation=1,
+        )
+
     token = await store.acquire_owner(now=NOW, ttl=TTL)
     await store.renew_owner(token, now=NOW, ttl=TTL, health="ready", verified=True)
     async with pg_runtime.sessions.begin() as session:
@@ -281,6 +286,8 @@ async def test_postgres_recovery_replaces_only_a_disconnected_generation(pg_runt
         binding.lease_expires_at = NOW - TTL
     with pytest.raises(CommandRuntimeError, match="session_owner_unavailable"):
         await replace()
+    with pytest.raises(CommandRuntimeError, match="session_owner_unavailable"):
+        await activated()
     await store.release_disconnected_owner(token)
     await store.require_recovery_ready(1, cipher=cipher)
 
@@ -298,11 +305,15 @@ async def test_postgres_recovery_replaces_only_a_disconnected_generation(pg_runt
     with pytest.raises(DBAPIError, match="synthetic rollback"):
         await replace()
     assert await store.load(scope) == before
+    assert not await activated()
     async with pg_runtime.sessions.begin() as session:
         await session.execute(text("DROP TRIGGER deny_test_rotation ON personal_command_bindings"))
 
     results = await asyncio.gather(replace(), replace(), return_exceptions=True)
     assert results == [2, 2]
+    assert await activated()
+    with pytest.raises(CommandRuntimeError, match="ru_recovery_generation_conflict"):
+        await activated("different-candidate")
     with pytest.raises(CommandRuntimeError, match="ru_recovery_generation_conflict"):
         await replace("different-candidate")
     record = await store.load(scope)

@@ -739,7 +739,10 @@ async def test_gate_m_same_connector_queues_one_hello_and_reads_back_from_new_wo
             )
 
     monkeypatch.setattr(product_bridge, "require_s2_mount", lambda _: None)
-    monkeypatch.setattr(product_bridge, "ProductSettings", lambda: worker_settings)
+    monkeypatch.setattr(
+        product_bridge, "ProductSettings",
+        lambda *, enabled: worker_settings.model_copy(update={"enabled": enabled}),
+    )
     monkeypatch.setattr(
         product_bridge, "database_runtime_lifespan", s3_stage.database_runtime_lifespan
     )
@@ -1042,7 +1045,14 @@ def test_product_managed_release_uses_exact_railway_commit_without_fixed_pin(mon
         "RAILWAY_GIT_COMMIT_SHA": revision,
     }
     monkeypatch.setattr(product_bridge, "ProductSettings", lambda **values: values)
-    assert product_bridge.load_product_settings(environment) == {"source_revision": revision}
+    monkeypatch.setenv("GATE_PERSONAL_PRODUCT_ENABLED", "false")
+    assert product_bridge.load_product_settings(environment) == {
+        "source_revision": revision, "enabled": False,
+    }
+    active = {**environment, "GATE_PERSONAL_PRODUCT_ENABLED": "true"}
+    assert product_bridge.load_product_settings(active) == {
+        "source_revision": revision, "enabled": True,
+    }
     with pytest.raises(CommandRuntimeError, match="release_mode_conflict"):
         product_bridge.load_product_settings(
             {**environment, "GATE_PERSONAL_PRODUCT_SOURCE_REVISION": "c" * 40}
