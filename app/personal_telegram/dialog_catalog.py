@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 from datetime import UTC, datetime
+from re import fullmatch
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, Field, ValidationError, field_validator, model_validator
@@ -34,6 +35,7 @@ class DialogQuery(RxInput):
     page_size: int = Field(default=10, ge=1, le=20)
     cursor: str | None = Field(default=None, min_length=1, max_length=32000)
     peer_ref: str | None = Field(default=None, min_length=1, max_length=1600)
+    owner_view: bool = False
 
     @model_validator(mode="after")
     def validate_selection(self) -> DialogQuery:
@@ -48,11 +50,14 @@ class DialogQuery(RxInput):
         return self
 
     def filters(self) -> dict[str, Any]:
-        return {
+        filters: dict[str, Any] = {
             "query": normalize(self.query) if self.query else None,
             "kind": self.kind,
             "folder": self.folder,
         }
+        if self.owner_view:
+            filters["owner_view"] = True
+        return filters
 
 
 class CatalogEntry(RxInput):
@@ -72,12 +77,19 @@ class DialogCard(CatalogEntry):
     peer_ref: str = Field(max_length=1600)
 
 
+class OwnerDialogCard(DialogCard):
+    display_name: str | None = Field(max_length=64)
+    username: str | None = Field(max_length=32)
+    last_activity_at: AwareDatetime | None
+    latest_is_outgoing: bool | None
+
+
 class DialogPage(RxInput):
     state: Literal["ok", "selected"]
     as_of: AwareDatetime
     coverage: Coverage
     order: Literal["telegram_main_then_archive"] = "telegram_main_then_archive"
-    items: list[DialogCard] = Field(max_length=20)
+    items: list[OwnerDialogCard | DialogCard] = Field(max_length=20)
     next_cursor: str | None = Field(max_length=32000)
     scanned: int = Field(ge=0, le=SCAN_LIMIT)
     catalog_rpc_count: int = Field(ge=0, le=2)
@@ -120,16 +132,48 @@ def _public_label(
     return None
 
 
-def _matches_name(search: str, kind: DialogKind, entity: Any, label: str | None) -> bool:
+def _dialog_name(kind: DialogKind, entity: Any) -> str:
     if kind in {"saved", "person", "bot"}:
-        name = " ".join(value for value in (entity.first_name, entity.last_name) if value)
-    else:
-        name = entity.title
+        return " ".join(value for value in (entity.first_name, entity.last_name) if value)
+    return str(entity.title)
+
+
+def _matches_name(search: str, kind: DialogKind, entity: Any, label: str | None) -> bool:
+    name = _dialog_name(kind, entity)
     username = getattr(entity, "username", None)
     return any(
         search in normalize(value)
         for value in (label, name, username, f"@{username}" if username else None)
         if value
+    )
+
+
+def _owner_metadata(kind: DialogKind, entity: Any, latest: Any) -> list[Any] | None:
+    from telethon.tl import types
+
+    if kind not in {"person", "bot", "group", "supergroup"}:
+        return None
+    name = " ".join(_dialog_name(kind, entity).split())
+    # Metadata also travels in a bounded opaque cursor.
+    name = name[:64].encode()[:96].decode(errors="ignore")
+    username = getattr(entity, "username", None)
+    if not isinstance(username, str) or not fullmatch(r"[A-Za-z0-9_]{1,32}", username):
+        username = None
+    date = getattr(latest, "date", None)
+    if not isinstance(date, datetime) or date.utcoffset() is None:
+        return [name or None, username, None, None]
+    outgoing = bool(latest.out) if isinstance(latest, types.Message) else None
+    return [name or None, username, int(date.timestamp()), outgoing]
+
+
+def _owner_card(card: DialogCard, metadata: list[Any] | None) -> DialogCard:
+    if metadata is None:
+        return card
+    name, username, latest, outgoing = metadata
+    return OwnerDialogCard(
+        **card.model_dump(), display_name=name, username=username,
+        last_activity_at=datetime.fromtimestamp(latest, UTC) if latest is not None else None,
+        latest_is_outgoing=outgoing,
     )
 
 
@@ -199,11 +243,13 @@ def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, A
         }
     try:
         state = tokens.decode(query.cursor)
-        filters_in_request = query.model_fields_set & filters.keys()
+        filters_in_request = query.model_fields_set & (filters.keys() | {"owner_view"})
         if (
             state.get("purpose") == "ru-dialog-page-v1"
             and 0 <= now - state["as_of"] <= SNAPSHOT_SECONDS
-            and all(filters[key] == state["filter"][key] for key in filters_in_request)
+            and all(
+                filters.get(key) == state["filter"].get(key) for key in filters_in_request
+            )
         ):
             return state
     except (CommandRuntimeError, KeyError, TypeError):
@@ -214,14 +260,16 @@ def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, A
 def make_dialog_card(
     peer_id: int, entry: CatalogEntry, tokens: RxTokens, as_of: int, *,
     access_hash: int | None = None,
+    owner_metadata: list[Any] | None = None,
 ) -> DialogCard:
     fields = entry.model_dump()
-    return DialogCard(
-        **fields, peer_ref=tokens.encode({
-            "purpose": "ru-dialog-peer-v1", "peer": peer_id, "entry": fields,
-            "as_of": as_of, "access_hash": access_hash,
-        }),
-    )
+    reference = {
+        "purpose": "ru-dialog-peer-v1", "peer": peer_id, "entry": fields,
+        "as_of": as_of, "access_hash": access_hash,
+    }
+    if owner_metadata is not None:
+        reference["owner_meta"] = owner_metadata
+    return _owner_card(DialogCard(**fields, peer_ref=tokens.encode(reference)), owner_metadata)
 
 
 def read_dialog_peer(peer_ref: str, tokens: RxTokens, now: int) -> dict[str, Any]:
@@ -254,14 +302,17 @@ async def _select(
     owner_id: int, by_id: int | None, group_peer_id: int | None,
 ) -> DialogPage:
     assert query.peer_ref is not None
-    peer_id, entry, _, as_of = decode_dialog_ref(query.peer_ref, tokens, now)
+    reference = read_dialog_peer(query.peer_ref, tokens, now)
+    peer_id, as_of = reference["peer"], reference["as_of"]
+    entry = CatalogEntry.model_validate(reference["entry"])
     label, calls = await _catalog_label(
         client, peer_id, entry, owner_id=owner_id, by_id=by_id, group_peer_id=group_peer_id,
     )
     return DialogPage(
         state="selected", as_of=datetime.fromtimestamp(as_of, UTC), coverage="complete",
-        items=[DialogCard(
-            kind=entry.kind, folder=entry.folder, label=label, peer_ref=query.peer_ref,
+        items=[_owner_card(
+            DialogCard(kind=entry.kind, folder=entry.folder, label=label, peer_ref=query.peer_ref),
+            reference.get("owner_meta") if query.owner_view else None,
         )],
         next_cursor=None, scanned=0, catalog_rpc_count=calls,
     )
@@ -302,8 +353,13 @@ async def _scan(
         utils.get_peer_id(entity): entity for entity in [*response.users, *response.chats]
         if isinstance(entity, (types.User, types.Chat, types.Channel))
     }
-    seen = set(state["seen"])
     filters = state["filter"]
+    latest_by_key = {
+        _message_key(item.peer_id, item.id): item
+        for item in response.messages
+        if isinstance(item, (types.Message, types.MessageService))
+    } if filters.get("owner_view") else {}
+    seen = set(state["seen"])
     for row in rows:
         peer_id = utils.get_peer_id(row.peer)
         if peer_id in seen:
@@ -325,7 +381,13 @@ async def _scan(
         if search is not None and not _matches_name(search, kind, entity, search_label):
             continue
         entry = CatalogEntry(kind=kind, folder=state["folder"], label=label)
-        state["pending"].append([peer_id, entry.model_dump(), dialog_access_hash(entity)])
+        pending = [peer_id, entry.model_dump(), dialog_access_hash(entity)]
+        if filters.get("owner_view"):
+            latest = latest_by_key.get(_message_key(row.peer, row.top_message))
+            if latest is not None and latest.peer_id != row.peer:
+                latest = None
+            pending.append(_owner_metadata(kind, entity, latest))
+        state["pending"].append(pending)
     state["seen"] = sorted(seen)
     state["scanned"] += min(len(response.dialogs), limit)
     if isinstance(response, types.messages.DialogsSlice) and len(response.dialogs) >= limit:
@@ -412,6 +474,7 @@ async def read_dialog_catalog(
         items.append(make_dialog_card(
             peer_id, entry.model_copy(update={"label": label}), tokens, state["as_of"],
             access_hash=access_hash,
+            owner_metadata=hashes[1] if len(hashes) > 1 else None,
         ))
     return DialogPage(
         state="ok", as_of=datetime.fromtimestamp(state["as_of"], UTC), coverage=coverage,
