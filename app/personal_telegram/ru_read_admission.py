@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from math import ceil, isfinite
@@ -14,6 +15,8 @@ from time import monotonic, time
 
 from app.personal_telegram.command_scope import CommandRuntimeError
 
+_BURST_COMMANDS = 4
+_BURST_WINDOW_SECONDS = 2
 
 class RuReadLimited(Exception):
     def __init__(self, retry_after: int) -> None:
@@ -35,7 +38,7 @@ class RuReadAdmission:
         self._interval_clock = interval_clock
         self._sleep = sleep
         self._lock = asyncio.Lock()
-        self._allowed_at = 0.0
+        self._recent_starts: deque[float] = deque(maxlen=_BURST_COMMANDS)
         self._flood_until = 0.0
 
     def _saved_deadline(self) -> float:
@@ -77,6 +80,7 @@ class RuReadAdmission:
         from telethon.errors import (  # type: ignore[import-untyped]
             FloodPremiumWaitError,
             FloodWaitError,
+            UnauthorizedError,
         )
 
         if self._lock.locked():
@@ -86,9 +90,11 @@ class RuReadAdmission:
             remaining = ceil(self._flood_until - self._clock())
             if remaining > 0:
                 raise RuReadLimited(remaining)
-            delay = self._allowed_at - self._interval_clock()
-            if delay > 0:
-                await self._sleep(delay)
+            if len(self._recent_starts) == _BURST_COMMANDS:
+                delay = self._recent_starts[0] + _BURST_WINDOW_SECONDS - self._interval_clock()
+                if delay > 0:
+                    await self._sleep(delay)
+            self._recent_starts.append(self._interval_clock())
             try:
                 return await read()
             except (FloodWaitError, FloodPremiumWaitError) as error:
@@ -96,5 +102,5 @@ class RuReadAdmission:
                 self._flood_until = self._clock() + retry_after
                 self._persist_deadline()
                 raise RuReadLimited(retry_after) from None
-            finally:
-                self._allowed_at = self._interval_clock() + 1
+            except UnauthorizedError:
+                raise CommandRuntimeError("ru_session_login_required") from None
