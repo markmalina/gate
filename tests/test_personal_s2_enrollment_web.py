@@ -1,6 +1,9 @@
 import asyncio
 import logging
+import os
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
@@ -14,6 +17,7 @@ pytest.importorskip("telethon")
 from app.personal_telegram import s2_enrollment_web as web
 from app.personal_telegram.cloud_worker import TelegramApplication
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.command_store import PersonalRuntimeBase, RuntimeBindingRow
 from app.personal_telegram.runtime_cli import RuntimeSettings
 from app.personal_telegram.s2_enrollment_web import (
     ENVELOPE,
@@ -25,6 +29,10 @@ from app.personal_telegram.s2_enrollment_web import (
 )
 from app.personal_telegram.s2_session_recovery import SessionRecovery
 from app.personal_telegram.s2_session_vault import read_recovery_session
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from telethon.crypto import AuthKey
+from telethon.sessions import StringSession
 from telethon.tl.types import User
 from telethon.tl.types.auth import SentCode, SentCodeTypeApp
 
@@ -163,6 +171,145 @@ def test_recovery_checks_disconnected_binding_before_starting_login(
         response = client.post("/start-code", headers=headers)
     assert response.status_code == 409
     assert "Gate пока не готов" in response.text
+
+
+@pytest.mark.anyio
+async def test_recovery_resumes_worker_after_committed_activation_and_restart(
+    config: Config, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url = f"sqlite+aiosqlite:///{config.vault / 'recovery.db'}"
+    runtime = RuntimeSettings(
+        database_url=database_url,
+        workspace="mark-personal",
+        owner="fixture-owner",
+        binding_id=uuid4(),
+        session_key=Fernet.generate_key().decode(),
+        command_key=Fernet.generate_key().decode(),
+        expected_provider_owner=123,
+        GATE_PERSONAL_TELEGRAM_API_ID=config.application.api_id,
+        GATE_PERSONAL_TELEGRAM_API_HASH=config.application.api_hash,
+    )
+    recovery = SessionRecovery(runtime, 1)
+    secured = replace(config, recovery=recovery)
+    scope = runtime.scope()
+    cipher = runtime.cipher()
+    engine = create_async_engine(database_url)
+    sessions = async_sessionmaker(engine)
+    async with engine.begin() as conn:
+        await conn.run_sync(PersonalRuntimeBase.metadata.create_all)
+    store = recovery._store(sessions)
+    async with sessions.begin() as session:
+        session.add(RuntimeBindingRow(
+            id=scope.binding_id,
+            workspace=scope.workspace,
+            account_id=str(scope.account_id),
+            owner_subject=scope.owner_subject,
+            session_generation=1,
+            ciphertext=cipher.seal(scope, session="original", generation=1),
+            revision=0,
+            key_version=cipher.key_version,
+            custody_state="prepared",
+        ))
+
+    replacement = StringSession()
+    replacement.set_dc(2, "192.0.2.1", 443)
+    replacement.auth_key = AuthKey(bytes(range(256)))
+    candidate = replacement.save()
+    calls = []
+    product_started = asyncio.Event()
+    check_pending = asyncio.Event()
+    lost_readback = asyncio.Event()
+    original_activated = SessionRecovery.activated
+
+    class Telegram:
+        session = replacement
+
+        async def connect(self):
+            calls.append("login_connect")
+
+        async def get_me(self):
+            return User(id=123, is_self=True, phone=config.phone)
+
+        async def disconnect(self):
+            calls.append("login_disconnect")
+
+        def is_connected(self):
+            return False
+
+    async def authorize(self, client):
+        calls.append("login_confirm")
+
+    async def observe_activation(self, vault, key):
+        activated = await original_activated(self, vault, key)
+        if not activated:
+            check_pending.set()
+        elif not lost_readback.is_set():
+            lost_readback.set()
+            raise TimeoutError
+        return activated
+
+    @asynccontextmanager
+    async def product(application, environment, *, expected_session_generation=None):
+        if environment["GATE_PERSONAL_PRODUCT_ENABLED"] == "false":
+            yield
+            return
+        assert web.RECOVERY_GENERATION not in environment
+        assert expected_session_generation == 2
+        assert application.state.enrollment is None
+        store.expected_session_generation = expected_session_generation
+        now = datetime.now(UTC)
+        token = await store.acquire_owner(now=now, ttl=timedelta(seconds=30))
+        record = await store.load(scope)
+        assert cipher.unseal(
+            scope, ciphertext=record.ciphertext, generation=record.generation,
+        ) == candidate
+        calls.append("product_open")
+        application.state.personal_product = object()
+        product_started.set()
+        try:
+            yield
+        finally:
+            application.state.personal_product = None
+            await store.release_disconnected_owner(token)
+            calls.append("product_close")
+
+    monkeypatch.setattr(Config, "read", staticmethod(lambda: secured))
+    monkeypatch.setattr(web, "TelegramClient", lambda *args, **kwargs: Telegram())
+    monkeypatch.setattr(web.Enrollment, "sign_in_by_code", authorize)
+    monkeypatch.setattr(SessionRecovery, "activated", observe_activation)
+    monkeypatch.setattr(web, "product_lifespan", product)
+    monkeypatch.setattr(web, "RECOVERY_CHECK_INTERVAL", 0.02)
+    monkeypatch.setenv(web.RECOVERY_GENERATION, "1")
+    monkeypatch.setenv("GATE_PERSONAL_PRODUCT_ENABLED", "false")
+    headers = {"Origin": config.origin}
+    try:
+        async with (
+            web.lifespan(app),
+            AsyncClient(transport=ASGITransport(app=app), base_url=config.origin) as client,
+        ):
+            assert (await client.post(
+                "/unlock", data={"access": config.access}, headers=headers,
+            )).status_code == 303
+            assert (await client.post("/start-code", headers=headers)).status_code == 303
+            await asyncio.wait_for(check_pending.wait(), 2)
+            assert calls == ["login_connect", "login_confirm", "login_disconnect"]
+            assert "ожидает активации" in (await client.get("/")).text
+            assert await recovery.apply(config.vault, config.cipher) == 2
+            await asyncio.wait_for(product_started.wait(), 2)
+            assert lost_readback.is_set()
+            assert "рабочем режиме" in (await client.get("/")).text
+            assert (await client.post("/start-code", headers=headers)).status_code == 403
+            assert os.environ[web.RECOVERY_GENERATION] == "1"
+            assert os.environ["GATE_PERSONAL_PRODUCT_ENABLED"] == "false"
+        product_started.clear()
+        async with web.lifespan(app):
+            await asyncio.wait_for(product_started.wait(), 2)
+        assert calls == [
+            "login_connect", "login_confirm", "login_disconnect",
+            "product_open", "product_close", "product_open", "product_close",
+        ]
+    finally:
+        await engine.dispose()
 
 
 def test_browser_controls_are_owner_only(
