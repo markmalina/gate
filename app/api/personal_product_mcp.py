@@ -136,6 +136,18 @@ OWNER_MEDIA_UI_URI = "ui://gate-m/owner-media-v6.html"
 SAVED_MEDIA_UI_MIME = "text/html;profile=mcp-app"
 SAVED_MEDIA_CHUNK_TOOL = "gate_saved_media_view_chunk"
 PRODUCT_OWNER_SCOPE = "gate:personal:owner"
+READ_RATE_LIMIT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["error", "sent", "retry_after"],
+    "properties": {
+        "error": {"enum": [
+            "dialog_catalog_rate_limited", "group_directory_rate_limited", "history_rate_limited",
+        ]},
+        "sent": {"const": False},
+        "retry_after": {"type": "integer", "minimum": 1},
+    },
+}
 PRODUCT_READ_SCOPES = list(dict.fromkeys([SAVED_READ_SCOPE, *HISTORY_SCOPES.values()]))
 SEND_TOOL = "gate_personal_send_hello_world"
 RESULT_TOOL = "gate_personal_hello_world_result"
@@ -304,7 +316,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             "inputSchema": DialogQuery.model_json_schema(),
             "outputSchema": {
-                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+                "type": "object", "$defs": definitions,
+                "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -334,7 +347,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             "inputSchema": HistoryQuery.model_json_schema(),
             "outputSchema": {
-                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+                "type": "object", "$defs": definitions,
+                "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -363,7 +377,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             "inputSchema": InboxQuery.model_json_schema(),
             "outputSchema": {
-                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+                "type": "object", "$defs": definitions,
+                "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -582,11 +597,11 @@ def saved_media_html(rx: bool = False, *, owner: bool = False) -> str:
     return html
 
 
-def _failure(request_id: Any, code: str) -> dict[str, Any]:
+def _failure(request_id: Any, code: str, *, message: str | None = None) -> dict[str, Any]:
     return tool_error_result(
         request_id=request_id,
         code=code,
-        message=code,
+        message=message or code,
         details={"sent": False, "runtime_connected": False},
     )
 
@@ -943,7 +958,8 @@ def group_directory_tools() -> list[dict[str, Any]]:
         ),
         "inputSchema": GroupLookup.model_json_schema(),
         "outputSchema": {
-            "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+            "type": "object", "$defs": definitions,
+            "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
         },
         "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
         "annotations": {
@@ -979,7 +995,8 @@ def channel_tools() -> list[dict[str, Any]]:
         ),
         "inputSchema": model.model_json_schema(),
         "outputSchema": {
-            "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+            "type": "object", "$defs": definitions,
+            "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
         },
         "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
         "annotations": {
@@ -1080,6 +1097,7 @@ async def dialog_product_call(
     is_directory = name in GROUP_DIRECTORY_INPUTS
     is_channel = name in CHANNEL_INPUTS
     is_history = name in {HISTORY_TOOL, INBOX_TOOL} or is_channel
+    interactive_read = is_catalog or is_directory or is_history
     is_ru_text = name in TEXT_INPUTS
     if (
         not product_available(settings)
@@ -1147,6 +1165,18 @@ async def dialog_product_call(
             response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError, RecursionError) as exc:
+        if interactive_read:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403}:
+                return _failure(
+                    request_id, "ru_bridge_access_denied",
+                    message=(
+                        "Gate не подтвердил доступ к RU Worker. Повторите после проверки доступа."
+                    ),
+                )
+            return _failure(
+                request_id, "ru_read_unavailable",
+                message="RU Worker не ответил на чтение. Попытка завершена. Повторите позже.",
+            )
         if result_tool and not (execute_result and _dialog_rejected_before_dispatch(exc)):
             return _dialog_outcome_pending(request_id, result_tool, query)
         return _failure(request_id, "rx_worker_unavailable")
@@ -1160,7 +1190,7 @@ async def dialog_product_call(
             if type(wait) is int and wait > 0:
                 return tool_error_result(
                     request_id=request_id, code="dialog_catalog_rate_limited",
-                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    message=f"Чтение Telegram приостановлено. Повторить можно через {wait} сек.",
                     details={"sent": False, "retry_after": wait},
                 )
         if "error" not in payload:
@@ -1179,7 +1209,7 @@ async def dialog_product_call(
             if type(wait) is int and wait > 0:
                 return tool_error_result(
                     request_id=request_id, code="group_directory_rate_limited",
-                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    message=f"Чтение Telegram приостановлено. Повторить можно через {wait} сек.",
                     details={"sent": False, "retry_after": wait},
                 )
         if "error" not in payload:
@@ -1205,7 +1235,7 @@ async def dialog_product_call(
             if type(wait) is int and wait > 0:
                 return tool_error_result(
                     request_id=request_id, code="history_rate_limited",
-                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    message=f"Чтение Telegram приостановлено. Повторить можно через {wait} сек.",
                     details={"sent": False, "retry_after": wait},
                 )
         if "error" not in payload:
@@ -1293,6 +1323,12 @@ async def dialog_product_call(
         code = payload["error"]
         if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
             code = "rx_worker_unavailable"
+        if interactive_read and code == "ru_session_login_required":
+            return _failure(
+                request_id, code,
+                message="Личная сессия Telegram RU требует восстановления. "
+                        "Повторите после восстановления сессии.",
+            )
         host = payload.get("work_file_host")
         if (
             name in {RX_PREPARE, OWNER_MEDIA_PREPARE}
