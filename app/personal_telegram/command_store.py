@@ -266,6 +266,7 @@ class SqlCommandStore:
         self.sessions = sessions
         self.scope = scope
         self._cipher = payload_cipher
+        self.expected_session_generation: int | None = None
         if grants is not None and (grants.scope != scope or grants.sessions is not sessions):
             raise CommandRuntimeError("delegation_scope_mismatch")
         self.grants = grants
@@ -343,6 +344,22 @@ class SqlCommandStore:
         return cipher.unseal(
             self.scope, ciphertext=row.ciphertext, generation=row.session_generation,
         )
+
+    async def recovery_activated(
+        self, *, cipher: SessionCipher, session_value: str, expected_generation: int,
+    ) -> bool:
+        """Read back the committed replacement without retrying the mutation."""
+        async with self.sessions.begin() as session:
+            row = await self._binding(session)
+            self._require_disconnected_binding(row)
+            if row.session_generation == expected_generation:
+                return False
+            if row.session_generation != expected_generation + 1 or row.custody_state != "prepared":
+                raise CommandRuntimeError("ru_recovery_generation_conflict")
+            current = self._open_current_session(row, cipher)
+            if not secrets.compare_digest(current.encode(), session_value.encode()):
+                raise CommandRuntimeError("ru_recovery_generation_conflict")
+            return True
 
     async def replace_disconnected_session(
         self, *, cipher: SessionCipher, session_value: str, expected_generation: int,
@@ -430,6 +447,11 @@ class SqlCommandStore:
             # Expiry is not proof that the old TCP owner has stopped.
             if row.lease_owner is not None or row.custody_state != "prepared":
                 raise CommandRuntimeError("session_owner_unavailable")
+            if (
+                self.expected_session_generation is not None
+                and row.session_generation != self.expected_session_generation
+            ):
+                raise CommandRuntimeError("ru_recovery_generation_conflict")
             owner = uuid4()
             generation = await session.scalar(
                 update(RuntimeBindingRow)
@@ -437,6 +459,7 @@ class SqlCommandStore:
                     RuntimeBindingRow.id == row.id,
                     RuntimeBindingRow.lease_owner.is_(None),
                     RuntimeBindingRow.custody_state == "prepared",
+                    RuntimeBindingRow.session_generation == row.session_generation,
                 )
                 .values(
                     lease_owner=owner,

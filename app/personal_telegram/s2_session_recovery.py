@@ -78,7 +78,7 @@ class SessionRecovery:
                 self.expected_generation, cipher=self.runtime.cipher(),
             )
 
-    async def apply(self, vault: Path, cipher: Fernet) -> int:
+    def _candidate(self, vault: Path, cipher: Fernet) -> str:
         from telethon.sessions import StringSession  # type: ignore[import-untyped]
 
         snapshot = read_recovery_session(
@@ -91,12 +91,27 @@ class SessionRecovery:
                 raise ValueError
         except (ValueError, TypeError, struct.error):
             raise CommandRuntimeError("ru_recovery_candidate_invalid") from None
+        return snapshot.session
+
+    async def activated(self, vault: Path, cipher: Fernet) -> bool:
+        session_value = self._candidate(vault, cipher)
+        async with asyncio.timeout(5), database_runtime_lifespan(
+            self.runtime.database_url.get_secret_value(),
+        ) as database:
+            return await self._store(database.session_factory).recovery_activated(
+                cipher=self.runtime.cipher(),
+                session_value=session_value,
+                expected_generation=self.expected_generation,
+            )
+
+    async def apply(self, vault: Path, cipher: Fernet) -> int:
+        session_value = self._candidate(vault, cipher)
         async with asyncio.timeout(15), database_runtime_lifespan(
             self.runtime.database_url.get_secret_value(),
         ) as database:
             return await self._store(database.session_factory).replace_disconnected_session(
                 cipher=self.runtime.cipher(),
-                session_value=snapshot.session,
+                session_value=session_value,
                 expected_generation=self.expected_generation,
             )
 

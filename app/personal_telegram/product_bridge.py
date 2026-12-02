@@ -417,6 +417,7 @@ async def serve_queue(
                         approval=approval,
                         readback_only=readback_only,
                         worker_runner=managed_worker,
+                        expected_session_generation=journal.store.expected_session_generation,
                     )
                 if result["state"] in {"failed", "blocked"}:
                     LOG.warning("Gate M RU worker unavailable")
@@ -541,18 +542,21 @@ async def _serve_events(events: RuEvents, stop: asyncio.Event) -> None:
 
 
 def load_product_settings(environment: Mapping[str, str]) -> ProductSettings:
+    enabled = environment.get("GATE_PERSONAL_PRODUCT_ENABLED") == "true"
     if environment.get("GATE_PERSONAL_PRODUCT_MANAGED_RELEASE") == "true":
         if environment.get("GATE_PERSONAL_PRODUCT_SOURCE_REVISION"):
             raise CommandRuntimeError("personal_product_release_mode_conflict")
         revision = environment.get("RAILWAY_GIT_COMMIT_SHA", "")
         if not re.fullmatch(r"[a-f0-9]{40}", revision):
             raise CommandRuntimeError("s3_source_revision_mismatch")
-        return ProductSettings(source_revision=revision)  # type: ignore[call-arg]
-    return ProductSettings()  # type: ignore[call-arg]
+        return ProductSettings(source_revision=revision, enabled=enabled)  # type: ignore[call-arg]
+    return ProductSettings(enabled=enabled)  # type: ignore[call-arg]
 
 
 @asynccontextmanager
-async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> AsyncIterator[None]:
+async def product_lifespan(
+    app: FastAPI, environment: Mapping[str, str], *, expected_session_generation: int | None = None,
+) -> AsyncIterator[None]:
     if environment.get("GATE_PERSONAL_PRODUCT_ENABLED") != "true":
         yield
         return
@@ -565,6 +569,7 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
     config.require_source(environment)
     async with database_runtime_lifespan(config.database_url.get_secret_value()) as database:
         journal = ProductJournal(database.session_factory, config)
+        journal.store.expected_session_generation = expected_session_generation
         async with asyncio.timeout(15):
             await journal.check_binding()
         stop = asyncio.Event()
@@ -583,6 +588,7 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
         try:
             yield
         finally:
+            app.state.personal_product = None
             stop.set()
             wake.set()
             if event_task is not None:
