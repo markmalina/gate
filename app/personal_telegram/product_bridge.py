@@ -10,7 +10,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
@@ -89,6 +89,7 @@ from app.personal_telegram.ru_history import (
     HistoryQuery,
     InboxQuery,
 )
+from app.personal_telegram.ru_read_admission import RuReadAdmission, RuReadLimited
 from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
     TEXT_INPUTS,
@@ -114,7 +115,7 @@ from app.personal_telegram.rx_operations import (
     WorkFileOriginError,
 )
 from app.personal_telegram.rx_telegram import TelegramRx
-from app.personal_telegram.s2_session_vault import RECOVERY_GENERATION, require_s2_mount
+from app.personal_telegram.s2_session_vault import RECOVERY_GENERATION, VAULT, require_s2_mount
 from app.personal_telegram.s3_stage import (
     S3StageJournal,
     S3StageSettings,
@@ -451,6 +452,7 @@ class ProductRuntime:
     wake: asyncio.Event
     environment: Mapping[str, str]
     events: RuEvents | None = None
+    read_admission: RuReadAdmission = field(default_factory=RuReadAdmission)
 
 
 async def _event_owner(config: ProductSettings, journal: ProductJournal, bearer: str) -> str:
@@ -577,7 +579,10 @@ async def product_lifespan(app: FastAPI, environment: Mapping[str, str]) -> Asyn
                 LOG.error("RU Events setup failed: %s", exc)
             except SQLAlchemyError:
                 LOG.error("RU Events schema unavailable")
-        app.state.personal_product = ProductRuntime(journal, config, wake, environment, events)
+        app.state.personal_product = ProductRuntime(
+            journal, config, wake, environment, events,
+            RuReadAdmission(VAULT / "ru-read-flood-until"),
+        )
         event_task = asyncio.create_task(_serve_events(events, stop)) if events else None
         task = asyncio.create_task(serve_queue(journal, config, environment, stop, wake))
         try:
@@ -761,12 +766,12 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                     config.expected_provider_owner, namespace,
                 )
                 try:
-                    page = await worker.read_dialogs_once(
+                    page = await state.read_admission.run(lambda: worker.read_dialogs_once(
                         query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
                         group_peer_id=config.group_peer_id,
-                    )
-                except FloodWaitError as exc:
-                    return {"error": "dialog_catalog_rate_limited", "retry_after": exc.seconds}
+                    ))
+                except RuReadLimited as exc:
+                    return {"error": "dialog_catalog_rate_limited", "retry_after": exc.retry_after}
                 return page.model_dump(mode="json")
             if isinstance(query, GroupLookup):
                 tokens = RxTokens(
@@ -774,12 +779,14 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                     config.expected_provider_owner, namespace,
                 )
                 try:
-                    directory_page = await worker.read_group_directory_once(
-                        name, query, tokens, by_id=config.by_peer_id,
-                        group_peer_id=config.group_peer_id,
+                    directory_page = await state.read_admission.run(
+                        lambda: worker.read_group_directory_once(
+                            name, query, tokens, by_id=config.by_peer_id,
+                            group_peer_id=config.group_peer_id,
+                        ),
                     )
-                except FloodWaitError as exc:
-                    return {"error": "group_directory_rate_limited", "retry_after": exc.seconds}
+                except RuReadLimited as exc:
+                    return {"error": "group_directory_rate_limited", "retry_after": exc.retry_after}
                 return directory_page.model_dump(mode="json")
             if isinstance(query, (ChannelPostsQuery, ChannelSummaryQuery)):
                 tokens = RxTokens(
@@ -787,12 +794,12 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                     config.expected_provider_owner, namespace,
                 )
                 try:
-                    channels = await worker.read_ru_channels_once(
+                    channels = await state.read_admission.run(lambda: worker.read_ru_channels_once(
                         query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
                         channel_grant=config.ru_channel_grant,
-                    )
-                except FloodWaitError as exc:
-                    return {"error": "history_rate_limited", "retry_after": exc.seconds}
+                    ))
+                except RuReadLimited as exc:
+                    return {"error": "history_rate_limited", "retry_after": exc.retry_after}
                 return channels.model_dump(mode="json")
             if isinstance(query, (HistoryQuery, InboxQuery)):
                 tokens = RxTokens(
@@ -800,12 +807,14 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                     config.expected_provider_owner, namespace,
                 )
                 try:
-                    page_history = await worker.read_ru_history_once(
-                        query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
-                        group_peer_id=config.group_peer_id,
+                    page_history = await state.read_admission.run(
+                        lambda: worker.read_ru_history_once(
+                            query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+                            group_peer_id=config.group_peer_id,
+                        ),
                     )
-                except FloodWaitError as exc:
-                    return {"error": "history_rate_limited", "retry_after": exc.seconds}
+                except RuReadLimited as exc:
+                    return {"error": "history_rate_limited", "retry_after": exc.retry_after}
                 result = page_history.model_dump(mode="json")
                 if isinstance(page_history, HistoryPage) and page_history.coverage in {
                     "complete", "count_limit",

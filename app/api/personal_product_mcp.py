@@ -1160,7 +1160,7 @@ async def dialog_product_call(
             if type(wait) is int and wait > 0:
                 return tool_error_result(
                     request_id=request_id, code="dialog_catalog_rate_limited",
-                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    message=f"Чтение Telegram приостановлено. Повторить можно через {wait} сек.",
                     details={"sent": False, "retry_after": wait},
                 )
         if "error" not in payload:
@@ -1179,7 +1179,7 @@ async def dialog_product_call(
             if type(wait) is int and wait > 0:
                 return tool_error_result(
                     request_id=request_id, code="group_directory_rate_limited",
-                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    message=f"Чтение Telegram приостановлено. Повторить можно через {wait} сек.",
                     details={"sent": False, "retry_after": wait},
                 )
         if "error" not in payload:
@@ -1205,7 +1205,7 @@ async def dialog_product_call(
             if type(wait) is int and wait > 0:
                 return tool_error_result(
                     request_id=request_id, code="history_rate_limited",
-                    message=f"Telegram приостановил запрос. Повторить можно через {wait} сек.",
+                    message=f"Чтение Telegram приостановлено. Повторить можно через {wait} сек.",
                     details={"sent": False, "retry_after": wait},
                 )
         if "error" not in payload:
