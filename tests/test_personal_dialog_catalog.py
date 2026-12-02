@@ -114,6 +114,76 @@ async def test_types_archive_and_redaction():
 
 
 @pytest.mark.anyio
+async def test_owner_catalog_returns_names_and_latest_direction_across_folders():
+    first = [
+        row(types.PeerUser(301), 20), row(types.PeerUser(302), 19),
+        row(types.PeerChat(303), 18), row(types.PeerChannel(304), 17),
+    ]
+    archive = [row(types.PeerUser(305), 16)]
+    messages = [msg(entry) for entry in first]
+    messages[0].out = True
+    telegram = Telegram(
+        types.messages.Dialogs(first, messages, [
+            group(303, "Synthetic group"), channel(304, megagroup=True),
+        ], [
+            types.User(301, bot=True, first_name="Synthetic bot", username="SyntheticBot"),
+            types.User(302, first_name="Synthetic person", phone="123456"),
+        ]),
+        types.messages.Dialogs(
+            archive, list(map(msg, archive)), [],
+            [types.User(305, bot=True, first_name="Archived bot")],
+        ),
+    )
+    page = await read(telegram, owner_view=True)
+    items = page.model_dump()["items"]
+    assert [item["display_name"] for item in items] == [
+        "Synthetic bot", "Synthetic person", "Synthetic group", "Synthetic name",
+    ]
+    assert items[0]["username"] == "SyntheticBot"
+    assert items[0]["latest_is_outgoing"] is True
+    assert items[1]["latest_is_outgoing"] is False
+    assert items[0]["last_activity_at"] == NOW
+    assert "private preview" not in page.model_dump_json()
+    assert "123456" not in page.model_dump_json()
+    assert page.catalog_rpc_count == 1
+    archived = await read(telegram, cursor=page.next_cursor)
+    assert archived.coverage == "complete"
+    assert archived.items[0].folder == "archive"
+    assert archived.model_dump()["items"][0]["display_name"] == "Archived bot"
+    reference = items[0]["peer_ref"]
+    selected = await read(telegram, peer_ref=reference, owner_view=True)
+    assert selected.model_dump()["items"][0] == items[0]
+    redacted = await read(telegram, peer_ref=reference)
+    assert "display_name" not in redacted.model_dump()["items"][0]
+
+
+@pytest.mark.anyio
+async def test_owner_catalog_keeps_the_400_dialog_budget_and_bounded_cursors():
+    pages = []
+    for offset in range(0, 400, 50):
+        users = [
+            types.User(
+                100_000_000_000 + i, bot=True,
+                first_name='"' * 40 + '😀' * 24,
+                username=f"synthetic_{i:03d}_test_bot", access_hash=987654321,
+            )
+            for i in range(offset, offset + 50)
+        ]
+        dialogs = [row(types.PeerUser(user.id), 1000 - i) for i, user in enumerate(users, offset)]
+        pages.append(types.messages.DialogsSlice(405, dialogs, list(map(msg, dialogs)), [], users))
+    telegram = Telegram(*pages)
+    page = await read(telegram, kind="bot", owner_view=True, page_size=1)
+    displayed = len(page.items)
+    while page.next_cursor is not None:
+        assert len(page.next_cursor) <= 32000
+        page = await read(telegram, cursor=page.next_cursor, page_size=20)
+        displayed += len(page.items)
+    assert displayed == page.scanned == 400
+    assert page.coverage == "scan_limit"
+    assert [request.limit for request in telegram.requests] == [50] * 8
+
+
+@pytest.mark.anyio
 async def test_voice_search_selection_and_cursor_binding():
     dialogs = [row(types.PeerChat(201), 1), row(types.PeerChat(202), 2)]
     telegram = Telegram(types.messages.Dialogs(

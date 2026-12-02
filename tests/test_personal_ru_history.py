@@ -659,6 +659,59 @@ class CatalogTelegram(FakeTelegram):
         return await super().__call__(request)
 
 
+class OwnerViewTelegram(FakeTelegram):
+    def __init__(self):
+        self.bot = types.PeerUser(301)
+        self.person = types.PeerUser(302)
+        self.group = types.PeerChat(303)
+        self.supergroup = types.PeerChannel(304)
+        self.protected = True
+        super().__init__(
+            message(4, self.bot, sender=self.bot, text="synthetic bot reply"),
+            message(3, self.bot, sender=types.PeerUser(OWNER), text="synthetic outgoing", out=True),
+            message(5, self.person, sender=self.person, text="synthetic direct message"),
+            message(6, self.group, sender=self.person, text="synthetic group text"),
+            message(7, self.supergroup, sender=self.person, text="synthetic supergroup text"),
+            message(8, self.supergroup, sender=self.person, text="synthetic once", ttl_period=20),
+        )
+
+    async def __call__(self, request):
+        if isinstance(request, functions.messages.GetDialogsRequest):
+            self.calls.append(request)
+            rows = [next(row for row in self.rows if row.peer_id == peer)
+                    for peer in (self.bot, self.person, self.group, self.supergroup)]
+            dialogs = [
+                types.Dialog(row.peer_id, row.id, 0, 0, 0, 0, 0, 0, types.PeerNotifySettings())
+                for row in rows
+            ]
+            return types.messages.Dialogs(dialogs, rows, [
+                types.Chat(303, "Synthetic group", types.ChatPhotoEmpty(), 2, NOW, 1),
+                types.Channel(304, "Synthetic supergroup", types.ChatPhotoEmpty(), NOW,
+                              megagroup=True, access_hash=987654321),
+            ], [
+                types.User(301, bot=True, first_name="Synthetic bot", access_hash=987654321),
+                types.User(302, first_name="Synthetic person", access_hash=987654321),
+            ])
+        if isinstance(request, functions.users.GetFullUserRequest):
+            self.calls.append(request)
+            return SimpleNamespace(full_user=types.UserFull(
+                request.id.user_id, types.PeerSettings(), types.PeerNotifySettings(), 0,
+                noforwards_peer_enabled=self.protected and request.id.user_id == 302,
+            ))
+        if isinstance(request, functions.messages.GetChatsRequest):
+            self.calls.append(request)
+            return types.messages.Chats([
+                types.Chat(303, "Synthetic group", types.ChatPhotoEmpty(), 2, NOW, 1),
+            ])
+        if isinstance(request, functions.channels.GetChannelsRequest):
+            self.calls.append(request)
+            return types.messages.Chats([
+                types.Channel(304, "Synthetic supergroup", types.ChatPhotoEmpty(), NOW,
+                              megagroup=True, noforwards=self.protected, access_hash=987654321),
+            ])
+        return await super().__call__(request)
+
+
 @pytest.fixture
 def group_mcp(monkeypatch):
     def configure(telegram, group_peer_id, *, legacy_worker=False):
@@ -762,6 +815,48 @@ def group_mcp(monkeypatch):
         return call
 
     return configure
+
+
+@pytest.mark.anyio
+async def test_mcp_owner_history_preserves_default_and_protected_content(group_mcp):
+    telegram = OwnerViewTelegram()
+    call = group_mcp(telegram, None)
+
+    catalog = await call(DIALOGS_TOOL, folder="main", owner_view=True)
+    refs = {item["kind"]: item["peer_ref"] for item in catalog["items"]}
+    bot = refs["bot"]
+    assert catalog["items"][0]["display_name"] == "Synthetic bot"
+    assert catalog["items"][0]["latest_is_outgoing"] is False
+    outgoing = await call(HISTORY_TOOL, peer_ref=bot, direction="outgoing", count=1)
+    assert outgoing["items"][0]["message_id"] == 3
+    default = await call(HISTORY_TOOL, peer_ref=bot)
+    assert [m["text"] for m in default["items"]] == [None, None]
+    history = await call(HISTORY_TOOL, peer_ref=bot, owner_view=True, page_size=1)
+    assert history["items"][0]["text"] == "synthetic bot reply"
+    assert history["items"][0]["author"] == "bot"
+    assert history["items"][0]["direction"] == "incoming"
+    remaining = await call(HISTORY_TOOL, cursor=history["next_cursor"])
+    assert remaining["items"][0]["text"] == "synthetic outgoing"
+    assert remaining["items"][0]["direction"] == "outgoing"
+    exact = await call(
+        HISTORY_TOOL, message_ref=history["items"][0]["message_ref"], owner_view=True,
+    )
+    assert exact["items"][0]["text"] == "synthetic bot reply"
+
+    ordinary = await call(HISTORY_TOOL, peer_ref=refs["group"], owner_view=True)
+    assert ordinary["items"][0]["text"] == "synthetic group text"
+    for kind in ("person", "supergroup"):
+        page = await call(HISTORY_TOOL, peer_ref=refs[kind], owner_view=True)
+        assert all(m["text"] is None and m["protected"] for m in page["items"])
+
+    telegram.protected = False
+    person = await call(HISTORY_TOOL, peer_ref=refs["person"], owner_view=True)
+    assert person["items"][0]["text"] == "synthetic direct message"
+    group = await call(
+        HISTORY_TOOL, peer_ref=refs["supergroup"], owner_view=True,
+    )
+    assert group["items"][0]["protected"] and group["items"][0]["text"] is None
+    assert group["items"][1]["text"] == "synthetic supergroup text"
 
 
 @pytest.mark.anyio

@@ -73,6 +73,7 @@ class HistoryQuery(RxInput):
     order: Literal["newest_first", "oldest_first"] = "newest_first"
     count: int = Field(default=100, ge=1, le=200)
     page_size: int = Field(default=10, ge=1, le=20)
+    owner_view: bool = False
 
     @model_validator(mode="after")
     def validate_target(self) -> HistoryQuery:
@@ -86,13 +87,16 @@ class HistoryQuery(RxInput):
         if self.text is not None and not normalize(self.text):
             raise ValueError("Search text is empty")
         if self.cursor or self.message_ref:
-            allowed = {"cursor", "page_size"} if self.cursor else {"message_ref"}
+            allowed = {"cursor", "page_size"} if self.cursor else {"message_ref", "owner_view"}
             if self.model_fields_set - allowed:
                 raise ValueError("Pass continuation or exact message without new filters")
         return self
 
     def filters(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", include=set(_FILTERS))
+        filters = self.model_dump(mode="json", include=set(_FILTERS))
+        if self.owner_view:
+            filters["owner_view"] = True
+        return filters
 
 
 class InboxQuery(RxInput):
@@ -251,6 +255,7 @@ class ResolvedHistory:
     rpc_count: int = 0
     channel_grant: ChannelGrant | None = None
     channel_text_reason: str = "content_not_granted"
+    owner_view: bool = False
 
 
 def target_from_peer_ref(ref: str, tokens: RxTokens) -> HistoryTarget:
@@ -336,18 +341,65 @@ def _is_control_group(
 
 async def resolve_history_target(
     client: Any, target: HistoryTarget, owner_id: int, by_id: int | None, bot_id: int | None,
-    *, group_peer_id: int | None,
+    *, group_peer_id: int | None, owner_view: bool = False,
 ) -> ResolvedHistory:
+    expanded = owner_view and target.entry.kind in {"person", "bot", "group", "supergroup"}
     dialog = await _resolve(
         client, target, owner_id, by_id, bot_id,
-        check_group=_is_control_group(target, group_peer_id, by_id),
+        check_group=not expanded and _is_control_group(target, group_peer_id, by_id),
     )
+    if expanded:
+        dialog = await _resolve_owner_history(client, dialog)
     if target.entry.kind != "group":
         return dialog
     # Older references carry a label from discovery. Project only the current decision.
     label = CONTROL_GROUP_TITLE if dialog.share_text else None
     entry = target.entry.model_copy(update={"label": label})
     return replace(dialog, target=replace(target, entry=entry))
+
+
+async def _resolve_owner_history(client: Any, dialog: ResolvedHistory) -> ResolvedHistory:
+    from telethon.tl import functions, types
+
+    peer = dialog.peer
+    if isinstance(peer, types.InputPeerUser):
+        response = await client(functions.users.GetFullUserRequest(
+            id=types.InputUser(peer.user_id, peer.access_hash),
+        ))
+        full = getattr(response, "full_user", None)
+        if not isinstance(full, types.UserFull) or full.id != peer.user_id:
+            raise CommandRuntimeError("history_dialog_unavailable")
+        restricted = bool(full.noforwards_my_enabled or full.noforwards_peer_enabled)
+    elif isinstance(peer, types.InputPeerChat):
+        response = await client(functions.messages.GetChatsRequest(id=[peer.chat_id]))
+        if not isinstance(response, (types.messages.Chats, types.messages.ChatsSlice)):
+            raise CommandRuntimeError("history_dialog_unavailable")
+        chat = next((
+            row for row in response.chats
+            if isinstance(row, types.Chat) and row.id == peer.chat_id
+        ), None)
+        if chat is None or chat.left or chat.deactivated or chat.migrated_to:
+            raise CommandRuntimeError("history_dialog_unavailable")
+        restricted = bool(chat.noforwards)
+    elif isinstance(peer, types.InputPeerChannel):
+        response = await client(functions.channels.GetChannelsRequest(
+            id=[types.InputChannel(peer.channel_id, peer.access_hash)],
+        ))
+        if not isinstance(response, (types.messages.Chats, types.messages.ChatsSlice)):
+            raise CommandRuntimeError("history_dialog_unavailable")
+        channel = next((
+            row for row in response.chats
+            if isinstance(row, types.Channel) and row.id == peer.channel_id
+        ), None)
+        if (
+            channel is None or channel.left or channel.min
+            or not (channel.megagroup or channel.gigagroup)
+        ):
+            raise CommandRuntimeError("history_dialog_unavailable")
+        restricted = bool(channel.noforwards or channel.restricted)
+    else:
+        raise CommandRuntimeError("history_peer_mismatch")
+    return replace(dialog, restricted=restricted, rpc_count=1, owner_view=True)
 
 
 async def _resolve_subscription(
@@ -410,7 +462,9 @@ def _author(dialog: ResolvedHistory, row: Any) -> Author:
             return "ru"
         if sender.user_id == dialog.by_id:
             return "by"
-        if sender.user_id == dialog.bot_id:
+        if sender.user_id == dialog.bot_id or (
+            dialog.target.entry.kind == "bot" and sender.user_id == dialog.target.peer_id
+        ):
             return "bot"
         return "other"
     if sender is None:
@@ -424,7 +478,7 @@ def _author(dialog: ResolvedHistory, row: Any) -> Author:
                 return "ru"
             if dialog.target.peer_id == dialog.by_id:
                 return "by"
-            if dialog.target.peer_id == dialog.bot_id:
+            if peer_kind == "bot":
                 return "bot"
             return "other"
     if isinstance(sender, types.PeerChannel) and dialog.target.entry.kind == "channel":
@@ -486,7 +540,8 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
     forwarded = getattr(row, "fwd_from", None)
     saved_peer = getattr(row, "saved_peer_id", None)
     share = (
-        dialog.share_text and not restricted and author in {"ru", "by"}
+        (dialog.owner_view or (dialog.share_text and author in {"ru", "by"}))
+        and not restricted
         and kind != "service" and forwarded is None
         and (saved_peer is None or utils.get_peer_id(saved_peer) == target.peer_id)
     )
@@ -748,6 +803,7 @@ async def _read_history(
         target, message_id = target_from_message_ref(query.message_ref, tokens)
         dialog = await resolve_history_target(
             client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
+            owner_view=query.owner_view,
         )
         exact = _project(dialog, await exact_message(client, dialog, message_id), tokens)
         assert exact is not None
@@ -829,15 +885,19 @@ async def _read_history(
             elif boundary_dialog is not None and target.peer_id == boundary_dialog.target.peer_id:
                 dialog = boundary_dialog
             else:
-                # Control basic groups check membership before scanning any messages.
-                if _is_control_group(target, group_peer_id, by_id):
+                if not query.owner_view and _is_control_group(target, group_peer_id, by_id):
                     calls += 1
                 dialog = await resolve_history_target(
                     client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
+                    owner_view=query.owner_view,
                 )
+                if query.owner_view:
+                    calls += dialog.rpc_count
             if sources is not None:
                 sources[index].chat = dialog.target.entry
-            if query.text is not None and (not dialog.share_text or dialog.restricted):
+            if query.text is not None and (
+                not (dialog.share_text or dialog.owner_view) or dialog.restricted
+            ):
                 raise CommandRuntimeError("history_search_requires_control_dialog")
             first_rows = None
             if index == len(positions):
