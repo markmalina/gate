@@ -1,9 +1,39 @@
 import asyncio
 
 import pytest
+from app.api import personal_product_mcp as product
+from app.core.config import Settings
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
+from app.personal_telegram.group_directory import MEMBERS_TOOL
+from app.personal_telegram.ru_channels import CHANNEL_POSTS_TOOL
+from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
 from app.personal_telegram.ru_read_admission import RuReadAdmission, RuReadLimited
+from jsonschema import Draft202012Validator
+from pydantic import SecretStr
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
+
+
+def test_mcp_read_schema_accepts_retry_after():
+    settings = Settings(
+        GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
+        MCP_PUBLIC_RESOURCE_URL=product.MCP_RESOURCE,
+        GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("f" * 43),
+    )
+    schemas = {
+        tool["name"]: tool["outputSchema"]
+        for tool in product.product_tools(settings) if "outputSchema" in tool
+    }
+    for tool, error in [
+        (DIALOGS_TOOL, "dialog_catalog_rate_limited"),
+        (MEMBERS_TOOL, "group_directory_rate_limited"),
+        (CHANNEL_POSTS_TOOL, "history_rate_limited"),
+        (HISTORY_TOOL, "history_rate_limited"),
+        (INBOX_TOOL, "history_rate_limited"),
+    ]:
+        Draft202012Validator(schemas[tool]).validate({
+            "error": error, "sent": False, "retry_after": 15,
+        })
 
 
 class Clock:

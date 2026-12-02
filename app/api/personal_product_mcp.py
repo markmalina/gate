@@ -136,6 +136,18 @@ OWNER_MEDIA_UI_URI = "ui://gate-m/owner-media-v6.html"
 SAVED_MEDIA_UI_MIME = "text/html;profile=mcp-app"
 SAVED_MEDIA_CHUNK_TOOL = "gate_saved_media_view_chunk"
 PRODUCT_OWNER_SCOPE = "gate:personal:owner"
+READ_RATE_LIMIT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["error", "sent", "retry_after"],
+    "properties": {
+        "error": {"enum": [
+            "dialog_catalog_rate_limited", "group_directory_rate_limited", "history_rate_limited",
+        ]},
+        "sent": {"const": False},
+        "retry_after": {"type": "integer", "minimum": 1},
+    },
+}
 PRODUCT_READ_SCOPES = list(dict.fromkeys([SAVED_READ_SCOPE, *HISTORY_SCOPES.values()]))
 SEND_TOOL = "gate_personal_send_hello_world"
 RESULT_TOOL = "gate_personal_hello_world_result"
@@ -304,7 +316,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             "inputSchema": DialogQuery.model_json_schema(),
             "outputSchema": {
-                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+                "type": "object", "$defs": definitions,
+                "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -334,7 +347,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             "inputSchema": HistoryQuery.model_json_schema(),
             "outputSchema": {
-                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+                "type": "object", "$defs": definitions,
+                "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -363,7 +377,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             ),
             "inputSchema": InboxQuery.model_json_schema(),
             "outputSchema": {
-                "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+                "type": "object", "$defs": definitions,
+                "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -943,7 +958,8 @@ def group_directory_tools() -> list[dict[str, Any]]:
         ),
         "inputSchema": GroupLookup.model_json_schema(),
         "outputSchema": {
-            "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+            "type": "object", "$defs": definitions,
+            "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
         },
         "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
         "annotations": {
@@ -979,7 +995,8 @@ def channel_tools() -> list[dict[str, Any]]:
         ),
         "inputSchema": model.model_json_schema(),
         "outputSchema": {
-            "type": "object", "$defs": definitions, "oneOf": [output, ERROR_SCHEMA],
+            "type": "object", "$defs": definitions,
+            "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
         },
         "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
         "annotations": {
