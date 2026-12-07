@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from pathlib import Path
 from uuid import uuid4
 
@@ -43,10 +44,12 @@ def test_by_configuration_fails_closed_outside_its_mount_and_service(
 ) -> None:
     assert by_web.read_config(environment) is not None
     for key in (
-        "GATE_BY_ENROLLMENT_ENABLED", "GATE_BY_OWNER_PHONE", "GATE_BY_EXPECTED_TELEGRAM_USER_ID",
+        "GATE_BY_ENROLLMENT_ENABLED", "GATE_BY_EXPECTED_TELEGRAM_USER_ID",
         "GATE_BY_TELEGRAM_API_HASH", "RAILWAY_VOLUME_MOUNT_PATH", "RAILWAY_PROJECT_ID",
     ):
         assert by_web.read_config({**environment, key: ""}) is None
+    assert by_web.read_config({**environment, "GATE_BY_OWNER_PHONE": ""}) is not None
+    assert by_web.read_config({**environment, "GATE_BY_OWNER_PHONE": "+70000000000"}) is None
     assert by_web.read_config(
         {
             **environment,
@@ -60,13 +63,22 @@ def test_by_configuration_fails_closed_outside_its_mount_and_service(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("owner_id", "owner_phone", "bound"),
-    [(123, "375000000000", True), (124, "375000000000", False), (123, "70000000000", False)],
+    ("owner_id", "owner_phone", "bound", "prefilled"),
+    [
+        (123, "375000000000", True, False),
+        (123, "375000000000", True, True),
+        (124, "375000000000", False, False),
+        (123, "70000000000", False, False),
+        (123, "375000000001", False, False),
+    ],
 )
 async def test_by_code_entrypoint_binds_only_the_expected_telegram_account(
     environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-    owner_id: int, owner_phone: str, bound: bool,
+    owner_id: int, owner_phone: str, bound: bool, prefilled: bool,
 ) -> None:
+    expected_phone = environment["GATE_BY_OWNER_PHONE"]
+    if not prefilled:
+        environment["GATE_BY_OWNER_PHONE"] = ""
     for key, value in environment.items():
         monkeypatch.setenv(key, value)
     # RU runtime modes must be irrelevant to the BY app.
@@ -88,13 +100,13 @@ async def test_by_code_entrypoint_binds_only_the_expected_telegram_account(
             events.append("connect")
 
         async def send_code_request(self, phone):
-            assert phone == environment["GATE_BY_OWNER_PHONE"]
+            assert phone == expected_phone
             code_sent.set()
             return SentCode(SentCodeTypeApp(5), "fixture-code-hash")
 
         async def sign_in(self, *, phone, code, phone_code_hash):
             assert (phone, code, phone_code_hash) == (
-                environment["GATE_BY_OWNER_PHONE"], "12345", "fixture-code-hash",
+                expected_phone, "12345", "fixture-code-hash",
             )
 
         async def get_me(self):
@@ -130,16 +142,28 @@ async def test_by_code_entrypoint_binds_only_the_expected_telegram_account(
             "/unlock", data={"access": config.access}, headers=origin,
         )).status_code == 303
         assert "Подключение белорусского аккаунта" in (await client.get("/")).text
-        assert (await client.post("/start-code", headers=origin)).status_code == 303
+        data = None
+        if not prefilled:
+            assert 'name="phone"' in (await client.get("/")).text
+            assert (await client.post(
+                "/start-code", data={"phone": "+70000000000"}, headers=origin,
+            )).status_code == 400
+            assert not events
+            data = {"phone": expected_phone}
+        assert (await client.post("/start-code", data=data, headers=origin)).status_code == 303
         await asyncio.wait_for(code_sent.wait(), 2)
-        assert "Открой белорусский аккаунт" in (await client.get("/")).text
+        prompt = (await client.get("/")).text
+        assert "Открой белорусский аккаунт" in prompt
+        assert expected_phone not in prompt
         assert (await client.post(
             "/code", data={"code": "12345"}, headers=origin,
         )).status_code == 303
         await asyncio.wait_for(app.state.enrollment.task, 2)
         if bound:
             assert "Белорусский аккаунт подтверждён" in (await client.get("/")).text
-            assert (await client.post("/start-code", headers=origin)).status_code == 303
+            assert (
+                await client.post("/start-code", data=data, headers=origin)
+            ).status_code == 303
         else:
             assert "Telegram подтвердил другой аккаунт" in (await client.get("/")).text
 
@@ -157,3 +181,54 @@ async def test_by_code_entrypoint_binds_only_the_expected_telegram_account(
     assert snapshot.session_ref == "session_gate_by"
     assert snapshot.owner_user_id == owner_id
     assert snapshot.session == "fixture-by-session"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("saved_owner", [123, 124])
+async def test_by_restart_probe_runs_once_and_never_uses_ru_envelope(
+    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, saved_owner: int,
+) -> None:
+    environment[by_web.ENABLED] = "false"
+    environment[by_web.VERIFY_SAVED_SESSION] = "fixture-restart"
+    environment["GATE_BY_OWNER_PHONE"] = ""
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    config = by_web.read_config(environment)
+    assert config is not None
+    (config.vault / web.ENVELOPE).write_bytes(b"fixture-ru-envelope")
+    web.save_envelope(config, owner_id=saved_owner, session="fixture-by-session")
+    original = config.envelope_path.read_bytes()
+    events = []
+
+    class Telegram:
+        def __init__(self, session, *args, **kwargs):
+            assert session == "fixture-by-session"
+            assert kwargs["device_model"] == "Gate BY S2"
+            assert kwargs["receive_updates"] is False
+
+        async def connect(self):
+            events.append("connect")
+
+        async def get_me(self):
+            events.append("get_me")
+            return User(id=123, is_self=True, phone="375000000000")
+
+        async def disconnect(self):
+            events.append("disconnect")
+
+        def is_connected(self):
+            return False
+
+    monkeypatch.setattr(web, "StringSession", lambda value: value)
+    monkeypatch.setattr(web, "TelegramClient", Telegram)
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        await web.verify_saved_session(config, "fixture-restart")
+        await web.verify_saved_session(config, "fixture-restart")
+    assert config.envelope_path.read_bytes() == original
+    if saved_owner == 123:
+        assert events == ["connect", "get_me", "disconnect"]
+        assert "s2_by_saved_session_verified_and_disconnected" in caplog.text
+    else:
+        assert not events
+        assert "s2_by_saved_session_probe_unavailable" in caplog.text

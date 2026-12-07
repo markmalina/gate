@@ -15,14 +15,19 @@ from fastapi import FastAPI
 
 from app.personal_telegram.cloud_worker import TelegramApplication
 from app.personal_telegram.s2_enrollment_web import (
+    BY_PHONE,
+    LOG,
     Config,
     Enrollment,
     enrollment_router,
     health,
+    verify_saved_session,
 )
 from app.personal_telegram.s2_session_vault import SERVICE_ID as RU_SERVICE_ID
 
 VAULT = Path("/gate-by-vault")
+ENABLED = "GATE_BY_ENROLLMENT_ENABLED"
+VERIFY_SAVED_SESSION = "GATE_BY_VERIFY_SAVED_SESSION"
 
 
 def vault_is_mounted() -> bool:
@@ -34,7 +39,7 @@ def vault_is_mounted() -> bool:
 
 
 def read_config(environment: Mapping[str, str]) -> Config | None:
-    if environment.get("GATE_BY_ENROLLMENT_ENABLED") != "true":
+    if environment.get(ENABLED) != "true" and not environment.get(VERIFY_SAVED_SESSION):
         return None
 
     domain = environment.get("RAILWAY_PUBLIC_DOMAIN", "")
@@ -42,7 +47,7 @@ def read_config(environment: Mapping[str, str]) -> Config | None:
     access = environment.get("GATE_BY_ENROLLMENT_ACCESS_KEY", "")
     if (
         not re.fullmatch(r"[a-z0-9-]+\.up\.railway\.app", domain)
-        or not re.fullmatch(r"\+375[0-9]{9}", phone)
+        or phone and not BY_PHONE.fullmatch(phone)
         or not re.fullmatch(r"[A-Za-z0-9_-]{43}", access)
         or environment.get("RAILWAY_ENVIRONMENT_NAME") != "staging"
         or environment.get("RAILWAY_VOLUME_MOUNT_PATH") != str(VAULT)
@@ -80,8 +85,15 @@ def read_config(environment: Mapping[str, str]) -> Config | None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     config = read_config(os.environ)
-    current = Enrollment(config) if config else None
+    enrollment_enabled = os.getenv(ENABLED) == "true"
+    current = Enrollment(config) if config and enrollment_enabled else None
     app.state.enrollment = current
+    if enrollment_enabled:
+        LOG.info("s2_by_enrollment_ready" if current else "s2_by_enrollment_configuration_missing")
+    run_id = os.getenv(VERIFY_SAVED_SESSION, "")
+    probe = (
+        asyncio.create_task(verify_saved_session(config, run_id)) if config and run_id else None
+    )
     try:
         yield
     finally:
@@ -89,6 +101,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             current.task.cancel()
             with suppress(asyncio.CancelledError):
                 await current.task
+        if probe is not None and not probe.done():
+            probe.cancel()
+            with suppress(asyncio.CancelledError):
+                await probe
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)

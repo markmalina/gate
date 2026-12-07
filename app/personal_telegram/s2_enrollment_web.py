@@ -59,10 +59,12 @@ from app.personal_telegram.s2_session_vault import (
     SESSION_REF,
     VAULT,
     read_s2_session,
+    read_session_envelope,
     require_s2_mount,
 )
 
 COOKIE = "__Host-gate-s2"
+BY_PHONE = re.compile(r"\+375[0-9]{9}")
 RECOVERY_CHECK_INTERVAL = 5
 LOG = logging.getLogger("uvicorn.error")
 HEADERS = {
@@ -88,6 +90,12 @@ ACCESS = (
 )
 START = (
     '<form method="post" action="/start-code"><button>Войти по коду</button></form>'
+    '<form method="post" action="/start"><button>Показать QR</button></form>'
+)
+BY_START_WITH_PHONE = (
+    '<form method="post" action="/start-code"><label>Номер Telegram BY'
+    '<br><input name="phone" type="tel" autocomplete="tel" placeholder="+375…" '
+    'required maxlength="13"></label><br><button>Войти по коду</button></form>'
     '<form method="post" action="/start"><button>Показать QR</button></form>'
 )
 CODE = (
@@ -175,15 +183,23 @@ def page(
     )
 
 
-def verify_owner(user: Any, expected_phone: str) -> int:
+def verify_owner(
+    user: Any, expected_phone: str, *, expected_by_id: int | None = None,
+) -> int:
+    phone = getattr(user, "phone", None)
     if (
         user is None
         or getattr(user, "bot", True)
         or not getattr(user, "is_self", False)
         or type(getattr(user, "id", None)) is not int
         or user.id <= 0
-        or not isinstance(getattr(user, "phone", None), str)
-        or not secrets.compare_digest(user.phone, expected_phone)
+        or not isinstance(phone, str)
+        or (
+            expected_by_id is not None
+            and (user.id != expected_by_id or not BY_PHONE.fullmatch(f"+{phone}"))
+        )
+        or (expected_by_id is None and not expected_phone)
+        or (expected_phone and not secrets.compare_digest(phone, expected_phone))
     ):
         raise ValueError("owner_mismatch")
     return int(user.id)
@@ -222,12 +238,23 @@ def save_envelope(config: Config, *, owner_id: int, session: str) -> None:
 
 async def verify_saved_session(config: Config, run_id: str) -> None:
     """Read the persisted envelope once per explicitly selected verification run."""
+    event = f"s2_{config.account.lower()}_saved_session"
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", run_id):
-        LOG.warning("s2_ru_saved_session_probe_invalid_run")
+        LOG.warning("%s_probe_invalid_run", event)
         return
 
     try:
-        snapshot = read_s2_session(config.vault, config.cipher, api_id=config.application.api_id)
+        if config.account == "BY":
+            snapshot = read_session_envelope(
+                config.envelope_path, config.cipher,
+                api_id=config.application.api_id, session_ref=config.session_ref,
+            )
+            if snapshot.owner_user_id != config.expected_owner_id:
+                raise PersonalTelegramTransportError("by_vault_identity_mismatch")
+        else:
+            snapshot = read_s2_session(
+                config.vault, config.cipher, api_id=config.application.api_id,
+            )
         with (config.vault / f".verify-{run_id}").open("xb") as claim:
             os.fsync(claim.fileno())
         descriptor = os.open(config.vault, os.O_RDONLY | os.O_DIRECTORY)
@@ -238,7 +265,7 @@ async def verify_saved_session(config: Config, run_id: str) -> None:
     except FileExistsError:
         return
     except (OSError, PersonalTelegramTransportError):
-        LOG.warning("s2_ru_saved_session_probe_unavailable")
+        LOG.warning("%s_probe_unavailable", event)
         return
 
     client = None
@@ -255,29 +282,33 @@ async def verify_saved_session(config: Config, run_id: str) -> None:
             connection_retries=0,
             flood_sleep_threshold=0,
             timeout=5,
-            device_model="Gate RU S2",
+            device_model=f"Gate {config.account} S2",
             app_version="S2 saved session check",
         )
         owner_id = snapshot.owner_user_id
         del snapshot
         async with asyncio.timeout(20):
             await client.connect()
-            verified = verify_owner(await client.get_me(), config.phone) == owner_id
+            verified = verify_owner(
+                await client.get_me(), config.phone, expected_by_id=config.expected_owner_id,
+            ) == owner_id
     except Exception:
-        LOG.warning("s2_ru_saved_session_probe_failed")
+        LOG.warning("%s_probe_failed", event)
         return
     finally:
         if client is not None:
             try:
                 await asyncio.wait_for(client.disconnect(), timeout=7)
+                if config.account == "BY" and client.is_connected():
+                    raise CommandRuntimeError("session_disconnect_unconfirmed")
             except Exception:
-                LOG.warning("s2_ru_saved_session_probe_disconnect_failed")
+                LOG.warning("%s_probe_disconnect_failed", event)
                 verified = False
 
     if verified:
-        LOG.info("s2_ru_saved_session_verified_and_disconnected")
+        LOG.info("%s_verified_and_disconnected", event)
     else:
-        LOG.warning("s2_ru_saved_session_probe_owner_mismatch")
+        LOG.warning("%s_probe_owner_mismatch", event)
 
 
 class Enrollment:
@@ -308,8 +339,8 @@ class Enrollment:
     def enrolled(self) -> bool:
         return self.config.envelope_path.is_file()
 
-    async def sign_in_by_code(self, client: Any) -> None:
-        phone = f"+{self.config.phone}"
+    async def sign_in_by_code(self, client: Any, phone_number: str) -> None:
+        phone = f"+{phone_number}"
         sent = await client.send_code_request(phone)
         if not isinstance(sent, SentCode) or not 4 <= getattr(sent.type, "length", 0) <= 12:
             raise ValueError("unsupported_code_delivery")
@@ -352,8 +383,9 @@ class Enrollment:
                     await waiter
             self.image = None
 
-    async def run(self, method: Literal["qr", "code"] = "qr") -> None:
+    async def run(self, method: Literal["qr", "code"] = "qr", *, phone: str = "") -> None:
         account = self.config.account
+        expected_phone = self.config.phone or phone
         client = TelegramClient(
             StringSession(),
             self.config.application.api_id,
@@ -380,7 +412,7 @@ class Enrollment:
                 stage = "confirm_code" if method == "code" else "confirm_qr"
                 try:
                     if method == "code":
-                        await self.sign_in_by_code(client)
+                        await self.sign_in_by_code(client, expected_phone)
                     else:
                         await self.sign_in_by_qr(client)
                     acted = True
@@ -402,9 +434,10 @@ class Enrollment:
                         raise ValueError("password_attempts")
                 authorized = True
                 stage = "verify_owner"
-                owner = verify_owner(await client.get_me(), self.config.phone)
-                if account == "BY" and owner != self.config.expected_owner_id:
-                    raise ValueError("owner_mismatch")
+                owner = verify_owner(
+                    await client.get_me(), expected_phone,
+                    expected_by_id=self.config.expected_owner_id,
+                )
                 stage = "export_session"
                 session_value = client.session.save()
                 if self.config.recovery is not None:
@@ -816,7 +849,7 @@ async def index(request: Request) -> Response:
             "code_throttled": "Telegram ограничил запросы кода. Подожди перед повтором.",
             "code_failed": "Три введённых кода не подошли. Запроси новый код.",
         }.get(current.state, "Подключение недоступно."),
-        START,
+        BY_START_WITH_PHONE if by and not current.config.phone else START,
     )
 
 
@@ -856,6 +889,15 @@ async def start(request: Request) -> Response:
     if current is None or request.headers.get("origin") != current.config.origin:
         return enrollment_page(request, "Открой стенд и введи ключ доступа.", status=403)
     method: Literal["qr", "code"] = "code" if request.url.path == "/start-code" else "qr"
+    phone = ""
+    if method == "code" and not current.config.phone:
+        entered_phone = (await form_value(request, current, "phone")).strip()
+        if current.config.account != "BY" or not BY_PHONE.fullmatch(entered_phone):
+            return enrollment_page(
+                request, "Введи номер Telegram BY в формате +375XXXXXXXXX.",
+                BY_START_WITH_PHONE, status=400,
+            )
+        phone = entered_phone[1:]
     async with current.lock:
         if enrollment(request) is not current or current.enrolled:
             return RedirectResponse("/", status_code=303, headers=HEADERS)
@@ -877,7 +919,7 @@ async def start(request: Request) -> Response:
             current.next_code_after = now + 60
         current.attempts += 1
         current.state = "starting"
-        current.task = asyncio.create_task(current.run(method))
+        current.task = asyncio.create_task(current.run(method, phone=phone))
     return RedirectResponse("/", status_code=303, headers=HEADERS)
 
 
