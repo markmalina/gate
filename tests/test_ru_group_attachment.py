@@ -4,6 +4,7 @@ import base64
 import json
 from datetime import UTC, datetime
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +38,7 @@ from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.saved_messages_history import MEDIA_BLOCK
 from fastapi import HTTPException
 from pydantic import SecretStr, ValidationError
+from pypdf import PdfReader, PdfWriter
 from telethon import utils
 from telethon.errors import (
     ChatForwardsRestrictedError,
@@ -70,14 +72,17 @@ class TelegramBlocks:
 
 
 class TelegramGroup:
-    def __init__(self) -> None:
+    def __init__(self, original: bytes | None = None) -> None:
         self.protected = False
+        self.message_protected = False
         self.left = False
         self.temporary = False
         self.document_id = 212
         self.returned_group = _GROUP
         self.downloads: list[int] = []
         self.closed: list[int] = []
+        self.original = original
+        self.size = _SIZE if original is None else len(original)
 
     async def get_input_entity(self, selector):
         if isinstance(selector, types.PeerChannel):
@@ -107,9 +112,10 @@ class TelegramGroup:
             return types.MessageEmpty(ids)
         return types.Message(
             ids, types.PeerChannel(self.returned_group), date=_NOW,
+            noforwards=self.message_protected,
             media=types.MessageMediaDocument(
                 document=types.Document(
-                    self.document_id, 144, b"file-reference", _NOW, "application/pdf", _SIZE, 2,
+                    self.document_id, 144, b"file-reference", _NOW, "application/pdf", self.size, 2,
                     [types.DocumentAttributeFilename("Тест.pdf")],
                 ),
                 ttl_seconds=1 if self.temporary else None,
@@ -119,8 +125,11 @@ class TelegramGroup:
     def iter_download(self, location, *, offset, request_size, limit):
         assert location.id == self.document_id
         self.downloads.append(offset)
-        length = min(_SIZE - offset, MEDIA_BLOCK)
-        block = _file_block(offset // MEDIA_BLOCK, length)
+        length = min(self.size - offset, MEDIA_BLOCK)
+        block = (
+            _file_block(offset // MEDIA_BLOCK, length) if self.original is None
+            else self.original[offset:offset + length]
+        )
         chunks = (
             block[start:start + request_size] for start in range(0, length, request_size)
         )
@@ -167,16 +176,17 @@ async def test_exact_document_requires_current_group_and_message_access():
     with pytest.raises(CommandRuntimeError, match="group_attachment_ref_invalid_or_expired"):
         await _read(telegram, block, _tokens("another-owner"))
     for flag, error in (
-        ("protected", "group_attachment_protected"),
-        ("temporary", "group_attachment_protected"),
+        ("protected", "group_attachment_protected_chat"),
+        ("message_protected", "group_attachment_protected_message"),
+        ("temporary", "group_attachment_protected_temporary"),
         ("left", "group_attachment_access_denied"),
     ):
         setattr(telegram, flag, True)
-        with pytest.raises(CommandRuntimeError, match=error):
+        with pytest.raises(CommandRuntimeError, match=f"^{error}$"):
             await _read(telegram, block)
         setattr(telegram, flag, False)
     telegram.returned_group += 1
-    with pytest.raises(CommandRuntimeError, match="group_attachment_unavailable"):
+    with pytest.raises(CommandRuntimeError, match="group_attachment_message_not_found"):
         await _read(telegram, block)
     telegram.returned_group = _GROUP
     telegram.document_id += 1
@@ -211,6 +221,8 @@ async def test_telegram_rpc_errors_distinguish_protection_file_and_interruption(
     "https://t.me/c/123/2?comment=63",
     "https://t.me/c/123/3/2?thread=4",
     "https://t.me/c/123/0",
+    "https://web.telegram.org/k/#-123?message=40&thread=2",
+    "https://web.telegram.org.evil.invalid/k/#-123?message=40",
 ])
 def test_links_require_an_unambiguous_group_message(link):
     with pytest.raises(ValueError):
@@ -310,7 +322,8 @@ async def test_production_app_mounts_owner_download_route(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_large_http_range_resumes_and_dropbox_commit_is_idempotent(monkeypatch, tmp_path):
+@pytest.mark.parametrize("large", [False, True], ids=["pdf", "large-resume"])
+async def test_http_download_and_verified_idempotent_dropbox_copy(monkeypatch, tmp_path, large):
     settings = Settings(
         gate_personal_command_tools_enabled=True,
         gate_personal_product_bridge_token=SecretStr("bridge_" + "a" * 40),
@@ -325,7 +338,12 @@ async def test_large_http_range_resumes_and_dropbox_commit_is_idempotent(monkeyp
             account_ids=[TELEGRAM_MARK_RU_ACCOUNT_ID],
         ))
 
-    telegram = TelegramGroup()
+    pdf_bytes = BytesIO()
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=96, height=96)
+    pdf.write(pdf_bytes)
+    telegram = TelegramGroup(None if large else pdf_bytes.getvalue())
+    size = telegram.size
     monkeypatch.setattr(group_api, "authenticate_mcp_oauth", authorize)
     original = await _read(
         telegram, GroupAttachmentQuery(message_link=f"https://t.me/demo_group/{_MESSAGE_ID}"),
@@ -335,7 +353,10 @@ async def test_large_http_range_resumes_and_dropbox_commit_is_idempotent(monkeyp
     async def bridge(_client, _settings, _authorization, path, tool, query, **_kwargs):
         assert path == group_api.HISTORY_PATH
         assert tool == group_api.ATTACHMENT_READ
-        result = await _read(telegram, query)
+        try:
+            result = await _read(telegram, query)
+        except CommandRuntimeError as exc:
+            return httpx.Response(200, json={"error": str(exc)})
         return httpx.Response(200, json=result.model_dump(exclude_none=True))
 
     monkeypatch.setattr(group_api, "_dialog_bridge_response", bridge)
@@ -351,14 +372,19 @@ async def test_large_http_range_resumes_and_dropbox_commit_is_idempotent(monkeyp
         if request.url.path == ATTACHMENT_PATH:
             offset = int(request.headers["Range"][6:-1])
             starts.append(offset)
-            response = await group_api.download_group_attachment(
-                settings, reference=request.headers[ATTACHMENT_REF_HEADER],
-                authorization=request.headers["Authorization"],
-                byte_range=request.headers["Range"], if_match=request.headers["If-Match"],
-            )
+            try:
+                response = await group_api.download_group_attachment(
+                    settings, reference=request.headers[ATTACHMENT_REF_HEADER],
+                    authorization=request.headers["Authorization"],
+                    byte_range=request.headers["Range"], if_match=request.headers["If-Match"],
+                )
+            except HTTPException as exc:
+                return httpx.Response(exc.status_code, json={"detail": exc.detail})
             return httpx.Response(
                 response.status_code, headers=response.headers,
-                stream=DropAfter(response.body_iterator, first_limit if offset == 0 else None),
+                stream=DropAfter(
+                    response.body_iterator, first_limit if large and offset == 0 else None,
+                ),
             )
         if request.url.path.endswith("/get_metadata"):
             assert json.loads(request.content)["path"] == _DROPBOX_PATH
@@ -373,15 +399,15 @@ async def test_large_http_range_resumes_and_dropbox_commit_is_idempotent(monkeyp
         if request.url.path.endswith("/start"):
             upload_offsets.append(0)
             return httpx.Response(200, json={"session_id": "session"})
-        upload_offsets.append(params["cursor"]["offset"])
-        if request.url.path.endswith("/finish"):
-            assert params["commit"] == {
+        upload_offsets.append(params["cursor"]["offset"] if large else 0)
+        if not large or request.url.path.endswith("/finish"):
+            assert (params["commit"] if large else params) == {
                 "path": _DROPBOX_PATH, "mode": "add", "autorename": False,
                 "strict_conflict": True, "mute": True,
             }
             uploads += 1
             stats = {
-                ".tag": "file", "name": media.filename, "size": _SIZE,
+                ".tag": "file", "name": media.filename, "size": size,
                 "content_hash": upload_hash.hexdigest(), "path_display": _DROPBOX_PATH,
             }
             # Dropbox committed the object but the response was lost.
@@ -398,24 +424,45 @@ async def test_large_http_range_resumes_and_dropbox_commit_is_idempotent(monkeyp
 
     partial: Path = tmp_path / "original.part"
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        with pytest.raises(TransferError, match="group_attachment_interrupted"):
+        telegram.message_protected = True
+        with pytest.raises(TransferError, match="^group_attachment_protected_message$"):
             await download_attachment(client, "gate", media, partial)
-        assert 0 < partial.stat().st_size == first_limit < _SIZE
+        assert not partial.exists() and not telegram.downloads
+        starts.clear()
+        telegram.message_protected = False
+        if large:
+            with pytest.raises(TransferError, match="group_attachment_interrupted"):
+                await download_attachment(client, "gate", media, partial)
+            assert 0 < partial.stat().st_size == first_limit < size
         await download_attachment(client, "gate", media, partial)
-        assert starts == [0, first_limit]
-        assert partial.stat().st_size == _SIZE
-        with partial.open("rb") as stream:
-            for index in range(102):
-                expected = _file_block(index, min(MEDIA_BLOCK, _SIZE - index * MEDIA_BLOCK))
-                assert stream.read(MEDIA_BLOCK) == expected
+        assert starts == ([0, first_limit] if large else [0])
+        assert partial.stat().st_size == size
+        expected_hash = sha256()
+        if large:
+            with partial.open("rb") as stream:
+                for index in range(102):
+                    expected = _file_block(index, min(MEDIA_BLOCK, size - index * MEDIA_BLOCK))
+                    assert stream.read(MEDIA_BLOCK) == expected
+                    expected_hash.update(expected)
+        else:
+            expected_hash.update(pdf_bytes.getvalue())
+            assert partial.read_bytes() == pdf_bytes.getvalue()
+            assert len(PdfReader(partial).pages) == 1
 
         dropbox = DropboxTransfer(client, "dropbox")
-        receipt = await dropbox.copy(partial, media, "/Books")
+        with pytest.raises(TransferError, match="group_attachment_sha256_mismatch"):
+            await dropbox.copy(partial, media, "/Books", expected_sha256="0" * 64)
+        assert uploads == 0
+        receipt = await dropbox.copy(
+            partial, media, "/Books", expected_sha256=expected_hash.hexdigest(),
+        )
         assert receipt["state"] == "verified_after_unknown"
-        assert receipt["size_bytes"] == _SIZE
+        assert receipt["size_bytes"] == size
+        assert receipt["sha256"] == expected_hash.hexdigest()
+        assert receipt["dropbox_content_hash"] == upload_hash.hexdigest()
         assert receipt["filename"] == "Тест.pdf"
         assert receipt["dropbox_url"].startswith("https://www.dropbox.com/home/Books?preview=")
-        assert upload_offsets == list(range(0, _SIZE, 4 * MEDIA_BLOCK))
+        assert upload_offsets == list(range(0, size, 4 * MEDIA_BLOCK))
         assert (await dropbox.copy(partial, media, "/Books"))["state"] == "already_present"
         assert uploads == 1
         assert stats is not None
