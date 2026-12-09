@@ -179,9 +179,13 @@ async def test_single_pdf_receipt_and_bot_reply_are_distinct(journal, work_files
     item, = draft["items"]
     assert item["filename"] == "Тест A.pdf" and item["size"] == len(bodies["/synthetic-1.pdf"])
     assert item["caption"] == "" and item["delivery_status"] == "pending"
+    operation = UUID(hex=draft["operation_id"].removeprefix("ru_text_"))
+    async with bridge.journal.edit(operation) as (_, payload):
+        payload["file_ids"] = [files[0].file_id]
     with pytest.raises(CommandRuntimeError, match="ru_document_files_changed"):
         await bridge.call(DocumentExecute(approval=draft["approval"], files=files[1:]))
-    execute = DocumentExecute(approval=draft["approval"], files=files[:1])
+    reupload = files[0].model_copy(update={"file_id": "file_new_upload"})
+    execute = DocumentExecute(approval=draft["approval"], files=[reupload])
     sent = await bridge.call(execute)
     assert sent["telegram_message_ids"] == [1001]
     assert sent["bot_replies"] == {"status": "not_checked", "messages": []}
@@ -210,21 +214,37 @@ async def test_two_pdfs_send_in_order_and_retry_only_the_failed_document(journal
     draft = await bridge.call(query)
     with pytest.raises(CommandRuntimeError, match="request_key_payload_conflict"):
         await bridge.call(prepare(files, captions=["Так нельзя", "Вторая подпись"]))
-    data = bodies.pop("/synthetic-2.pdf")
-    execute = DocumentExecute(approval=draft["approval"], files=files)
+    reuploads = [
+        file.model_copy(update={
+            "file_id": f"file_execute_{index}",
+            "download_url": file.download_url.replace("test=1", "test=2"),
+        })
+        for index, file in enumerate(files)
+    ]
+    repeated_draft = await bridge.call(query.model_copy(update={"files": reuploads}))
+    assert repeated_draft["operation_id"] == draft["operation_id"]
+    assert repeated_draft["items"] == draft["items"]
+    data = bodies["/synthetic-2.pdf"]
+    bodies["/synthetic-2.pdf"] = data[:-1] + bytes([data[-1] ^ 1])
+    execute = DocumentExecute(approval=draft["approval"], files=reuploads)
     partial = await bridge.call(execute)
     assert partial["retryable"] and partial["telegram_message_ids"] == [1001]
     assert [item["delivery_status"] for item in partial["items"]] == ["delivered", "failed"]
+    assert partial["items"][1]["error"] == "ru_document_files_changed"
     assert len(tg.uploads) == 1 and len(tg.sends) == 1
     bodies["/synthetic-1.pdf"] = b"the already delivered file is no longer available"
     bodies["/synthetic-2.pdf"] = data
-    finished = await bridge.call(execute)
+    retry = execute.model_copy(update={"files": [
+        file.model_copy(update={"file_id": f"file_retry_{index}"})
+        for index, file in enumerate(reuploads)
+    ]})
+    finished = await bridge.call(retry)
     assert finished["state"] == "succeeded"
     assert finished["telegram_message_ids"] == [1001, 1002]
     assert [item["filename"] for item in finished["items"]] == ["Тест A.pdf", "Test B.pdf"]
     assert [request.message for request in tg.sends] == ["Первая подпись", "Вторая подпись"]
     assert len({request.random_id for request in tg.sends}) == 2
-    assert await bridge.call(query) == finished
+    assert await bridge.call(query.model_copy(update={"files": reuploads})) == finished
     assert await bridge.call(execute) == finished
     assert len(tg.uploads) == 2 and len(tg.sends) == 2
 

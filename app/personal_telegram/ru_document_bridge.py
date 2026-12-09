@@ -68,9 +68,6 @@ class RuDocumentBridge:
             raise CommandRuntimeError("rx_work_file_name_invalid")
         peer_key = text_peer(target).key
         captions = query.captions if query.captions is not None else [""] * len(query.files)
-        intent = hashlib.sha256(canonical([
-            peer_key, captions, [file.model_dump(exclude={"download_url"}) for file in query.files],
-        ])).hexdigest()
         operation = uuid5(
             self.journal.store.scope.binding_id,
             f"ru-documents:{self.journal.namespace}:{query.request_key}",
@@ -85,10 +82,9 @@ class RuDocumentBridge:
 
             recipient = await self.with_telegram(resolve)
             manifest = [file.public() for file in files]
-            fingerprint = hashlib.sha256(canonical([intent, manifest])).hexdigest()
+            fingerprint = hashlib.sha256(canonical([peer_key, captions, manifest])).hexdigest()
             row = await self.journal.prepare_draft(operation, fingerprint, peer_key, {
-                "target": target.dump(), "intent": intent,
-                "file_ids": [file.file_id for file in query.files],
+                "target": target.dump(),
                 "documents": [
                     {"file": file, "caption": caption, "status": "pending"}
                     for file, caption in zip(manifest, captions, strict=True)
@@ -100,7 +96,13 @@ class RuDocumentBridge:
             })
             if row.fingerprint != fingerprint:
                 raise CommandRuntimeError("request_key_payload_conflict")
-        if self.journal.meta(row)["intent"] != intent:
+        documents = self.journal.meta(row)["documents"]
+        if (
+            row.peer_key != peer_key or [item["caption"] for item in documents] != captions
+            or [item["file"]["filename"] for item in documents] != [
+                file.file_name for file in query.files
+            ]
+        ):
             raise CommandRuntimeError("request_key_payload_conflict")
         if _utc(row.expires_at) <= utc_now():
             row = await self.journal.renew_preview(operation)
@@ -134,7 +136,11 @@ class RuDocumentBridge:
         if previous is None or previous.fingerprint != ticket["digest"]:
             raise CommandRuntimeError("ru_text_approval_invalid")
         data = self.journal.meta(previous)
-        if data.get("file_ids") != [file.file_id for file in query.files]:
+        # Work uploads local paths anew for each tool call. Names check the
+        # requested slots, and each pending file is checked by content below.
+        if [item["file"]["filename"] for item in data["documents"]] != [
+            file.file_name for file in query.files
+        ]:
             raise CommandRuntimeError("ru_document_files_changed")
 
         claim = uuid4()
