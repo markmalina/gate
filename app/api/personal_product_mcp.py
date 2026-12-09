@@ -62,10 +62,13 @@ from app.personal_telegram.ru_channels import (
     ChannelPage,
 )
 from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_PART_TOOL,
     ATTACHMENT_PATH,
     ATTACHMENT_REF_HEADER,
     ATTACHMENT_TOOL,
     GroupAttachmentMetadata,
+    GroupAttachmentPart,
+    GroupAttachmentPartData,
     GroupAttachmentQuery,
 )
 from app.personal_telegram.ru_history import (
@@ -386,6 +389,27 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             "inputSchema": GroupAttachmentQuery.model_json_schema(),
             "outputSchema": {
                 "oneOf": [GroupAttachmentMetadata.model_json_schema(), ERROR_SCHEMA,
+                          READ_RATE_LIMIT_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
+        tools.append({
+            "name": ATTACHMENT_PART_TOOL,
+            "description": (
+                "Read one 128 KiB block (or the final shorter block) of a selected original "
+                "Telegram RU group attachment. Use attachment_ref from "
+                "gate_personal_ru_group_attachment. Start at offset zero and advance "
+                "by the decoded byte count until size. Exposes original bytes as base64 "
+                "with their offset, total size and version. Access and content protection "
+                "are checked for every block. Does not send Telegram messages."
+            ),
+            "inputSchema": GroupAttachmentPart.model_json_schema(),
+            "outputSchema": {
+                "oneOf": [GroupAttachmentPartData.model_json_schema(), ERROR_SCHEMA,
                           READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],

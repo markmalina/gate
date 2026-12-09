@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import base64
 from collections.abc import AsyncIterator
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 
+from app.api.mcp_results import tool_error_result, tool_result
+from app.api.personal_command_mcp import personal_oauth_error
 from app.api.personal_product_mcp import (
     PRODUCT_OWNER_SCOPE,
     _dialog_bridge_response,
+    _failure,
     _media_range,
     product_available,
 )
@@ -20,10 +25,13 @@ from app.core.config import Settings, get_settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_PART_BYTES,
     ATTACHMENT_PATH,
     ATTACHMENT_READ,
     ATTACHMENT_REF_HEADER,
     GroupAttachment,
+    GroupAttachmentPart,
+    GroupAttachmentPartData,
     GroupAttachmentRead,
     GroupAttachmentReadback,
     checked_attachment_filename,
@@ -65,6 +73,7 @@ async def _group_attachment_read(
                 "group_attachment_protected": 403,
                 "group_attachment_unavailable": 404,
                 "group_attachment_ref_invalid_or_expired": 410,
+                "group_attachment_offset_invalid": 416,
                 "group_attachment_rate_limited": 429,
                 "group_attachment_interrupted": 503,
             }.get(error, 503)
@@ -89,6 +98,57 @@ async def _group_attachment_read(
         raise HTTPException(503, detail="group_attachment_interrupted") from None
 
 
+async def _attachment_owner(settings: Settings, authorization: str | None) -> str:
+    principal = await authenticate_mcp_oauth(
+        authorization=authorization, settings=settings, required_scope=PRODUCT_OWNER_SCOPE,
+    )
+    if (
+        not authorization
+        or principal.access_scope.workspace_id != "mark-personal"
+        or TELEGRAM_MARK_RU_ACCOUNT_ID not in principal.access_scope.account_ids
+    ):
+        raise HTTPException(403, detail="group_attachment_access_denied")
+    return authorization
+
+
+async def group_attachment_part_call(
+    settings: Settings, request_id: Any, arguments: Any, authorization: str | None,
+) -> dict[str, Any]:
+    if not product_available(settings) or not settings.gate_personal_ru_history_enabled:
+        return _failure(request_id, "personal_product_disabled")
+    try:
+        part = GroupAttachmentPart.model_validate(arguments)
+    except ValidationError:
+        return _failure(request_id, "invalid_arguments")
+    try:
+        access = await _attachment_owner(settings, authorization)
+        block_start = part.offset - part.offset % MEDIA_BLOCK
+        async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
+            media, data = await _group_attachment_read(
+                client, settings, access, part.attachment_ref, block_start,
+            )
+    except McpOAuthError as exc:
+        return personal_oauth_error(request_id, exc.error, PRODUCT_OWNER_SCOPE, settings)
+    except HTTPException as exc:
+        if exc.status_code == 429 and exc.headers and exc.headers.get("Retry-After"):
+            retry_after = int(exc.headers["Retry-After"])
+            return tool_error_result(
+                request_id=request_id, code="group_attachment_rate_limited",
+                message=f"Чтение Telegram приостановлено на {retry_after} сек.",
+                details={"sent": False, "retry_after": retry_after},
+            )
+        return _failure(request_id, exc.detail)
+    start = part.offset - block_start
+    selected = data[start:start + ATTACHMENT_PART_BYTES]
+    if not selected:
+        return _failure(request_id, "group_attachment_offset_invalid")
+    output = GroupAttachmentPartData(
+        offset=part.offset, size=media.size, version=media.version,
+        data=base64.b64encode(selected).decode("ascii"),
+    )
+    return tool_result(output.model_dump(mode="json"), "Блок оригинала Telegram RU.", request_id)
+
+
 async def download_group_attachment(
     settings: Settings, *, reference: str | None, authorization: str | None,
     byte_range: str | None, if_match: str | None,
@@ -96,23 +156,14 @@ async def download_group_attachment(
     if not product_available(settings) or not settings.gate_personal_ru_history_enabled:
         raise HTTPException(404)
     try:
-        principal = await authenticate_mcp_oauth(
-            authorization=authorization, settings=settings, required_scope=PRODUCT_OWNER_SCOPE,
-        )
+        access = await _attachment_owner(settings, authorization)
     except McpOAuthError as exc:
         raise HTTPException(401, headers={"WWW-Authenticate": "Bearer"}) from exc
-    if (
-        not authorization
-        or principal.access_scope.workspace_id != "mark-personal"
-        or TELEGRAM_MARK_RU_ACCOUNT_ID not in principal.access_scope.account_ids
-    ):
-        raise HTTPException(403, detail="group_attachment_access_denied")
     try:
         ref = GroupAttachmentRead.model_validate({"attachment_ref": reference}).attachment_ref
     except ValueError:
         raise HTTPException(404, detail="group_attachment_ref_invalid_or_expired") from None
 
-    access = authorization
     async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
         media, _ = await _group_attachment_read(client, settings, access, ref)
         etag = '"' + media.version + '"'
