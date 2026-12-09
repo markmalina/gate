@@ -394,7 +394,11 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
             download_url="https://files.oaiusercontent.com/test?fixture=1",
             file_id="file_test", file_name="test.pdf", mime_type="application/pdf",
         )
-        execute_files = {"files": [work_file.model_dump()]}
+        execute_upload = work_file.model_copy(update={
+            "file_id": "file_execute_upload",
+            "download_url": "https://files.oaiusercontent.com/test?fixture=2",
+        })
+        execute_files = {"files": [execute_upload.model_dump()]}
         query = prepare_documents([work_file])
         prepare_name, execute_name, result_name = (
             DOCUMENT_PREPARE, DOCUMENT_EXECUTE, DOCUMENT_RESULT,
