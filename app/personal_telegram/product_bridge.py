@@ -22,6 +22,7 @@ from pydantic import Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import SettingsConfigDict
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.mcp_results import read_mcp_payload
 from app.api.personal_product_mcp import (
@@ -220,6 +221,11 @@ class ProductSettings(S3StageSettings):
 class ProductJournal(S3StageJournal):
     shared_worker: RuCloudWorker | None = None
 
+    def __init__(self, sessions: async_sessionmaker[AsyncSession], config: ProductSettings) -> None:
+        super().__init__(sessions, config)
+        # All short-lived clients on this service share one RU session and lease.
+        self.on_demand_lock = asyncio.Lock()
+
     def authorize_product_scope(self, principal: Principal, operation_scope: str) -> Principal:
         if operation_scope in principal.scopes:
             return principal
@@ -343,6 +349,7 @@ class ProductJournal(S3StageJournal):
             enabled=True,
             startup_timeout=7,
             disconnect_timeout=3,
+            on_demand_lock=self.on_demand_lock,
         )
 
 
@@ -403,7 +410,8 @@ async def serve_queue(
                     timer = asyncio.get_running_loop().call_later(seconds, attempt_stop.set)
                     try:
                         async with asyncio.timeout(seconds + 30):
-                            return await worker.run_until(attempt_stop)
+                            async with journal.on_demand_lock:
+                                return await worker.run_until(attempt_stop)
                     finally:
                         timer.cancel()
                         watcher.cancel()

@@ -1415,6 +1415,17 @@ GATE_STATUS_OUTPUT_SCHEMA["properties"]["personal_telegram"] = _object(
         "error_code": _nullable("string"),
     }
 )
+GATE_STATUS_OUTPUT_SCHEMA["properties"]["personal_telegram"]["description"] = (
+    "Session binding inspected by the Gate API server. The separate RU worker is not probed."
+)
+GATE_STATUS_OUTPUT_SCHEMA["properties"]["personal_telegram_ru_bridge"] = _object(
+    {
+        "catalog_enabled": {"type": "boolean"},
+        "history_enabled": {"type": "boolean"},
+        "text_enabled": {"type": "boolean"},
+        "runtime_checked": {"const": False},
+    }
+)
 
 # Optional for older fixtures, always present in the live gate_get_status response.
 GATE_STATUS_OUTPUT_SCHEMA["properties"]["dropbox_calls"] = _object(
