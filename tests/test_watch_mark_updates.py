@@ -7,12 +7,17 @@ from app.core.config import Settings
 from app.infrastructure.watch_app_inbox import AppInboxClient
 from app.infrastructure.watch_mark_updates import has_mark_updates, publish_mark_update
 from app.infrastructure.watch_voice_early_cards import card_values
-from app.models.watch_voice import WatchEarlyCard, WatchVoiceNote, next_mark_publish_version
+from app.models.watch_voice import (
+    WatchEarlyCard,
+    WatchVoiceNote,
+    WatchWorkText,
+    next_mark_publish_version,
+)
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 SCOPE = {"workspace_key": "mark-personal", "account_id": "fixture"}
-ISSUE_URL = "https://github.com/markmalina/mark/issues/42"
+ISSUE_URL = "https://github.com/markmalina/Diary/issues/42"
 
 
 @pytest.mark.anyio
@@ -28,6 +33,7 @@ async def test_same_card_converges_after_commit_lost_patch_and_restart():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(WatchEarlyCard.__table__.create)
+        await connection.run_sync(WatchWorkText.__table__.create)
         await connection.run_sync(WatchVoiceNote.__table__.create)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory.begin() as session:
@@ -49,7 +55,7 @@ async def test_same_card_converges_after_commit_lost_patch_and_restart():
         if request.url.path.endswith("/comments"):
             assert request.method == "GET"
             return httpx.Response(200, json=[])
-        assert request.url.path == "/repos/markmalina/mark/issues/42"
+        assert request.url.path == "/repos/markmalina/Diary/issues/42"
         if request.method == "PATCH":
             issue_body = json.loads(request.content)["body"]
             patch_versions.append(next(line for line in issue_body.splitlines()
@@ -73,7 +79,8 @@ async def test_same_card_converges_after_commit_lost_patch_and_restart():
                 transcription_state="processing", mark_publish_version=next_mark_publish_version(),
             ))
             await session.execute(update(WatchEarlyCard).values(
-                state="saved", issue_number=42, issue_url=ISSUE_URL,
+                state="saved", issue_number=42,
+                issue_url="https://github.com/markmalina/mark/issues/42",
             ))
         async with httpx.AsyncClient(transport=transport) as http:
             assert await publish_mark_update(
@@ -138,6 +145,7 @@ async def test_long_text_reconciles_uncertain_comment_without_duplicate(apply_lo
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(WatchEarlyCard.__table__.create)
+        await connection.run_sync(WatchWorkText.__table__.create)
         await connection.run_sync(WatchVoiceNote.__table__.create)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory.begin() as session:
@@ -160,7 +168,7 @@ async def test_long_text_reconciles_uncertain_comment_without_duplicate(apply_lo
 
     def respond(request):
         nonlocal body, attempted_posts, patches
-        root = "/repos/markmalina/mark/issues/42"
+        root = "/repos/markmalina/Diary/issues/42"
         if request.url.path == root + "/comments":
             if request.method == "GET":
                 return httpx.Response(200, json=list(reversed(comments)))
@@ -231,6 +239,7 @@ async def test_backfill_enrolls_only_the_exact_committed_sources(cohort_size):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(WatchEarlyCard.__table__.create)
+        await connection.run_sync(WatchWorkText.__table__.create)
         await connection.run_sync(WatchVoiceNote.__table__.create)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     ids = []
@@ -243,7 +252,7 @@ async def test_backfill_enrolls_only_the_exact_committed_sources(cohort_size):
             ids.append(event_id)
             session.add(WatchEarlyCard(**{
                 **values, "state": "saved", "issue_number": number,
-                "issue_url": f"https://github.com/markmalina/mark/issues/{number}",
+                "issue_url": f"https://github.com/markmalina/Diary/issues/{number}",
             }))
             session.add(WatchVoiceNote(
                 id=event_id, **SCOPE, file_id=source["id"], revision=source["rev"],
@@ -343,7 +352,7 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
                 if card_changes is not None:
                     card.update(
                         state="saved", issue_number=number,
-                        issue_url=f"https://github.com/markmalina/mark/issues/{number}",
+                        issue_url=f"https://github.com/markmalina/Diary/issues/{number}",
                         mark_published_version=4, mark_published_at=now,
                     )
                     session.add(WatchEarlyCard(**(card | card_changes)))

@@ -24,7 +24,12 @@ from app.infrastructure.watch_voice_github import (
     WatchVoiceError,
     transcript_parts,
 )
-from app.models.watch_voice import WatchEarlyCursor, WatchVoiceCursor, WatchVoiceNote
+from app.models.watch_voice import (
+    WatchEarlyCard,
+    WatchEarlyCursor,
+    WatchVoiceCursor,
+    WatchVoiceNote,
+)
 from app.worker import watch_voice as worker
 from app.worker.dropbox_calls import DropboxCallWorkerError
 from sqlalchemy import select, text
@@ -108,11 +113,11 @@ class World:
         if self.offline:
             raise httpx.ConnectError("offline", request=request)
         path = request.url.path
-        if path == "/repos/markmalina/mark" and request.method == "GET":
+        if path == "/repos/markmalina/Diary" and request.method == "GET":
             return httpx.Response(
                 200,
                 json={
-                    "full_name": "other/repo" if self.foreign_repo else "markmalina/mark",
+                    "full_name": "other/repo" if self.foreign_repo else "markmalina/Diary",
                     "private": not self.public_repo,
                     "archived": False,
                     "has_issues": True,
@@ -140,11 +145,11 @@ class World:
             return httpx.Response(
                 200, content=self.audio, headers={"content-type": "application/octet-stream"}
             )
-        if path == "/repos/markmalina/mark/issues" and request.method == "GET":
+        if path == "/repos/markmalina/Diary/issues" and request.method == "GET":
             return httpx.Response(200, json=self.issues)
         if path.endswith("/comments") and request.method == "GET":
             return httpx.Response(200, json=self.comments)
-        if request.method == "POST" and path.startswith("/repos/markmalina/mark/issues"):
+        if request.method == "POST" and path.startswith("/repos/markmalina/Diary/issues"):
             self.posts += 1
             if self.fail_post == "reject":
                 return httpx.Response(403, json={"message": "synthetic rejection"})
@@ -154,7 +159,7 @@ class World:
                 "body": payload["body"],
                 "created_at": "2026-10-05T15:05:00Z",
                 "user": {"login": "synthetic-writer"},
-                "html_url": "https://github.com/markmalina/mark/issues/101",
+                "html_url": "https://github.com/markmalina/Diary/issues/101",
             }
             if path.endswith("/comments"):
                 obj["html_url"] += "#issuecomment-" + str(len(self.comments) + 1)
@@ -330,7 +335,7 @@ def test_full_cycle_preserves_original_transcript_times_and_deduplicates(tmp_pat
             assert note.attempted_at >= note.text_saved_at
             assert note.transcription_stopped_at is None
             assert note.delivery_state == "delivered"
-            assert note.issue_url == "https://github.com/markmalina/mark/issues/101"
+            assert note.issue_url == "https://github.com/markmalina/Diary/issues/101"
             assert note.github_received_at.date().isoformat() == "2026-10-05"
             assert world.provider_calls == 1 and world.posts == 1
             assert world.transcript in world.issues[0]["body"]
@@ -505,7 +510,7 @@ def test_receipt_rejects_foreign_writer():
         client.receipt(
             {
                 "number": 1,
-                "html_url": "https://github.com/markmalina/mark/issues/1",
+                "html_url": "https://github.com/markmalina/Diary/issues/1",
                 "body": "test",
                 "user": {"login": "other"},
             },
@@ -644,7 +649,10 @@ def test_gate_original_receipt_and_foreign_scope_denial(tmp_path, monkeypatch):
                     project_ids={UNCLASSIFIED_PROJECT_ID},
                 )
             )
-            async with factory() as session:
+            async with factory.begin() as session:
+                await session.run_sync(
+                    lambda sync: WatchEarlyCard.__table__.create(sync.connection())
+                )
                 response = await mcp_audio_archive._watch_voice_tool_result(
                     request_id="test",
                     selector="watch-voice:" + row.id,

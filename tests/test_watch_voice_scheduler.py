@@ -32,7 +32,7 @@ def test_owner_preflight_and_uncertain_dispatch_fails_closed(case):
                 return httpx.Response(204)
             if request.url.path == "/user":
                 return httpx.Response(200, json={"id": 1 if case == "wrong_owner" else 23397294})
-            if request.url.path == "/repos/markmalina/mark":
+            if request.url.path == "/repos/markmalina/Diary":
                 return httpx.Response(
                     200,
                     json={
@@ -101,7 +101,7 @@ def test_same_slot_never_dispatches_twice():
                 return httpx.Response(204)
             if request.url.path == "/user":
                 return httpx.Response(200, json={"id": 23397294})
-            if request.url.path == "/repos/markmalina/mark":
+            if request.url.path == "/repos/markmalina/Diary":
                 return httpx.Response(
                     200,
                     json={
@@ -156,7 +156,7 @@ def test_postgres_prevents_overlapping_slots(tmp_path):
                     return httpx.Response(204)
                 if request.url.path == "/user":
                     return httpx.Response(200, json={"id": 23397294})
-                if request.url.path == "/repos/markmalina/mark":
+                if request.url.path == "/repos/markmalina/Diary":
                     return httpx.Response(
                         200,
                         json={

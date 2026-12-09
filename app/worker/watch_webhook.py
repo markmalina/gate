@@ -11,7 +11,11 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.infrastructure.watch_app_auth import WatchAppInstallation, issue_mark_token
+from app.infrastructure.watch_app_auth import (
+    AppAuthError,
+    WatchAppInstallation,
+    issue_mark_token,
+)
 from app.infrastructure.watch_app_inbox import AppInboxClient
 from app.infrastructure.watch_mark_updates import (
     enroll_mark_backfill,
@@ -104,9 +108,23 @@ async def publish_watch_pass(
         if not has_cards and not has_updates:
             return False
         async with asyncio.timeout(95):
-            token = await issue_mark_token(http, key, installation)
-            client = AppInboxClient(http, token, app_slug=installation.slug)
-            await client.preflight()
+            try:
+                token = await issue_mark_token(http, key, installation)
+                client = AppInboxClient(http, token, app_slug=installation.slug)
+                await client.preflight()
+            except (AppAuthError, WatchVoiceError) as exc:
+                async with factory.begin() as session:
+                    await session.execute(
+                        update(WatchEarlyCard)
+                        .where(
+                            WatchEarlyCard.workspace_key == pk[0],
+                            WatchEarlyCard.account_id == pk[1],
+                            WatchEarlyCard.state == "pending",
+                            WatchEarlyCard.last_error.is_distinct_from(str(exc)),
+                        )
+                        .values(last_error=str(exc))
+                    )
+                raise
             early_work = has_cards and (
                 await drain_saved(factory, client, scope, BATCH_SIZE, writer="app_webhook")
             )["considered"]
@@ -183,8 +201,16 @@ async def run_watch_mark_loop(
                     backfill_pending = False
                 if await publish_watch_pass(settings, factory, http, key, installation):
                     continue
-            except Exception:
-                logger.warning("Watch Mark writer pass deferred")
+            except (AppAuthError, WatchVoiceError) as exc:
+                logger.warning("Watch Mark writer pass deferred: %s", str(exc))
+                await asyncio.sleep(RECOVERY_SECONDS)
+                continue
+            except TimeoutError:
+                logger.warning("Watch Mark writer pass timed out")
+                await asyncio.sleep(RECOVERY_SECONDS)
+                continue
+            except Exception as exc:
+                logger.warning("Watch Mark writer pass deferred: %s", type(exc).__name__)
                 await asyncio.sleep(RECOVERY_SECONDS)
                 continue
             try:

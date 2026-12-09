@@ -4,12 +4,15 @@ import base64
 import hashlib
 import json
 import mimetypes
+import re
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.api.audio_processing_history import (
     audio_processing_history,
@@ -24,6 +27,8 @@ from app.api.mcp_results import (
 )
 from app.core.config import Settings
 from app.core.mcp_security import Principal
+from app.core.watch_diary import diary_issue_number, diary_issue_url
+from app.infrastructure.watch_voice_early_cards import watch_event_id
 from app.infrastructure.watch_voice_post_payment import protected_post_payment_receipt
 from app.infrastructure.watch_voice_recovery import protected_recovery_receipt
 from app.models.domain import (
@@ -57,27 +62,69 @@ async def _watch_voice_tool_result(
             message="Watch voice is outside the allowed owner scope",
         )
     prefix, ref = selector.split(":", 1)
+    workspace, account = settings.gate_workspace_id, settings.dropbox_call_account_id
+    note_id: str | None
     try:
-        note_id = None if ref == "latest" else str(UUID(ref))
+        if prefix == "watch-voice-source":
+            if re.fullmatch(r"id:[A-Za-z0-9_-]{1,252}:[a-f0-9]{1,255}", ref) is None:
+                raise ValueError
+            file_id, revision = ref.rsplit(":", 1)
+            note_id = watch_event_id(workspace, account, file_id, revision)
+            prefix = "watch-voice"
+        else:
+            note_id = None if ref == "latest" else str(UUID(ref))
     except ValueError:
         return _tool_error_result(
             request_id=request_id,
             code="invalid_arguments",
-            message="Exact watch voice UUID or latest is required",
+            message="Exact Watch event ID or Dropbox source ID and revision required",
         )
     query = select(WatchVoiceNote).where(
-        WatchVoiceNote.workspace_key == settings.gate_workspace_id,
-        WatchVoiceNote.account_id == settings.dropbox_call_account_id,
+        WatchVoiceNote.workspace_key == workspace,
+        WatchVoiceNote.account_id == account,
     )
+    if prefix != "watch-voice-file":
+        query = query.options(defer(WatchVoiceNote.data))
     if note_id is not None:
         query = query.where(WatchVoiceNote.id == note_id)
     row = await session.scalar(query.order_by(WatchVoiceNote.received_at.desc()).limit(1))
+    event_id = row.id if row is not None else note_id
+    card = await session.scalar(
+        select(WatchEarlyCard).where(
+            WatchEarlyCard.id == event_id,
+            WatchEarlyCard.workspace_key == workspace,
+            WatchEarlyCard.account_id == account,
+        )
+    ) if event_id is not None and prefix == "watch-voice" else None
+    if row is not None and card is not None and (
+        card.file_id != row.file_id or card.revision != row.revision
+    ):
+        card = None
     if note_id is not None and prefix == "watch-voice" and (
         row is None or row.transcription_state == "rejected"
     ):
         manual = await _watch_work_readback(request_id, session, settings, note_id, row)
         if manual is not None:
             return manual
+    if row is None and card is not None:
+        history = audio_processing_history(SimpleNamespace(received_at=card.detected_at))
+        receipt = {
+            "event_id": card.id,
+            "source_file_id": card.file_id,
+            "revision": card.revision,
+            "dropbox_modified_at": card.source_modified_at.isoformat(),
+            "issue_url": _canonical_diary_issue(card.issue_url),
+            "card_delivery": _watch_card_delivery(card),
+            "transcript": None,
+        }
+        return _jsonrpc_result(
+            request_id=request_id,
+            result={
+                "content": [{"type": "text", "text": json.dumps(receipt, ensure_ascii=False)}],
+                "structuredContent": _watch_context(card.id, "watch_voice_detected", history),
+                "isError": False,
+            },
+        )
     if row is None:
         return _tool_error_result(
             request_id=request_id,
@@ -101,16 +148,8 @@ async def _watch_voice_tool_result(
             media_type=row.media_type,
             filename_prefix="watch-voice",
         )
-    issue_url = row.issue_url
-    if issue_url is None:
-        issue_url = await session.scalar(
-            select(WatchEarlyCard.issue_url).where(
-                WatchEarlyCard.id == row.id,
-                WatchEarlyCard.workspace_key == row.workspace_key,
-                WatchEarlyCard.account_id == row.account_id,
-                WatchEarlyCard.state == "saved",
-            )
-        )
+    card_url = card.issue_url if card is not None and card.state == "saved" else None
+    issue_url = _canonical_diary_issue(row.issue_url or card_url)
     receipt = {
         "event_id": row.id,
         "source_file_id": row.file_id,
@@ -132,28 +171,10 @@ async def _watch_voice_tool_result(
         "model": row.model,
         "processing_history": context["processing_history"],
     }
-    if settings.gate_watch_mark_updates_enabled and row.mark_publish_version:
-        publication = (await session.execute(
-            select(
-                WatchEarlyCard.mark_published_version, WatchEarlyCard.mark_published_at,
-                WatchEarlyCard.mark_update_blocked, WatchEarlyCard.mark_update_error,
-            ).where(
-                WatchEarlyCard.id == row.id,
-                WatchEarlyCard.workspace_key == row.workspace_key,
-                WatchEarlyCard.account_id == row.account_id,
-                WatchEarlyCard.file_id == row.file_id,
-                WatchEarlyCard.revision == row.revision,
-            )
-        )).one_or_none()
-        if publication is not None:
-            verified_at = publication.mark_published_at
-            receipt["mark_publication"] = {
-                "requested_version": row.mark_publish_version,
-                "verified_version": publication.mark_published_version,
-                "verified_at": verified_at.isoformat() if verified_at else None,
-                "blocked": publication.mark_update_blocked,
-                "error": publication.mark_update_error,
-            }
+    if card is not None:
+        receipt["card_delivery"] = _watch_card_delivery(card)
+        if settings.gate_watch_mark_updates_enabled and row.mark_publish_version:
+            receipt["mark_publication"] = _watch_publication(card, row.mark_publish_version)
     if row.model == "gpt-4o-transcribe":
         receipt["recovery"] = await protected_recovery_receipt(session, row)
         receipt["post_payment"] = await protected_post_payment_receipt(session, row)
@@ -165,6 +186,37 @@ async def _watch_voice_tool_result(
             "isError": False,
         },
     )
+
+
+def _canonical_diary_issue(url: str | None) -> str | None:
+    number = diary_issue_number(url)
+    return diary_issue_url(number) if number is not None else None
+
+
+def _watch_card_delivery(card: WatchEarlyCard) -> JsonObject:
+    detected = card.detected_at.replace(tzinfo=card.detected_at.tzinfo or UTC)
+    return {
+        "state": card.state,
+        "detected_at": detected.isoformat(),
+        "pending_seconds": (
+            max(0, round((datetime.now(UTC) - detected).total_seconds()))
+            if card.state != "saved" else None
+        ),
+        "error": card.last_error,
+        "archive_queued": card.archive_input is not None,
+        "archive_error": (card.archive_input or {}).get("last_error"),
+        "archive_retry_at": card.archive_retry_at.isoformat() if card.archive_retry_at else None,
+    }
+
+
+def _watch_publication(card: WatchEarlyCard, version: int) -> JsonObject:
+    return {
+        "requested_version": version,
+        "verified_version": card.mark_published_version,
+        "verified_at": card.mark_published_at.isoformat() if card.mark_published_at else None,
+        "blocked": card.mark_update_blocked,
+        "error": card.mark_update_error,
+    }
 
 
 def _watch_context(event_id: str, state: str, history: JsonObject) -> JsonObject:
@@ -208,6 +260,14 @@ async def _watch_work_readback(
     if match is None:
         return None
     saved, card = match
+    if archive is not None and (
+        card.file_id != archive.file_id or card.revision != archive.revision
+    ):
+        return _tool_error_result(
+            request_id=request_id,
+            code="watch_voice_work_source_conflict",
+            message="Saved Watch Work source identity conflicts",
+        )
     if hashlib.sha256(saved.transcript.encode("utf-8")).hexdigest() != saved.transcript_sha256:
         return _tool_error_result(
             request_id=request_id, code="watch_voice_work_integrity_failed",
@@ -227,9 +287,13 @@ async def _watch_work_readback(
         "transcript": saved.transcript,
         "transcript_sha256": saved.transcript_sha256,
         "text_saved_at": history["text_saved_at"],
-        "issue_url": card.issue_url,
+        "issue_url": _canonical_diary_issue(card.issue_url),
+        "card_delivery": _watch_card_delivery(card),
         "processing_history": history,
     }
+    if settings.gate_watch_mark_updates_enabled:
+        version = (archive.mark_publish_version if archive else 0) + 1
+        receipt["mark_publication"] = _watch_publication(card, version)
     return _jsonrpc_result(
         request_id=request_id,
         result={

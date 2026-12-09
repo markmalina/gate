@@ -10,6 +10,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import case, select, update
@@ -17,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
+from app.core.watch_diary import diary_issue_number, diary_issue_url
 from app.infrastructure.watch_voice_github import MarkInboxClient, WatchVoiceError, marker
 from app.infrastructure.watch_voice_recovery import _utc
 from app.models.watch_voice import (
@@ -75,10 +77,20 @@ def metadata(entry: object) -> dict[str, Any] | None:
     return entry
 
 
+def watch_event_id(workspace: str, account: str, file_id: str, revision: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, repr((workspace, account, file_id, revision))))
+
+
 def card_values(settings: Settings, item: dict[str, Any], detected: datetime) -> dict[str, Any]:
     source = (settings.gate_workspace_id, settings.dropbox_call_account_id, item["id"], item["rev"])
-    event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, repr(source)))
+    event_id = watch_event_id(*source)
     modified = timestamp(item["server_modified"])
+    path = item.get("path_display")
+    original = (
+        f"[Открыть оригинал в Dropbox](https://www.dropbox.com/preview{quote(path)})."
+        if isinstance(path, str) and path.startswith("/")
+        else f"Оригинал в защищённом Gate: `watch-voice-file:{event_id}`."
+    )
     body = (
         f"{marker(event_id, 0)}\n\nАвтор: Марк Малиновский. Доставщик: Gate.\n"
         "Канал: Galaxy Watch → Samsung Звукозапись → Dropbox Voice.\n"
@@ -87,7 +99,8 @@ def card_values(settings: Settings, item: dict[str, Any], detected: datetime) ->
         f"Dropbox source: `{item['id']}`, revision `{item['rev']}`.\n"
         f"Изменён в Dropbox: {modified.isoformat()}.\n"
         f"Обнаружен Gate: {detected.isoformat()}.\n"
-        "Оригинал остаётся в приватном Dropbox. Публичная ссылка не создаётся.\n"
+        f"{original}\n"
+        f"Ожидание расшифровки с {detected.isoformat()}.\n"
         "Получение записи и выполнение поручений — отдельные состояния.\n"
     )
     return {
@@ -390,13 +403,10 @@ async def publish_saved(
                 and legacy.delivery_state == "pending"
                 and legacy.issue_url is None
             ):
-                match = re.fullmatch(
-                    r"https://github\.com/markmalina/mark/issues/([1-9][0-9]{0,9})",
-                    legacy.issue_url or "",
-                )
-                if legacy.delivery_state == "delivered" and match:
-                    card.issue_number = int(match.group(1))
-                    card.issue_url = legacy.issue_url
+                number = diary_issue_number(legacy.issue_url)
+                if legacy.delivery_state == "delivered" and number is not None:
+                    card.issue_number = number
+                    card.issue_url = diary_issue_url(number)
                     card.state = "saved"
                     await session.commit()
                     return result("processed", considered=1, reconciled=1)

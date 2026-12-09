@@ -63,7 +63,7 @@ def test_replay_and_lost_ack_reconcile_without_second_post(monkeypatch):
             async def reconcile(self, *, part, issue_number, body):
                 assert body == self.body
                 return GithubReceipt(
-                    42, "https://github.com/markmalina/mark/issues/42", datetime.now(UTC)
+                    42, "https://github.com/markmalina/Diary/issues/42", datetime.now(UTC)
                 )
 
         client = Client()
@@ -184,7 +184,7 @@ def test_postgres_concurrent_workers_do_not_create_two_cards(tmp_path, monkeypat
                     entered.set()
                     await release.wait()
                     return GithubReceipt(
-                        42, "https://github.com/markmalina/mark/issues/42", datetime.now(UTC)
+                        42, "https://github.com/markmalina/Diary/issues/42", datetime.now(UTC)
                     )
 
                 async def reconcile(self, *, part, issue_number, body):
@@ -261,7 +261,7 @@ def test_bad_metadata_does_not_block_valid_new_recording(monkeypatch):
         class Client:
             async def post(self, **kwargs):
                 return GithubReceipt(
-                    42, "https://github.com/markmalina/mark/issues/42", datetime.now(UTC)
+                    42, "https://github.com/markmalina/Diary/issues/42", datetime.now(UTC)
                 )
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
@@ -362,13 +362,13 @@ def test_pending_card_is_delivered_without_dropbox(monkeypatch, state):
             async def post(self, **kwargs):
                 assert state == "pending"
                 return GithubReceipt(
-                    42, "https://github.com/markmalina/mark/issues/42", datetime.now(UTC)
+                    42, "https://github.com/markmalina/Diary/issues/42", datetime.now(UTC)
                 )
 
             async def reconcile(self, **kwargs):
                 assert state == "unknown"
                 return GithubReceipt(
-                    42, "https://github.com/markmalina/mark/issues/42", datetime.now(UTC)
+                    42, "https://github.com/markmalina/Diary/issues/42", datetime.now(UTC)
                 )
 
         async with httpx.AsyncClient(trust_env=False) as http:
@@ -467,7 +467,7 @@ def test_unknown_reconciliation_failure_does_not_block_new_discovery(monkeypatch
 
             async def post(self, **kwargs):
                 return GithubReceipt(
-                    42, "https://github.com/markmalina/mark/issues/42", datetime.now(UTC)
+                    42, "https://github.com/markmalina/Diary/issues/42", datetime.now(UTC)
                 )
 
         def handler(request):
@@ -534,7 +534,7 @@ def test_batch_publishes_up_to_five_and_preserves_remaining_queue(monkeypatch):
                 self.posts += 1
                 return GithubReceipt(
                     self.posts,
-                    f"https://github.com/markmalina/mark/issues/{self.posts}",
+                    f"https://github.com/markmalina/Diary/issues/{self.posts}",
                     datetime.now(UTC),
                 )
 
@@ -602,7 +602,7 @@ def test_batch_drains_saved_queue_when_dropbox_is_unavailable(monkeypatch):
                 self.posts += 1
                 return GithubReceipt(
                     self.posts,
-                    f"https://github.com/markmalina/mark/issues/{self.posts}",
+                    f"https://github.com/markmalina/Diary/issues/{self.posts}",
                     datetime.now(UTC),
                 )
 
@@ -708,7 +708,7 @@ def test_early_card_respects_existing_legacy_binding(tmp_path, legacy_state):
                         dropbox_modified_at=now,
                         received_at=now,
                         delivery_state=legacy_state,
-                        issue_url="https://github.com/markmalina/mark/issues/42",
+                        issue_url="https://github.com/markmalina/Diary/issues/42",
                     )
                 )
                 await session.commit()
