@@ -517,6 +517,14 @@ def _kind(row: Any) -> MessageKind:
     return "media"
 
 
+def message_is_protected(dialog: ResolvedHistory, row: Any) -> bool:
+    return bool(
+        dialog.restricted or getattr(row, "noforwards", False)
+        or getattr(row, "ttl_period", None)
+        or getattr(getattr(row, "media", None), "ttl_seconds", None)
+    )
+
+
 def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem | None:
     from telethon import utils
     from telethon.tl import types
@@ -532,11 +540,7 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
     author: Author = "ru" if owned_saved else _author(dialog, row)
     kind = _kind(row)
     sender_id = _sender_id(dialog, row, author)
-    restricted = bool(
-        dialog.restricted or getattr(row, "noforwards", False)
-        or getattr(row, "ttl_period", None)
-        or getattr(getattr(row, "media", None), "ttl_seconds", None)
-    )
+    restricted = message_is_protected(dialog, row)
     forwarded = getattr(row, "fwd_from", None)
     saved_peer = getattr(row, "saved_peer_id", None)
     share = (

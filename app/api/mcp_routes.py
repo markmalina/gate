@@ -43,6 +43,7 @@ from app.api.mcp_results import jsonrpc_result as _jsonrpc_result
 from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
+from app.api.ru_group_attachment import download_group_attachment
 from app.api.personal_event_mcp import EVENT_METHODS, event_mcp_call, events_available
 from app.api.personal_product_mcp import (
     OWNER_MEDIA_UI_LEGACY_URIS,
@@ -66,6 +67,11 @@ from app.personal_telegram.by_contract import BY_INPUTS
 from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
 from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS
+from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_PATH,
+    ATTACHMENT_REF_HEADER,
+    ATTACHMENT_TOOL,
+)
 from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
 from app.personal_telegram.ru_text_contract import TEXT_INPUTS
 from app.personal_telegram.group_contract import GROUP_INPUTS
@@ -255,6 +261,18 @@ async def mcp_saved_media_download(
     )
 
 
+@router.get(ATTACHMENT_PATH, include_in_schema=False)
+async def mcp_group_attachment_download(
+    request: Request,
+    settings: Settings = settings_dependency,
+) -> Response:
+    return await download_group_attachment(
+        settings, reference=request.headers.get(ATTACHMENT_REF_HEADER),
+        authorization=request.headers.get("Authorization"),
+        byte_range=request.headers.get("Range"), if_match=request.headers.get("If-Match"),
+    )
+
+
 @router.post("/mcp")
 async def mcp_endpoint(
     payload: Annotated[JsonObject, Depends(_read_mcp_request)],
@@ -346,7 +364,7 @@ async def mcp_endpoint(
         if isinstance(tool_name, str) and (
             tool_name in RX_INPUTS or tool_name in BY_INPUTS or tool_name in GROUP_INPUTS
             or tool_name in OWNER_MEDIA_INPUTS
-            or tool_name in {DIALOGS_TOOL, HISTORY_TOOL, INBOX_TOOL}
+            or tool_name in {DIALOGS_TOOL, HISTORY_TOOL, INBOX_TOOL, ATTACHMENT_TOOL}
             or tool_name in TEXT_INPUTS
             or tool_name in GROUP_DIRECTORY_INPUTS or tool_name in CHANNEL_INPUTS
         ):
