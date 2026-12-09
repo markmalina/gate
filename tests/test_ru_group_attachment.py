@@ -11,7 +11,8 @@ from typing import Any
 import httpx
 import pytest
 from app.api import ru_group_attachment as group_api
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
+from app.main import create_app
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.group_attachment_transfer import (
@@ -230,6 +231,52 @@ class DropAfter(httpx.AsyncByteStream):
 
     async def aclose(self):
         await self.stream.aclose()
+
+
+@pytest.mark.anyio
+async def test_production_app_mounts_owner_download_route(monkeypatch):
+    settings = Settings(
+        GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
+        MCP_PUBLIC_RESOURCE_URL="https://gate-production-bab1.up.railway.app/mcp",
+        GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("q" * 43),
+    )
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    telegram = TelegramGroup()
+    original = await _read(
+        telegram, GroupAttachmentQuery(message_link=f"https://t.me/demo_group/{_MESSAGE_ID}"),
+    )
+
+    async def authorize(**request):
+        if request["authorization"] is None:
+            from app.core.mcp_oauth import McpOAuthError
+
+            raise McpOAuthError(error="invalid_token", description="Bearer token required")
+        return SimpleNamespace(access_scope=SimpleNamespace(
+            workspace_id="mark-personal", account_ids=[TELEGRAM_MARK_RU_ACCOUNT_ID],
+        ))
+
+    async def bridge(_client, _settings, _authority, _path, _tool, query):
+        out = await _read(telegram, query)
+        return httpx.Response(200, json=out.model_dump(exclude_none=True))
+
+    monkeypatch.setattr(group_api, "authenticate_mcp_oauth", authorize)
+    monkeypatch.setattr(group_api, "_dialog_bridge_response", bridge)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://gate.example.test",
+    ) as client:
+        anonymous = await client.get(ATTACHMENT_PATH)
+        assert anonymous.status_code == 401
+        assert anonymous.headers["WWW-Authenticate"] == "Bearer"
+        result = await client.get(ATTACHMENT_PATH, headers={
+            "Authorization": "Bearer test",
+            ATTACHMENT_REF_HEADER: original.attachment_ref,
+            "Range": f"bytes={101 * MEDIA_BLOCK}-",
+            "If-Match": f'"{original.version}"',
+        })
+        assert result.status_code == 206
+        assert result.content == _file_block(101, 17)
+        assert result.headers["Content-Length"] == "17"
 
 
 @pytest.mark.anyio
