@@ -11,6 +11,8 @@ from typing import Any
 import httpx
 import pytest
 from app.api import ru_group_attachment as group_api
+from app.api.deps import get_db_session
+from app.api.routes import get_telegram_client
 from app.core.config import Settings, get_settings
 from app.main import create_app
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
@@ -21,6 +23,8 @@ from app.personal_telegram.group_attachment_transfer import (
     download_attachment,
 )
 from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_PART_BYTES,
+    ATTACHMENT_PART_TOOL,
     ATTACHMENT_PATH,
     ATTACHMENT_REF_HEADER,
     GroupAttachment,
@@ -238,10 +242,14 @@ async def test_production_app_mounts_owner_download_route(monkeypatch):
     settings = Settings(
         GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
         MCP_PUBLIC_RESOURCE_URL="https://gate-production-bab1.up.railway.app/mcp",
+        MCP_AUTHORIZATION_SERVER="https://auth.example.test/",
+        MCP_OAUTH_JWKS_URL="https://auth.example.test/.well-known/jwks.json",
         GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("q" * 43),
     )
     app = create_app()
     app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_db_session] = lambda: None
+    app.dependency_overrides[get_telegram_client] = lambda: None
     telegram = TelegramGroup()
     original = await _read(
         telegram, GroupAttachmentQuery(message_link=f"https://t.me/demo_group/{_MESSAGE_ID}"),
@@ -277,6 +285,28 @@ async def test_production_app_mounts_owner_download_route(monkeypatch):
         assert result.status_code == 206
         assert result.content == _file_block(101, 17)
         assert result.headers["Content-Length"] == "17"
+
+        async def read_part(offset, *, authenticated=True):
+            answer = await client.post("/mcp", headers=(
+                {"Authorization": "Bearer test"} if authenticated else {}
+            ), json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": ATTACHMENT_PART_TOOL, "arguments": {
+                    "attachment_ref": original.attachment_ref, "offset": offset,
+                }},
+            })
+            assert answer.status_code == 200
+            return answer.json()["result"]
+
+        assert (await read_part(0, authenticated=False))["isError"]
+        part = (await read_part(ATTACHMENT_PART_BYTES))["structuredContent"]
+        assert part["size"] == _SIZE
+        assert part["version"] == original.version
+        assert part["offset"] == ATTACHMENT_PART_BYTES
+        assert base64.b64decode(part["data"]) == _file_block(0, ATTACHMENT_PART_BYTES)
+        tail = (await read_part(101 * MEDIA_BLOCK))["structuredContent"]
+        assert base64.b64decode(tail["data"]) == _file_block(101, 17)
+        assert (await read_part(1))["structuredContent"]["error"] == "invalid_arguments"
 
 
 @pytest.mark.anyio

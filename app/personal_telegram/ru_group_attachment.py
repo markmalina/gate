@@ -27,10 +27,12 @@ from app.personal_telegram.rx_telegram import _file
 from app.personal_telegram.saved_messages_history import MEDIA_BLOCK, media_chunk_size
 
 ATTACHMENT_TOOL = "gate_personal_ru_group_attachment"
+ATTACHMENT_PART_TOOL = "gate_personal_ru_group_attachment_part"
 ATTACHMENT_READ = "gate_personal_ru_group_attachment_read"
 ATTACHMENT_PATH = "/mcp/personal/ru-group-attachment"
 ATTACHMENT_REF_HEADER: Final = "X-Gate-Attachment-Ref"
 MAX_ATTACHMENT_SIZE = 4 * 1024**3
+ATTACHMENT_PART_BYTES = 128 * 1024
 _MAX_MESSAGE_ID = 2**31 - 1
 _GROUP_KINDS = {"group", "supergroup"}
 _REF_PURPOSE = "ru-group-attachment-v1"
@@ -61,6 +63,19 @@ class GroupAttachmentQuery(RxInput):
 class GroupAttachmentRead(RxInput):
     attachment_ref: str = Field(min_length=1, max_length=3200, pattern=r"^[A-Za-z0-9_=-]+$")
     offset: int | None = Field(default=None, strict=True, ge=0, lt=MAX_ATTACHMENT_SIZE)
+
+
+class GroupAttachmentPart(GroupAttachmentRead):
+    offset: int = Field(
+        default=0, strict=True, ge=0, lt=MAX_ATTACHMENT_SIZE, multiple_of=ATTACHMENT_PART_BYTES,
+    )
+
+
+class GroupAttachmentPartData(RxInput):
+    offset: int = Field(strict=True, ge=0, lt=MAX_ATTACHMENT_SIZE)
+    size: int = Field(strict=True, ge=1, le=MAX_ATTACHMENT_SIZE)
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    data: str = Field(min_length=4, max_length=4 * ((ATTACHMENT_PART_BYTES + 2) // 3))
 
 
 class GroupAttachment(RxInput):
