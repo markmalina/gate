@@ -83,6 +83,9 @@ from app.personal_telegram.ru_history import (
     McpHistoryPage,
 )
 from app.personal_telegram.ru_text_contract import (
+    DOCUMENT_EXECUTE,
+    DOCUMENT_PREPARE,
+    DOCUMENT_RESULT,
     FORWARD_PREPARE,
     TEXT_EXECUTE,
     TEXT_INPUTS,
@@ -180,6 +183,7 @@ PRODUCT_READ_TOOLS: dict[
 ] = {**READ_INPUTS, **HISTORY_INPUTS}
 DIALOG_EXECUTE_RESULTS = {
     TEXT_EXECUTE: TEXT_RESULT,
+    DOCUMENT_EXECUTE: DOCUMENT_RESULT,
     RX_EXECUTE: RX_RESULT,
     BY_EXECUTE: BY_RESULT,
     GROUP_EXECUTE: GROUP_RESULT,
@@ -199,6 +203,7 @@ PRE_DISPATCH_ERRORS = frozenset({
     "rx_work_file_name_invalid", "ru_text_rate_limited", "rx_rate_limited",
     "rx_acceptance_expired", "rx_acceptance_limit", "ru_text_reconciliation_required",
     "rx_delivery_reconciliation_required",
+    "ru_document_files_changed",
 })
 EXECUTE_RECEIPT_GUIDANCE = (
     " Keep operation_id from prepare. If the outcome is uncertain, report «Исход уточняется» "
@@ -456,7 +461,10 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         })
         tools.extend(channel_tools())
     if settings.gate_personal_ru_text_enabled:
-        tools.extend(owner_text_tools(TEXT_INPUTS, {
+        ru_tools = owner_text_tools({
+            name: TEXT_INPUTS[name]
+            for name in (TEXT_PREPARE, FORWARD_PREPARE, TEXT_EXECUTE, TEXT_RESULT)
+        }, {
             TEXT_PREPARE: (
                 "Prepare plain text from personal Telegram RU to one explicitly selected dialog. "
                 "Use its peer_ref and the exact message_ref for replies. Reuse the request_key "
@@ -478,7 +486,36 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "Read the durable RU text, reply or forward receipt without sending anything. "
                 "For unknown delivery, reconcile only by previously recorded Telegram IDs."
             ),
-        }, prepare={TEXT_PREPARE, FORWARD_PREPARE}, execute=TEXT_EXECUTE))
+        }, prepare={TEXT_PREPARE, FORWARD_PREPARE}, execute=TEXT_EXECUTE)
+        document_tools = owner_text_tools(
+            {
+                name: TEXT_INPUTS[name]
+                for name in (DOCUMENT_PREPARE, DOCUMENT_EXECUTE, DOCUMENT_RESULT)
+            },
+            {
+                DOCUMENT_PREPARE: (
+                    "Prepare 1–10 attached Work files as separate documents in the exact bot "
+                    "dialog selected by peer_ref from the personal RU catalog. Use an optional "
+                    "caption per file (empty string for no caption). Show account, bot, original "
+                    "names, sizes and captions. Obtain explicit owner approval before execute."
+                ),
+                DOCUMENT_EXECUTE: (
+                    "Send the approved RU document batch using the same ordered Work files. "
+                    "Use the same approval for a reported retryable rejection. Already delivered "
+                    "items are skipped. Do not retry an uncertain item."
+                ),
+                DOCUMENT_RESULT: (
+                    "Read per-document Telegram delivery. Reconcile uncertain delivery from "
+                    "the selected chat. Set check_bot_replies to also read recent bot responses. "
+                    "An unlinked response does not confirm processing of any particular file."
+                ),
+            },
+            prepare=DOCUMENT_PREPARE, execute=DOCUMENT_EXECUTE,
+        )
+        for tool in document_tools:
+            if tool["name"] in {DOCUMENT_PREPARE, DOCUMENT_EXECUTE}:
+                work_file_tool(tool)
+        tools.extend(ru_tools + document_tools)
     if settings.gate_personal_owner_media_tools_enabled:
         tools.extend(owner_media_tools())
     return tools
@@ -549,6 +586,13 @@ def owner_text_tools[T: RxInput](
     ]
 
 
+def work_file_tool(tool: dict[str, Any]) -> None:
+    tool["_meta"] = {"openai/fileParams": ["files"]}
+    fields = tool["inputSchema"]["$defs"]["WorkFile"]["properties"]
+    for field in ("file_name", "mime_type"):
+        fields[field] = {"type": "string"}
+
+
 def rx_tools() -> list[dict[str, Any]]:
     descriptions = {
         RX_HISTORY: (
@@ -616,10 +660,7 @@ def owner_media_tools() -> list[dict[str, Any]]:
     for tool in tools:
         name = tool["name"]
         if name in {OWNER_MEDIA_PREPARE, OWNER_MEDIA_EXECUTE}:
-            tool["_meta"] = {"openai/fileParams": ["files"]}
-            fields = tool["inputSchema"]["$defs"]["WorkFile"]["properties"]
-            for field in ("file_name", "mime_type"):
-                fields[field] = {"type": "string"}
+            work_file_tool(tool)
         if name == OWNER_MEDIA_OPEN:
             tool["_meta"] = {"ui": {"resourceUri": OWNER_MEDIA_UI_URI}}
         if name == OWNER_MEDIA_CHUNK:
@@ -1445,9 +1486,10 @@ async def dialog_product_call(
                 message="Личная сессия Telegram RU требует восстановления. "
                         "Повторите после восстановления сессии.",
             )
-        if (interactive_read or name in {TEXT_PREPARE, FORWARD_PREPARE}) and code in {
-            "session_owner_unavailable", "telegram_connection_unavailable",
-        }:
+        if (
+            (interactive_read or name in {TEXT_PREPARE, FORWARD_PREPARE, DOCUMENT_PREPARE})
+            and code in {"session_owner_unavailable", "telegram_connection_unavailable"}
+        ):
             return _failure(
                 request_id, code,
                 message="Рабочая сессия Telegram RU занята или временно недоступна. "
@@ -1455,7 +1497,7 @@ async def dialog_product_call(
             )
         host = payload.get("work_file_host")
         if (
-            name in {RX_PREPARE, OWNER_MEDIA_PREPARE}
+            name in {RX_PREPARE, OWNER_MEDIA_PREPARE, DOCUMENT_PREPARE}
             and code in {"rx_work_file_host_unconfigured", "rx_untrusted_work_file"}
             and isinstance(host, str)
             and valid_work_file_host(host)
@@ -1491,6 +1533,20 @@ async def dialog_product_call(
                     return _dialog_outcome_pending(request_id, result_tool, query)
                 return _failure(request_id, "ru_forward_receipt_invalid")
             receipt_summary = f"Пересылка RU. Подтверждено {len(delivered)} из {len(items)}."
+    if receipt and payload.get("action") == "documents":
+        delivered = payload.get("telegram_message_ids")
+        items = payload.get("items")
+        if (
+            not isinstance(delivered, list) or not isinstance(items, list) or not items
+            or (payload["state"] == "succeeded" and len(delivered) != len(items))
+        ):
+            if result_tool:
+                return _dialog_outcome_pending(request_id, result_tool, query)
+            return _failure(request_id, "ru_document_receipt_invalid")
+        if payload["state"] == "prepared":
+            receipt_summary = "Черновик отправки документов из Telegram RU готов."
+        else:
+            receipt_summary = f"Документы RU. Telegram подтвердил {len(delivered)} из {len(items)}."
     if pending:
         receipt_summary += " Исход уточняется. Повторная отправка остановлена."
     result = tool_result(payload, receipt_summary, request_id)

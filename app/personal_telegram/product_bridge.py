@@ -78,6 +78,8 @@ from app.personal_telegram.owner_media_contract import (
     OwnerMediaTarget,
 )
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
+from app.personal_telegram.ru_document_bridge import RuDocumentBridge
+from app.personal_telegram.ru_document_journal import RuDocumentJournal
 from app.personal_telegram.ru_event_store import EVENT_BRIDGE_PATH, EventStore
 from app.personal_telegram.ru_events import RuEvents
 from app.personal_telegram.ru_group_attachment import (
@@ -101,6 +103,9 @@ from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
     TEXT_INPUTS,
     TEXT_PATH,
+    DocumentExecute,
+    DocumentPrepare,
+    DocumentResult,
     ForwardPrepare,
     TextExecute,
     TextPrepare,
@@ -861,7 +866,7 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                     response.headers[HISTORY_STOP_HEADER] = page_history.coverage
                     result["coverage"] = "complete"
                 return result
-            if isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult)):
+            if request.url.path == TEXT_PATH:
                 def tokens_for(purpose: str) -> RxTokens:
                     return RxTokens(
                         base64.urlsafe_b64decode(config.key(purpose)),
@@ -875,13 +880,20 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                         action, by_id=config.by_peer_id, group_id=config.group_peer_id,
                     )
 
-                text_journal = RuTextJournal(
-                    journal.store, tokens_for("ru-text-approval"),
-                    config.key("ru-text-random"), namespace,
-                )
+                approval = tokens_for("ru-text-approval")
+                refs = tokens_for("dialog-catalog")
+                random_key = config.key("ru-text-random")
                 try:
+                    if isinstance(query, (DocumentPrepare, DocumentExecute, DocumentResult)):
+                        return await RuDocumentBridge(
+                            RuDocumentJournal(journal.store, approval, random_key, namespace),
+                            refs, with_text, rx_id=config.rx_bot_id,
+                            file_hosts=config.rx_file_hosts,
+                        ).call(query)
+                    assert isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult))
                     return await RuTextBridge(
-                        text_journal, tokens_for("dialog-catalog"), with_text,
+                        RuTextJournal(journal.store, approval, random_key, namespace),
+                        refs, with_text,
                         rx_id=config.rx_bot_id,
                     ).call(query)
                 except FloodWaitError as exc:
