@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from urllib.parse import quote
 
 import httpx
-from fastapi import HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.api.personal_product_mcp import (
@@ -16,11 +16,13 @@ from app.api.personal_product_mcp import (
     _media_range,
     product_available,
 )
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_PATH,
     ATTACHMENT_READ,
+    ATTACHMENT_REF_HEADER,
     GroupAttachment,
     GroupAttachmentRead,
     GroupAttachmentReadback,
@@ -28,6 +30,21 @@ from app.personal_telegram.ru_group_attachment import (
 )
 from app.personal_telegram.ru_history import HISTORY_PATH
 from app.personal_telegram.saved_messages_history import MEDIA_BLOCK
+
+router = APIRouter()
+settings_dependency = Depends(get_settings)
+
+
+@router.get(ATTACHMENT_PATH, include_in_schema=False)
+async def mcp_group_attachment_download(
+    request: Request,
+    settings: Settings = settings_dependency,
+) -> Response:
+    return await download_group_attachment(
+        settings, reference=request.headers.get(ATTACHMENT_REF_HEADER),
+        authorization=request.headers.get("Authorization"),
+        byte_range=request.headers.get("Range"), if_match=request.headers.get("If-Match"),
+    )
 
 
 async def _group_attachment_read(
