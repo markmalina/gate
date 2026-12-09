@@ -170,7 +170,17 @@ async def read_group_attachment(
     client: Any, query: GroupAttachmentQuery | GroupAttachmentRead, tokens: RxTokens, *,
     owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None,
 ) -> GroupAttachmentReadback:
-    from telethon.errors import RPCError
+    from telethon.errors import (
+        ChatForwardsRestrictedError,
+        FileIdInvalidError,
+        FileReferenceExpiredError,
+        FilerefUpgradeNeededError,
+        LocationInvalidError,
+        MessageIdInvalidError,
+        RPCError,
+        UsernameInvalidError,
+        UsernameNotOccupiedError,
+    )
 
     ref: dict[str, Any] | None = None
     try:
@@ -242,15 +252,17 @@ async def read_group_attachment(
         if str(exc) == "history_message_not_found":
             raise CommandRuntimeError(_UNAVAILABLE) from None
         raise
+    except (UsernameInvalidError, UsernameNotOccupiedError):
+        raise CommandRuntimeError(_ACCESS_DENIED) from None
+    except ChatForwardsRestrictedError:
+        raise CommandRuntimeError(_PROTECTED) from None
+    except (FileIdInvalidError, LocationInvalidError, MessageIdInvalidError):
+        raise CommandRuntimeError(_UNAVAILABLE) from None
+    except (FileReferenceExpiredError, FilerefUpgradeNeededError):
+        raise CommandRuntimeError(_INTERRUPTED) from None
     except RPCError as exc:
-        if _is_access_error(exc) or exc.message in {"USERNAME_INVALID", "USERNAME_NOT_OCCUPIED"}:
+        if _is_access_error(exc):
             raise CommandRuntimeError(_ACCESS_DENIED) from None
-        if exc.message == "CHAT_FORWARDS_RESTRICTED":
-            raise CommandRuntimeError(_PROTECTED) from None
-        if exc.message in {"FILE_ID_INVALID", "LOCATION_INVALID", "MSG_ID_INVALID"}:
-            raise CommandRuntimeError(_UNAVAILABLE) from None
-        if exc.message in {"FILE_REFERENCE_EXPIRED", "FILEREF_UPGRADE_NEEDED"}:
-            raise CommandRuntimeError(_INTERRUPTED) from None
         raise
 
 

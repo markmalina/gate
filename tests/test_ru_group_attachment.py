@@ -33,6 +33,11 @@ from app.personal_telegram.saved_messages_history import MEDIA_BLOCK
 from fastapi import HTTPException
 from pydantic import SecretStr, ValidationError
 from telethon import utils
+from telethon.errors import (
+    ChatForwardsRestrictedError,
+    FileIdInvalidError,
+    FileReferenceExpiredError,
+)
 from telethon.tl import functions, types
 
 _GROUP = 86753
@@ -173,6 +178,26 @@ async def test_exact_document_requires_current_group_and_message_access():
     with pytest.raises(CommandRuntimeError, match="group_attachment_unavailable"):
         await _read(telegram, block)
     assert telegram.downloads == telegram.closed == [101 * MEDIA_BLOCK]
+
+
+@pytest.mark.anyio
+async def test_telegram_rpc_errors_distinguish_protection_file_and_interruption(monkeypatch):
+    telegram = TelegramGroup()
+    original = await _read(
+        telegram, GroupAttachmentQuery(message_link=f"https://t.me/demo_group/{_MESSAGE_ID}"),
+    )
+    block = GroupAttachmentRead(attachment_ref=original.attachment_ref, offset=0)
+    for provider_error, expected_error in (
+        (ChatForwardsRestrictedError, "group_attachment_protected"),
+        (FileIdInvalidError, "group_attachment_unavailable"),
+        (FileReferenceExpiredError, "group_attachment_interrupted"),
+    ):
+        def fail(*args, error=provider_error, **kwargs):
+            raise error(None)
+
+        monkeypatch.setattr(telegram, "iter_download", fail)
+        with pytest.raises(CommandRuntimeError, match=expected_error):
+            await _read(telegram, block)
 
 
 @pytest.mark.parametrize("link", [
