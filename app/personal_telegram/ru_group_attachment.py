@@ -7,18 +7,19 @@ import re
 import unicodedata
 from hashlib import sha256
 from typing import Any, Final, Literal
-from urllib.parse import parse_qs, urlsplit
 
 from pydantic import Field, model_validator
 
 from app.personal_telegram.command_scope import CommandRuntimeError
-from app.personal_telegram.dialog_catalog import CatalogEntry
 from app.personal_telegram.ru_history import (
     HistoryTarget,
     _is_access_error,
     exact_message,
-    message_is_protected,
+    message_protection_reason,
+    parse_group_message_link,
+    resolve_group_target,
     resolve_history_target,
+    target_from_message_ref,
     target_from_peer_ref,
 )
 from app.personal_telegram.rx_contract import RxInput
@@ -40,20 +41,35 @@ _UNAVAILABLE = "group_attachment_unavailable"
 _ACCESS_DENIED = "group_attachment_access_denied"
 _INTERRUPTED = "group_attachment_interrupted"
 _PROTECTED = "group_attachment_protected"
+ATTACHMENT_PROTECTION_MESSAGES = {
+    _PROTECTED: "Telegram запретил выдачу оригинала вложения.",
+    f"{_PROTECTED}_chat": "Telegram ограничил скачивание в этом чате.",
+    f"{_PROTECTED}_message": "Telegram защитил это сообщение от скачивания.",
+    f"{_PROTECTED}_chat_and_message": "Telegram включил защиту чата и отдельного сообщения.",
+    f"{_PROTECTED}_temporary": "Telegram пометил сообщение или вложение как временное.",
+}
+ATTACHMENT_FAILURE_MESSAGES = {
+    **ATTACHMENT_PROTECTION_MESSAGES,
+    _ACCESS_DENIED: "У аккаунта Telegram RU нет доступа к сообщению или группе.",
+    "group_attachment_message_not_found": "Telegram не вернул выбранное сообщение.",
+    _UNAVAILABLE: "Gate не подтвердил наличие доступного оригинала вложения.",
+    "group_attachment_select_dialog": "Выберите диалог в каталоге Telegram RU.",
+}
 
 
 class GroupAttachmentQuery(RxInput):
     message_link: str | None = Field(default=None, min_length=1, max_length=512)
+    message_ref: str | None = Field(default=None, min_length=1, max_length=3200)
     peer_ref: str | None = Field(default=None, min_length=1, max_length=1600)
     peer_id: int | None = Field(default=None, strict=True, gt=-(2**63), lt=0)
     message_id: int | None = Field(default=None, strict=True, ge=1, le=_MAX_MESSAGE_ID)
 
     @model_validator(mode="after")
     def select_exact_message(self) -> GroupAttachmentQuery:
-        selectors = (self.message_link, self.peer_ref, self.peer_id)
+        selectors = (self.message_link, self.message_ref, self.peer_ref, self.peer_id)
         if sum(value is not None for value in selectors) != 1:
             raise ValueError("Select one Telegram link or dialog")
-        if (self.message_link is None) != (self.message_id is not None):
+        if (self.peer_ref is not None or self.peer_id is not None) != (self.message_id is not None):
             raise ValueError("Pass a message ID only together with a dialog")
         if self.message_link is not None:
             parse_group_message_link(self.message_link)
@@ -98,37 +114,6 @@ class GroupAttachmentReadback(GroupAttachment):
     data: str | None = Field(default=None, max_length=4 * ((MEDIA_BLOCK + 2) // 3))
 
 
-def parse_group_message_link(link: str) -> tuple[int | str, int]:
-    url = urlsplit(link)
-    if (
-        url.scheme != "https" or url.netloc not in {"t.me", "telegram.me"}
-        or url.fragment or not re.fullmatch(r"[!-~]+", link)
-    ):
-        raise ValueError("Expected a Telegram message link")
-    parts = url.path.split("/")[1:]
-    if parts and parts[0] == "c":
-        if len(parts) not in {3, 4} or not re.fullmatch(r"[1-9][0-9]{0,15}", parts[1]):
-            raise ValueError("Invalid private Telegram group link")
-        peer: int | str = -(10**12 + int(parts[1]))
-        numbers = parts[2:]
-    else:
-        if len(parts) not in {2, 3} or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", parts[0]):
-            raise ValueError("Invalid public Telegram group link")
-        peer = parts[0]
-        numbers = parts[1:]
-    params = parse_qs(url.query, keep_blank_values=True, max_num_fields=4)
-    if (
-        params.keys() - {"thread", "single", "t"}
-        or any(len(values) != 1 for values in params.values())
-        or ("thread" in params and len(numbers) != 1)
-    ):
-        raise ValueError("Expected a link identifying one exact group message")
-    for value in [*numbers, *params.get("thread", [])]:
-        if not re.fullmatch(r"[1-9][0-9]{0,9}", value) or int(value) > _MAX_MESSAGE_ID:
-            raise ValueError("Invalid Telegram message or topic ID")
-    return peer, int(numbers[-1])
-
-
 def checked_attachment_filename(name: str) -> str:
     name = unicodedata.normalize("NFC", name)
     if (
@@ -140,52 +125,11 @@ def checked_attachment_filename(name: str) -> str:
     return name
 
 
-async def _group_target(client: Any, selector: int | str) -> HistoryTarget:
-    from telethon import utils  # type: ignore[import-untyped]
-    from telethon.errors import ChannelPrivateError  # type: ignore[import-untyped]
-    from telethon.tl import types  # type: ignore[import-untyped]
-
-    access_hash = None
-    if isinstance(selector, str):
-        try:
-            peer = await client.get_input_entity(selector)
-        except (ValueError, TypeError):
-            raise CommandRuntimeError(_ACCESS_DENIED) from None
-        if not isinstance(peer, types.InputPeerChannel):
-            raise CommandRuntimeError(_ACCESS_DENIED)
-        kind: Literal["group", "supergroup"] = "supergroup"
-        access_hash = peer.access_hash
-        peer_id = utils.get_peer_id(peer)
-    else:
-        peer_id = selector
-        raw_id, peer_type = utils.resolve_id(peer_id)
-        if peer_type is types.PeerChat and raw_id > 0:
-            kind = "group"
-        elif peer_type is types.PeerChannel and raw_id > 0:
-            kind = "supergroup"
-            try:
-                peer = await client.get_input_entity(types.PeerChannel(raw_id))
-            except (ChannelPrivateError, ValueError):
-                # A private link supplies an ID, never a channel access hash.
-                async for dialog in client.iter_dialogs(limit=400):
-                    if dialog.id == peer_id:
-                        peer = dialog.input_entity
-                        break
-                else:
-                    raise CommandRuntimeError("group_attachment_select_dialog") from None
-            if not isinstance(peer, types.InputPeerChannel) or peer.channel_id != raw_id:
-                raise CommandRuntimeError(_ACCESS_DENIED)
-            access_hash = peer.access_hash
-        else:
-            raise CommandRuntimeError(_ACCESS_DENIED)
-    return HistoryTarget(peer_id, CatalogEntry(kind=kind, label=None, folder=None), access_hash)
-
-
 async def read_group_attachment(
     client: Any, query: GroupAttachmentQuery | GroupAttachmentRead, tokens: RxTokens, *,
     owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None,
 ) -> GroupAttachmentReadback:
-    from telethon.errors import (
+    from telethon.errors import (  # type: ignore[import-untyped]
         ChatForwardsRestrictedError,
         FileIdInvalidError,
         FileReferenceExpiredError,
@@ -209,7 +153,9 @@ async def read_group_attachment(
                 raise CommandRuntimeError("group_attachment_ref_invalid_or_expired") from None
         elif query.message_link is not None:
             selector, message_id = parse_group_message_link(query.message_link)
-            target = await _group_target(client, selector)
+            target = await resolve_group_target(client, selector)
+        elif query.message_ref is not None:
+            target, message_id = target_from_message_ref(query.message_ref, tokens)
         else:
             assert query.message_id is not None
             message_id = query.message_id
@@ -217,15 +163,16 @@ async def read_group_attachment(
                 target = target_from_peer_ref(query.peer_ref, tokens)
             else:
                 assert query.peer_id is not None
-                target = await _group_target(client, query.peer_id)
+                target = await resolve_group_target(client, query.peer_id)
         if target.entry.kind not in _GROUP_KINDS:
             raise CommandRuntimeError(_ACCESS_DENIED)
         dialog = await resolve_history_target(
             client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id, owner_view=True,
         )
         message = await exact_message(client, dialog, message_id)
-        if message_is_protected(dialog, message):
-            raise CommandRuntimeError(_PROTECTED)
+        protection = message_protection_reason(dialog, message)
+        if protection is not None:
+            raise CommandRuntimeError(f"{_PROTECTED}_{protection}")
         attachment = _file(message)
         if attachment is None:
             raise CommandRuntimeError(_UNAVAILABLE)
@@ -265,7 +212,9 @@ async def read_group_attachment(
         if str(exc) in {"history_dialog_unavailable", "history_peer_mismatch"}:
             raise CommandRuntimeError(_ACCESS_DENIED) from None
         if str(exc) == "history_message_not_found":
-            raise CommandRuntimeError(_UNAVAILABLE) from None
+            raise CommandRuntimeError("group_attachment_message_not_found") from None
+        if str(exc) == "history_reselect_dialog":
+            raise CommandRuntimeError("group_attachment_select_dialog") from None
         raise
     except (UsernameInvalidError, UsernameNotOccupiedError):
         raise CommandRuntimeError(_ACCESS_DENIED) from None

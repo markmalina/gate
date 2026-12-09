@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from math import ceil
 from typing import Any, Literal
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AliasChoices, AwareDatetime, Field, PrivateAttr, model_validator
@@ -59,6 +61,7 @@ class HistoryQuery(RxInput):
     peer_ref: str | None = Field(default=None, min_length=1, max_length=1600)
     peer_refs: list[str] | None = Field(default=None, min_length=2, max_length=_MAX_PEERS)
     message_ref: str | None = Field(default=None, min_length=1, max_length=3200)
+    message_link: str | None = Field(default=None, min_length=1, max_length=512)
     cursor: str | None = Field(default=None, min_length=1, max_length=18000)
     from_at: AwareDatetime | None = Field(
         default=None, validation_alias=AliasChoices("from", "from_at")
@@ -77,7 +80,7 @@ class HistoryQuery(RxInput):
 
     @model_validator(mode="after")
     def validate_target(self) -> HistoryQuery:
-        targets = (self.peer_ref, self.peer_refs, self.message_ref, self.cursor)
+        targets = (self.peer_ref, self.peer_refs, self.message_ref, self.message_link, self.cursor)
         if sum(value is not None for value in targets) != 1:
             raise ValueError("Specify one target, one list of selected targets, message or cursor")
         if self.peer_refs is not None and any(not 0 < len(ref) <= 1600 for ref in self.peer_refs):
@@ -86,11 +89,21 @@ class HistoryQuery(RxInput):
             raise ValueError("The start must precede the end")
         if self.text is not None and not normalize(self.text):
             raise ValueError("Search text is empty")
-        if self.cursor or self.message_ref:
-            allowed = {"cursor", "page_size"} if self.cursor else {"message_ref", "owner_view"}
+        if self.message_link is not None:
+            if not self.owner_view:
+                raise ValueError("A Telegram message link requires owner view")
+            parse_group_message_link(self.message_link)
+        if self.cursor or self.is_exact():
+            allowed = (
+                {"cursor", "page_size"} if self.cursor
+                else {"message_ref", "message_link", "owner_view"}
+            )
             if self.model_fields_set - allowed:
                 raise ValueError("Pass continuation or exact message without new filters")
         return self
+
+    def is_exact(self) -> bool:
+        return self.message_ref is not None or self.message_link is not None
 
     def filters(self) -> dict[str, Any]:
         filters = self.model_dump(mode="json", include=set(_FILTERS))
@@ -258,6 +271,88 @@ class ResolvedHistory:
     owner_view: bool = False
 
 
+def parse_group_message_link(link: str) -> tuple[int | str, int]:
+    # Web K uses a marked chat ID for exact messages in basic groups.
+    web_group = re.fullmatch(
+        r"https://web\.telegram\.org/k/#(-[1-9][0-9]{0,11})\?message=([1-9][0-9]{0,9})", link,
+    )
+    if web_group is not None and int(web_group[2]) <= 2**31 - 1:
+        return int(web_group[1]), int(web_group[2])
+    url = urlsplit(link)
+    if (
+        url.scheme != "https" or url.netloc not in {"t.me", "telegram.me"}
+        or url.fragment or not re.fullmatch(r"[!-~]+", link)
+    ):
+        raise ValueError("Expected a Telegram message link")
+    parts = url.path.split("/")[1:]
+    if parts and parts[0] == "c":
+        if len(parts) not in {3, 4} or not re.fullmatch(r"[1-9][0-9]{0,15}", parts[1]):
+            raise ValueError("Invalid private Telegram group link")
+        peer: int | str = -(10**12 + int(parts[1]))
+        numbers = parts[2:]
+    else:
+        if len(parts) not in {2, 3} or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", parts[0]):
+            raise ValueError("Invalid public Telegram group link")
+        peer = parts[0]
+        numbers = parts[1:]
+    params = parse_qs(url.query, keep_blank_values=True, max_num_fields=4)
+    if (
+        params.keys() - {"thread", "single", "t"}
+        or any(len(values) != 1 for values in params.values())
+        or ("thread" in params and len(numbers) != 1)
+    ):
+        raise ValueError("Expected a link identifying one exact group message")
+    for value in [*numbers, *params.get("thread", [])]:
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", value) or int(value) > 2**31 - 1:
+            raise ValueError("Invalid Telegram message or topic ID")
+    return peer, int(numbers[-1])
+
+
+async def resolve_group_target(client: Any, selector: int | str) -> HistoryTarget:
+    from telethon import utils  # type: ignore[import-untyped]
+    from telethon.errors import (  # type: ignore[import-untyped]
+        ChannelPrivateError,
+        UsernameInvalidError,
+        UsernameNotOccupiedError,
+    )
+    from telethon.tl import types  # type: ignore[import-untyped]
+
+    access_hash = None
+    if isinstance(selector, str):
+        try:
+            peer = await client.get_input_entity(selector)
+        except (ValueError, TypeError, UsernameInvalidError, UsernameNotOccupiedError):
+            raise CommandRuntimeError("history_dialog_unavailable") from None
+        if not isinstance(peer, types.InputPeerChannel):
+            raise CommandRuntimeError("history_dialog_unavailable")
+        kind: Literal["group", "supergroup"] = "supergroup"
+        access_hash = peer.access_hash
+        peer_id = utils.get_peer_id(peer)
+    else:
+        peer_id = selector
+        raw_id, peer_type = utils.resolve_id(peer_id)
+        if peer_type is types.PeerChat and raw_id > 0:
+            kind = "group"
+        elif peer_type is types.PeerChannel and raw_id > 0:
+            kind = "supergroup"
+            try:
+                peer = await client.get_input_entity(types.PeerChannel(raw_id))
+            except (ChannelPrivateError, ValueError):
+                # A private link supplies an ID, never a channel access hash.
+                async for dialog in client.iter_dialogs(limit=400):
+                    if dialog.id == peer_id:
+                        peer = dialog.input_entity
+                        break
+                else:
+                    raise CommandRuntimeError("history_reselect_dialog") from None
+            if not isinstance(peer, types.InputPeerChannel) or peer.channel_id != raw_id:
+                raise CommandRuntimeError("history_dialog_unavailable")
+            access_hash = peer.access_hash
+        else:
+            raise CommandRuntimeError("history_dialog_unavailable")
+    return HistoryTarget(peer_id, CatalogEntry(kind=kind, label=None, folder=None), access_hash)
+
+
 def target_from_peer_ref(ref: str, tokens: RxTokens) -> HistoryTarget:
     peer, entry, access_hash, _ = decode_dialog_ref(ref, tokens, int(datetime.now(UTC).timestamp()))
     return HistoryTarget(peer, entry, access_hash)
@@ -284,7 +379,7 @@ def _ref(tokens: RxTokens, target: HistoryTarget, message_id: int) -> str:
 
 
 def _is_access_error(error: Any) -> bool:
-    from telethon.errors import (  # type: ignore[import-untyped]
+    from telethon.errors import (
         ChannelInvalidError,
         ChannelPrivateError,
         ChatAdminRequiredError,
@@ -304,8 +399,8 @@ async def _resolve(
     client: Any, target: HistoryTarget, owner_id: int, by_id: int | None, bot_id: int | None,
     *, check_group: bool = False,
 ) -> ResolvedHistory:
-    from telethon import utils  # type: ignore[import-untyped]
-    from telethon.tl import types  # type: ignore[import-untyped]
+    from telethon import utils
+    from telethon.tl import types
 
     peer_id, peer_type = utils.resolve_id(target.peer_id)
     kind = target.entry.kind
@@ -517,12 +612,15 @@ def _kind(row: Any) -> MessageKind:
     return "media"
 
 
-def message_is_protected(dialog: ResolvedHistory, row: Any) -> bool:
-    return bool(
-        dialog.restricted or getattr(row, "noforwards", False)
-        or getattr(row, "ttl_period", None)
-        or getattr(getattr(row, "media", None), "ttl_seconds", None)
-    )
+def message_protection_reason(
+    dialog: ResolvedHistory, row: Any,
+) -> Literal["temporary", "chat", "message", "chat_and_message"] | None:
+    media = getattr(row, "media", None)
+    if getattr(row, "ttl_period", None) or getattr(media, "ttl_seconds", None):
+        return "temporary"
+    if getattr(row, "noforwards", False):
+        return "chat_and_message" if dialog.restricted else "message"
+    return "chat" if dialog.restricted else None
 
 
 def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem | None:
@@ -540,7 +638,8 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
     author: Author = "ru" if owned_saved else _author(dialog, row)
     kind = _kind(row)
     sender_id = _sender_id(dialog, row, author)
-    restricted = message_is_protected(dialog, row)
+    protection = message_protection_reason(dialog, row)
+    restricted = protection is not None
     forwarded = getattr(row, "fwd_from", None)
     saved_peer = getattr(row, "saved_peer_id", None)
     share = (
@@ -580,9 +679,23 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
         )
     album = getattr(row, "grouped_id", None)
     link = None
-    if target.entry.kind in {"channel", "supergroup"} and not restricted:
+    owner_group_link = dialog.owner_view and protection != "temporary"
+    if target.entry.kind == "group" and owner_group_link:
+        # Basic groups have no t.me/c link. Web K's signed-in router accepts
+        # the marked peer ID and an exact message ID in the fragment.
+        link = f"https://web.telegram.org/k/#{target.peer_id}?message={row.id}"
+    elif (
+        target.entry.kind in {"channel", "supergroup"} and not restricted
+        or target.entry.kind == "supergroup" and owner_group_link
+    ):
         channel_id, _ = utils.resolve_id(target.peer_id)
         link = f"https://t.me/c/{channel_id}/{row.id}"
+        if target.entry.kind == "supergroup" and owner_group_link:
+            params = ["single"] if album is not None else []
+            if same_peer and type(topic) is int and 0 < topic <= _MAX_ID:
+                params.append(f"thread={topic}")
+            if params:
+                link += "?" + "&".join(params)
     author_ref = None if sender_id is None else tokens.encode({
         "purpose": "ru-history-author-v1", "peer": target.peer_id, "sender": sender_id,
     })
@@ -803,8 +916,15 @@ async def _read_history(
     now, scanned, emitted, calls = int(datetime.now(UTC).timestamp()), 0, 0, 0
     query = requested
     positions: list[HistoryPosition] = []
-    if query.message_ref is not None:
-        target, message_id = target_from_message_ref(query.message_ref, tokens)
+    if query.is_exact():
+        if query.message_link is not None:
+            selector, message_id = parse_group_message_link(query.message_link)
+            if message_id > _MAX_ID:
+                raise CommandRuntimeError("history_message_not_found")
+            target = await resolve_group_target(client, selector)
+        else:
+            assert query.message_ref is not None
+            target, message_id = target_from_message_ref(query.message_ref, tokens)
         dialog = await resolve_history_target(
             client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
             owner_view=query.owner_view,

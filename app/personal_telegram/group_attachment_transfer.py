@@ -7,6 +7,7 @@ import asyncio
 import fcntl
 import json
 import os
+import re
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from pydantic import ValidationError
 from app.api.personal_product_mcp import MCP_RESOURCE
 from app.personal_telegram.ru_group_attachment import (
     ATTACHMENT_PATH,
+    ATTACHMENT_PROTECTION_MESSAGES,
     ATTACHMENT_REF_HEADER,
     ATTACHMENT_TOOL,
     GroupAttachment,
@@ -96,6 +98,14 @@ async def download_attachment(
             },
         ) as response:
             if response.status_code != 206:
+                if response.status_code == 403:
+                    try:
+                        await response.aread()
+                        detail = response.json().get("detail")
+                    except (ValueError, AttributeError):
+                        detail = None
+                    if isinstance(detail, str) and detail in ATTACHMENT_PROTECTION_MESSAGES:
+                        raise TransferError(detail)
                 code = {
                     401: "group_attachment_access_denied",
                     403: "group_attachment_access_denied",
@@ -128,16 +138,18 @@ async def download_attachment(
         raise TransferError(f"group_attachment_interrupted ({saved}/{media.size} bytes)") from None
 
 
-def _content_hash(source: Path, expected_size: int) -> str:
-    digest = sha256()
+def _file_hashes(source: Path, expected_size: int) -> tuple[str, str]:
+    original_digest = sha256()
+    dropbox_digest = sha256()
     size = 0
     with source.open("rb") as stream:
         while chunk := stream.read(_BLOCK):
             size += len(chunk)
-            digest.update(sha256(chunk).digest())
+            original_digest.update(chunk)
+            dropbox_digest.update(sha256(chunk).digest())
     if size != expected_size:
         raise TransferError("group_attachment_local_size_mismatch")
-    return digest.hexdigest()
+    return original_digest.hexdigest(), dropbox_digest.hexdigest()
 
 
 class DropboxTransfer:
@@ -218,11 +230,14 @@ class DropboxTransfer:
                     await self._upload("upload_session/append_v2", {"cursor": cursor}, chunk)
 
     async def copy(
-        self, source: Path, media: GroupAttachment, folder: str,
+        self, source: Path, media: GroupAttachment, folder: str, *,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         path = dropbox_destination(folder, media.filename)
         filename = path.rsplit("/", 1)[-1]
-        digest = _content_hash(source, media.size)
+        original_digest, dropbox_digest = _file_hashes(source, media.size)
+        if expected_sha256 is not None and original_digest != expected_sha256:
+            raise TransferError("group_attachment_sha256_mismatch")
         prior = await self._stat(path)
         outcome = "already_present"
         if prior is None:
@@ -239,7 +254,7 @@ class DropboxTransfer:
                 raise TransferError("dropbox_upload_unconfirmed")
         if (
             prior.get(".tag") != "file" or prior.get("name") != filename
-            or prior.get("size") != media.size or prior.get("content_hash") != digest
+            or prior.get("size") != media.size or prior.get("content_hash") != dropbox_digest
         ):
             raise TransferError("dropbox_destination_conflict_or_mismatch")
         display_path = prior.get("path_display")
@@ -249,6 +264,8 @@ class DropboxTransfer:
             "state": outcome,
             "filename": filename,
             "size_bytes": media.size,
+            "sha256": original_digest,
+            "dropbox_content_hash": dropbox_digest,
             "dropbox_path": display_path,
             "dropbox_url": "https://www.dropbox.com/home" + quote(
                 display_path.rsplit("/", 1)[0], safe="/",
@@ -257,12 +274,17 @@ class DropboxTransfer:
 
 
 async def _run(args: argparse.Namespace) -> dict[str, Any]:
+    expected_sha256 = args.expected_sha256
+    if expected_sha256 is not None:
+        if re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256) is None:
+            raise TransferError("group_attachment_expected_sha256_invalid")
+        expected_sha256 = expected_sha256.lower()
     gate_token = os.environ.get("GATE_M_OAUTH_TOKEN")
     dropbox_token = os.environ.get("GATE_ATTACHMENT_DROPBOX_TOKEN")
     if not gate_token or not dropbox_token:
         raise TransferError("gate_or_dropbox_oauth_token_missing")
     query = GroupAttachmentQuery(
-        message_link=args.message_link, peer_ref=args.peer_ref,
+        message_link=args.message_link, message_ref=args.message_ref, peer_ref=args.peer_ref,
         peer_id=args.peer_id, message_id=args.message_id,
     )
     async with httpx.AsyncClient(timeout=35, follow_redirects=False, trust_env=False) as client:
@@ -278,9 +300,14 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 raise TransferError("group_attachment_transfer_running") from None
             partial = working / "original.part"
             await download_attachment(client, gate_token, media, partial)
-            receipt = await DropboxTransfer(client, dropbox_token).copy(
-                partial, media, args.dropbox_folder,
-            )
+            try:
+                receipt = await DropboxTransfer(client, dropbox_token).copy(
+                    partial, media, args.dropbox_folder, expected_sha256=expected_sha256,
+                )
+            except TransferError as exc:
+                if str(exc) == "group_attachment_sha256_mismatch":
+                    partial.unlink()
+                raise
             partial.unlink()
             return receipt
 
@@ -289,10 +316,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--message-link")
+    source.add_argument("--message-ref")
     source.add_argument("--peer-ref")
     source.add_argument("--peer-id", type=int)
     parser.add_argument("--message-id", type=int)
     parser.add_argument("--dropbox-folder", required=True)
+    parser.add_argument("--expected-sha256", help="SHA-256 of the known original")
     parser.add_argument("--work-dir", type=Path, default=Path.home() / ".cache/gate-attachments")
     args = parser.parse_args()
     try:

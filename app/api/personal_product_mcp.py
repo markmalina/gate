@@ -62,6 +62,7 @@ from app.personal_telegram.ru_channels import (
     ChannelPage,
 )
 from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_FAILURE_MESSAGES,
     ATTACHMENT_PART_TOOL,
     ATTACHMENT_PATH,
     ATTACHMENT_REF_HEADER,
@@ -352,12 +353,16 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             "description": (
                 "Read bounded history or one exact message in selected Telegram RU dialogs. "
                 "Pass one peer_ref, two or three explicitly selected peer_refs, one "
-                "message_ref, or the last next_cursor. Use cursor alone for more. "
+                "message_ref, one Telegram group message_link with owner_view=true, "
+                "or the last next_cursor. Use cursor alone for more. "
                 "Dates require a UTC offset. The start is inclusive and the end exclusive. "
                 "Filter a single dialog by an author_ref from a previous result if needed. "
                 "For a direct owner request to read messages in a selected person, bot or "
                 "group dialog, set owner_view=true for the initial query or exact message. "
-                "Protected, temporary and forwarded content stays redacted. This also "
+                "Protected, temporary and forwarded content stays redacted. For owner group "
+                "cards, link opens the exact message in the signed-in Telegram client. "
+                "Show it as an Open in Telegram action in the owner's private session. "
+                "The link does not grant download permission. Owner view also "
                 "enables bounded text search in the selected dialog when visible. "
                 "Report full coverage only for the selected "
                 "range with complete coverage. A count_limit means the requested number was "
@@ -381,7 +386,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             "name": ATTACHMENT_TOOL,
             "description": (
                 "Find the original attachment in one exact Telegram RU group message. "
-                "Pass a Telegram message link or a dialog (peer_ref or marked peer_id) "
+                "Pass a Telegram message link, a history message_ref, "
+                "or a dialog (peer_ref or marked peer_id) "
                 "and message_id. Uses current group access and Telegram content restrictions. "
                 "Returns metadata and a download reference for the owner-authenticated "
                 "HTTP range endpoint. Does not read attachment bytes or send messages."
@@ -1125,9 +1131,13 @@ def _dialog_rejected_before_dispatch(exc: httpx.HTTPError | ValueError | Recursi
 def _ru_history_result(
     request_id: Any, query: HistoryQuery, page: McpHistoryPage, stop: str | None,
 ) -> dict[str, Any]:
-    if query.message_ref is not None:
+    if query.is_exact():
         return tool_result(
-            page.model_dump(mode="json"), "Сообщение RU прочитано по точной ссылке.", request_id,
+            page.model_dump(mode="json"),
+            "Откройте точное сообщение в Telegram."
+            if query.owner_view and page.items and page.items[0].link
+            else "Сообщение RU прочитано по точной ссылке.",
+            request_id,
         )
 
     size = len(page.items)
@@ -1260,6 +1270,9 @@ async def dialog_product_call(
             return _dialog_outcome_pending(request_id, result_tool, query)
         return _failure(request_id, "rx_worker_unavailable")
     if is_attachment:
+        code = payload.get("error")
+        if isinstance(code, str) and code in ATTACHMENT_FAILURE_MESSAGES:
+            return _failure(request_id, code, message=ATTACHMENT_FAILURE_MESSAGES[code])
         if payload.get("error") == "group_attachment_rate_limited":
             wait = payload.get("retry_after")
             if type(wait) is int and wait > 0:
@@ -1327,6 +1340,12 @@ async def dialog_product_call(
                 request_id,
             )
     if is_history:
+        if name == HISTORY_TOOL and isinstance(query, HistoryQuery) and query.is_exact():
+            code = payload.get("error")
+            if code == "history_dialog_unavailable":
+                return _failure(request_id, code, message="У аккаунта RU нет доступа к диалогу.")
+            if code == "history_message_not_found":
+                return _failure(request_id, code, message="Telegram не вернул выбранное сообщение.")
         if payload.get("error") == "history_rate_limited":
             wait = payload.get("retry_after")
             if type(wait) is int and wait > 0:

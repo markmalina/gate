@@ -25,8 +25,10 @@ from app.core.config import Settings, get_settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_FAILURE_MESSAGES,
     ATTACHMENT_PART_BYTES,
     ATTACHMENT_PATH,
+    ATTACHMENT_PROTECTION_MESSAGES,
     ATTACHMENT_READ,
     ATTACHMENT_REF_HEADER,
     GroupAttachment,
@@ -70,7 +72,8 @@ async def _group_attachment_read(
             status = {
                 "ru_scope_denied": 403,
                 "group_attachment_access_denied": 403,
-                "group_attachment_protected": 403,
+                **dict.fromkeys(ATTACHMENT_PROTECTION_MESSAGES, 403),
+                "group_attachment_message_not_found": 404,
                 "group_attachment_unavailable": 404,
                 "group_attachment_ref_invalid_or_expired": 410,
                 "group_attachment_offset_invalid": 416,
@@ -137,7 +140,7 @@ async def group_attachment_part_call(
                 message=f"Чтение Telegram приостановлено на {retry_after} сек.",
                 details={"sent": False, "retry_after": retry_after},
             )
-        return _failure(request_id, exc.detail)
+        return _failure(request_id, exc.detail, message=ATTACHMENT_FAILURE_MESSAGES.get(exc.detail))
     start = part.offset - block_start
     selected = data[start:start + ATTACHMENT_PART_BYTES]
     if not selected:
