@@ -49,7 +49,7 @@ async def _get_reply_context_tool_result(
             code="invalid_arguments",
             message="task_id is required",
         )
-    if raw_task_id.startswith("watch-voice:") or raw_task_id.startswith("watch-voice-file:"):
+    if raw_task_id.startswith(("watch-voice:", "watch-voice-file:", "watch-voice-source:")):
         return await _watch_voice_tool_result(
             request_id=request_id, selector=raw_task_id, principal=principal,
             session=session, settings=settings,

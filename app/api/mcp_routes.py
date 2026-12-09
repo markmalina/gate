@@ -500,6 +500,7 @@ async def mcp_endpoint(
             return await submit_work_transcript(
                 request_id=request_id, arguments=arguments, principal=principal,
                 session=session, settings=settings,
+                publish_wake=getattr(request.app.state, "watch_update_wake", None),
             )
         if tool_name == "gate_save_reply_draft":
             return await _save_reply_draft_tool_result(

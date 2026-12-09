@@ -1,5 +1,6 @@
 """Submit a finished Work transcript for one owner-scoped Watch card."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -13,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.mcp_results import JsonObject, tool_error_result, tool_result
 from app.core.config import Settings
 from app.core.mcp_security import Principal
-from app.infrastructure.watch_voice_github import REPOSITORY
+from app.core.watch_diary import diary_issue_number, diary_issue_url
 from app.models.domain import UNCLASSIFIED_PROJECT_ID
 from app.models.watch_voice import WatchEarlyCard, WatchEarlyCursor, WatchVoiceNote, WatchWorkText
 
@@ -72,7 +73,8 @@ def work_submit_tool(settings: Settings) -> list[JsonObject]:
             "Store a complete UTF-8 transcript for one existing owner Watch card by exact "
             "event_id and Dropbox revision, when Gate has no queued/running recognition or "
             "finished transcript. Supply the SHA-256 of the exact UTF-8 text. Reuse identical "
-            "parameters after a lost response. No provider call or Mark publication is made."
+            "parameters after a lost response. The existing card is updated asynchronously "
+            "when the Diary writer is enabled. No provider call is started."
         ),
         "inputSchema": Submission.model_json_schema(),
         "outputSchema": OUTPUT_SCHEMA,
@@ -87,7 +89,7 @@ def work_submit_tool(settings: Settings) -> list[JsonObject]:
 
 async def submit_work_transcript(
     *, request_id: Any, arguments: JsonObject, principal: Principal,
-    session: AsyncSession, settings: Settings,
+    session: AsyncSession, settings: Settings, publish_wake: asyncio.Event | None = None,
 ) -> JsonObject:
     def err(code: str, message: str) -> JsonObject:
         return tool_error_result(request_id=request_id, code=code, message=message)
@@ -137,7 +139,7 @@ async def submit_work_transcript(
         card is None
         or card.issue_number is None
         or card.issue_number < 1
-        or card.issue_url != f"https://github.com/{REPOSITORY}/issues/{card.issue_number}"
+        or diary_issue_number(card.issue_url) != card.issue_number
     ):
         return err("watch_voice_work_source_not_found", "Saved Watch card or revision not found")
 
@@ -180,8 +182,10 @@ async def submit_work_transcript(
         "transcript_sha256": digest,
         "utf8_bytes": len(encoded),
         "saved_at": saved_at.isoformat(),
-        "issue_url": card.issue_url,
+        "issue_url": diary_issue_url(card.issue_number),
         "replay": replay,
     }
     await session.commit()
+    if publish_wake is not None:
+        publish_wake.set()
     return tool_result(receipt, json.dumps(receipt, ensure_ascii=False), request_id)

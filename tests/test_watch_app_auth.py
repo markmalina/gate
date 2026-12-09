@@ -63,7 +63,7 @@ def run_case(
         repositories = [
             {
                 "id": 1 if wrong_repo else 1336157811,
-                "full_name": "markmalina/mark",
+                "full_name": "markmalina/Diary",
                 "private": not public_repo,
                 "owner": {"id": 23397294},
             }

@@ -160,7 +160,7 @@ def issue_body(note: WatchVoiceNote, part: int) -> str:
         f"Dropbox server_modified: {note.dropbox_modified_at.isoformat()}.\n"
         f"Получено Gate: {note.received_at.isoformat()}.\n"
         f"Расшифровано: {transcribed}.\n"
-        "Назначение: private markmalina/mark, Inbox.\n"
+        "Назначение: private markmalina/Diary, Inbox.\n"
         "Статус: входящая запись; исполнение задачи отдельно от получения.\n\n"
         f"Расшифровка, часть 1/{len(parts)}:\n\n{parts[0]}"
     )

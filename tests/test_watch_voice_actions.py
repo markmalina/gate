@@ -32,13 +32,13 @@ SHA = "a" * 40
 
 def claims(**extra):
     return {
-        "repository": "markmalina/mark",
+        "repository": "markmalina/Diary",
         "repository_id": "1336157811",
         "repository_owner_id": OWNER_ID,
         "repository_visibility": "private",
         "ref": "refs/heads/main",
         "workflow_ref": WORKFLOW_REF,
-        "sub": "repo:markmalina/mark:ref:refs/heads/main",
+        "sub": "repo:markmalina/Diary:ref:refs/heads/main",
         "runner_environment": "github-hosted",
         "run_id": "321",
         "run_attempt": "1",
@@ -81,11 +81,11 @@ class ActionsWorld(World):
 
     def handle(self, request):
         path = request.url.path
-        if request.method == "GET" and path == "/repos/markmalina/mark":
+        if request.method == "GET" and path == "/repos/markmalina/Diary":
             return httpx.Response(
                 200,
                 json={
-                    "full_name": "other/repo" if self.foreign_repo else "markmalina/mark",
+                    "full_name": "other/repo" if self.foreign_repo else "markmalina/Diary",
                     "id": 1336157811,
                     "owner": {"id": 23397294, "login": "markmalina"},
                     "private": not self.public_repo,
@@ -94,9 +94,9 @@ class ActionsWorld(World):
                     "default_branch": "main",
                 },
             )
-        if path == "/repos/markmalina/mark/git/ref/heads/main":
+        if path == "/repos/markmalina/Diary/git/ref/heads/main":
             return httpx.Response(200, json={"object": {"sha": self.current_sha}})
-        if path.startswith("/repos/markmalina/mark/actions/runs/"):
+        if path.startswith("/repos/markmalina/Diary/actions/runs/"):
             return httpx.Response(
                 200,
                 json={
@@ -109,7 +109,7 @@ class ActionsWorld(World):
                     "status": "in_progress",
                 },
             )
-        if path.startswith("/repos/markmalina/mark/contents/"):
+        if path.startswith("/repos/markmalina/Diary/contents/"):
             name = path.split("/contents/", 1)[1]
             data = json.dumps(self.binding).encode() if name == BINDING_PATH else self.workflow
             return httpx.Response(
@@ -128,7 +128,7 @@ class ActionsWorld(World):
             for receipt in self.issues + self.comments:
                 receipt["user"] = {"login": BOT_WRITER}
             raise
-        if request.method == "POST" and path.startswith("/repos/markmalina/mark/issues"):
+        if request.method == "POST" and path.startswith("/repos/markmalina/Diary/issues"):
             # Super stores this same dict in fixture journal before response construction.
             for receipt in self.issues + self.comments:
                 receipt["user"] = {"login": BOT_WRITER}

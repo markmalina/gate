@@ -17,11 +17,11 @@ from app.core.github_actions_oidc import (
     _bearer_token,
     _jwks_client,
 )
+from app.core.watch_diary import OWNER_ID as DIARY_OWNER_ID
+from app.core.watch_diary import REPOSITORY, REPOSITORY_ID
 
 AUDIENCE = "gate-watch-voice-drain-v1"
-REPOSITORY = "markmalina/mark"
-REPOSITORY_ID = "1336157811"
-OWNER_ID = "23397294"
+OWNER_ID = str(DIARY_OWNER_ID)
 WORKFLOW_PATH = ".github/workflows/gate-watch-voice-drain.yml"
 WORKFLOW_REF = f"{REPOSITORY}/{WORKFLOW_PATH}@refs/heads/main"
 
@@ -29,7 +29,7 @@ WORKFLOW_REF = f"{REPOSITORY}/{WORKFLOW_PATH}@refs/heads/main"
 def authorize_claims(claims: dict[str, Any], *, now: float | None = None) -> None:
     expected = {
         "repository": REPOSITORY,
-        "repository_id": REPOSITORY_ID,
+        "repository_id": str(REPOSITORY_ID),
         "repository_owner_id": OWNER_ID,
         "repository_visibility": "private",
         "ref": "refs/heads/main",
@@ -39,7 +39,7 @@ def authorize_claims(claims: dict[str, Any], *, now: float | None = None) -> Non
     }
     subjects = {
         f"repo:{REPOSITORY}:ref:refs/heads/main",
-        f"repo:markmalina@{OWNER_ID}/mark@{REPOSITORY_ID}:ref:refs/heads/main",
+        f"repo:markmalina@{OWNER_ID}/Diary@{REPOSITORY_ID}:ref:refs/heads/main",
     }
     current = time.time() if now is None else now
     issued = claims.get("iat")
