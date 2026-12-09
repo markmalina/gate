@@ -4,7 +4,7 @@
 import base64
 import binascii
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -668,6 +668,14 @@ async def get_reply_context(
         "next_cursor": next_cursor,
         "has_more": has_more,
     }
+    if conversation.business_connection_id and conversation.chat_id.isdecimal():
+        last_inbound = getattr(conversation, "last_inbound_at", None)
+        now = datetime.now(UTC)
+        if last_inbound is None or last_inbound.tzinfo is None or last_inbound > now:
+            window = "unknown"
+        else:
+            window = "open" if now - last_inbound < timedelta(hours=24) else "expired"
+        content["business_reply_window"] = window
     raw_args = _decode_dialog_events_cursor(
         dialog_events_cursor,
         snapshot=initial_snapshot,

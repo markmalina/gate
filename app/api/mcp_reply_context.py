@@ -143,7 +143,7 @@ async def _get_reply_context_tool_result(
             return _tool_error_result(
                 request_id=request_id,
                 code="task_not_found",
-                message="Reply task not found in the allowed scope",
+                message="В доступном RU Business не найдено ожидающего ответа в этом диалоге.",
             )
         raw_task_id = str(resolved_task_id)
 
@@ -270,6 +270,13 @@ def _format_reply_context_text(context: JsonObject) -> str:
         "Snapshot is a precondition, never approval. Read structured dialog_events too.",
         f"Recent messages: {context['count']}",
     ]
+    if (window := context.get("business_reply_window")) is not None:
+        label = {
+            "open": "есть сохранённое входящее за последние 24 часа",
+            "expired": "истекло 24-часовое окно ответа по последнему входящему",
+            "unknown": "время последнего входящего не подтверждено",
+        }[window]
+        lines.append(f"Telegram Business: {label}.")
     for sequence in context.get("reply_sequences", []):
         lines.append(
             f"Series {sequence['sequence_id']}: {sequence['state']}; "

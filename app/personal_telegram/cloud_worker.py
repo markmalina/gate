@@ -308,6 +308,7 @@ class RuCloudWorker:
         startup_timeout: float = 10,
         disconnect_timeout: float = 10,
         clock: Callable[[], datetime] = utc_now,
+        on_demand_lock: asyncio.Lock | None = None,
     ) -> None:
         store.scope.validate()
         if (
@@ -330,6 +331,7 @@ class RuCloudWorker:
         self.startup_timeout = startup_timeout
         self.disconnect_timeout = disconnect_timeout
         self.clock = clock
+        self._on_demand_lock = on_demand_lock if on_demand_lock is not None else asyncio.Lock()
         self._shared: tuple[RuntimeClient, LeaseToken] | None = None
         self._shared_lock = asyncio.Lock()
         self.shared_mode = False
@@ -565,6 +567,20 @@ class RuCloudWorker:
                 if isinstance(exc, passthrough):
                     raise
                 raise CommandRuntimeError("saved_messages_read_unavailable") from None
+        try:
+            async with asyncio.timeout(self.startup_timeout + self.disconnect_timeout):
+                await self._on_demand_lock.acquire()
+        except TimeoutError:
+            raise CommandRuntimeError("session_owner_unavailable") from None
+        try:
+            return await self._run_with_temporary_owner(operation, passthrough=passthrough)
+        finally:
+            self._on_demand_lock.release()
+
+    async def _run_with_temporary_owner[T](
+        self, operation: Callable[[RuntimeClient], Awaitable[T]], *,
+        passthrough: tuple[type[Exception], ...],
+    ) -> T:
         token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
         client: RuntimeClient | None = None
         try:

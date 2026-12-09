@@ -309,6 +309,10 @@ REPLY_CONTEXT_SUCCESS_SCHEMA = _object(
     }
 )
 REPLY_CONTEXT_SUCCESS_SCHEMA["required"].remove("context_revision")
+REPLY_CONTEXT_SUCCESS_SCHEMA["properties"]["business_reply_window"] = {
+    "type": "string", "enum": ["open", "expired", "unknown"],
+    "description": "Telegram Business reply window based on Gate's last stored inbound event.",
+}
 REPLY_CONTEXT_SUCCESS_SCHEMA["properties"]["reply_sequences"] = {
     "type": "array", "items": {"type": "object"},
 }

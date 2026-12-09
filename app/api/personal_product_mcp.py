@@ -1333,11 +1333,19 @@ async def dialog_product_call(
         code = payload["error"]
         if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
             code = "rx_worker_unavailable"
-        if interactive_read and code == "ru_session_login_required":
+        if (interactive_read or is_ru_text) and code == "ru_session_login_required":
             return _failure(
                 request_id, code,
                 message="Личная сессия Telegram RU требует восстановления. "
                         "Повторите после восстановления сессии.",
+            )
+        if (interactive_read or name in {TEXT_PREPARE, FORWARD_PREPARE}) and code in {
+            "session_owner_unavailable", "telegram_connection_unavailable",
+        }:
+            return _failure(
+                request_id, code,
+                message="Рабочая сессия Telegram RU занята или временно недоступна. "
+                        "Повторите тот же запрос через несколько секунд.",
             )
         host = payload.get("work_file_host")
         if (
