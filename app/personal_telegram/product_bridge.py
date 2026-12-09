@@ -80,6 +80,12 @@ from app.personal_telegram.owner_media_contract import (
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
 from app.personal_telegram.ru_event_store import EVENT_BRIDGE_PATH, EventStore
 from app.personal_telegram.ru_events import RuEvents
+from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_READ,
+    ATTACHMENT_TOOL,
+    GroupAttachmentQuery,
+    GroupAttachmentRead,
+)
 from app.personal_telegram.ru_history import (
     HISTORY_PATH,
     HISTORY_STOP_HEADER,
@@ -747,7 +753,10 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
         OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
         DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
         GROUP_DIRECTORY_PATH: GROUP_DIRECTORY_INPUTS,
-        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS},
+        HISTORY_PATH: {
+            HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS,
+            ATTACHMENT_TOOL: GroupAttachmentQuery, ATTACHMENT_READ: GroupAttachmentRead,
+        },
         TEXT_PATH: TEXT_INPUTS,
     }
     models = catalogs[request.url.path]
@@ -815,6 +824,21 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 except RuReadLimited as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.retry_after}
                 return channels.model_dump(mode="json")
+            if isinstance(query, (GroupAttachmentQuery, GroupAttachmentRead)):
+                tokens = RxTokens(
+                    base64.urlsafe_b64decode(config.key("dialog-catalog")),
+                    config.expected_provider_owner, namespace,
+                )
+                try:
+                    media = await state.read_admission.run(lambda: worker.group_attachment_once(
+                        query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+                        group_peer_id=config.group_peer_id,
+                    ))
+                except RuReadLimited as exc:
+                    return {
+                        "error": "group_attachment_rate_limited", "retry_after": exc.retry_after,
+                    }
+                return media.model_dump(mode="json", exclude_none=True)
             if isinstance(query, (HistoryQuery, InboxQuery)):
                 tokens = RxTokens(
                     base64.urlsafe_b64decode(config.key("dialog-catalog")),

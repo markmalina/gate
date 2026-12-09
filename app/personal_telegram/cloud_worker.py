@@ -23,6 +23,12 @@ from app.personal_telegram.group_directory import (
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.local_runtime import _confirmed_message_id
 from app.personal_telegram.ru_channels import ChannelPage, ChannelQuery, read_ru_channels
+from app.personal_telegram.ru_group_attachment import (
+    GroupAttachmentQuery,
+    GroupAttachmentRead,
+    GroupAttachmentReadback,
+    read_group_attachment,
+)
 from app.personal_telegram.ru_history import (
     ChannelGrant,
     HistoryPage,
@@ -252,6 +258,15 @@ class TelethonRuntimeClient:
             group_peer_id=group_peer_id,
         )
 
+    async def group_attachment(
+        self, query: GroupAttachmentQuery | GroupAttachmentRead, tokens: RxTokens, *,
+        owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None,
+    ) -> GroupAttachmentReadback:
+        return await read_group_attachment(
+            self._client, query, tokens, owner_id=owner_id, by_id=by_id,
+            bot_id=bot_id, group_peer_id=group_peer_id,
+        )
+
     @asynccontextmanager
     async def _download_saved_media(
         self, document: Any, offset: int, length: int
@@ -476,6 +491,25 @@ class RuCloudWorker:
             )
 
         return await self._run_read(call, passthrough=(RPCError,))
+
+    async def group_attachment_once(
+        self, query: GroupAttachmentQuery | GroupAttachmentRead, tokens: RxTokens, *,
+        by_id: int | None, bot_id: int | None, group_peer_id: int | None,
+    ) -> GroupAttachmentReadback:
+        from telethon.errors import RPCError
+
+        async def call(client: RuntimeClient) -> GroupAttachmentReadback:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("group_attachment_interrupted")
+            return await client.group_attachment(
+                query, tokens, owner_id=self.expected_owner, by_id=by_id,
+                bot_id=bot_id, group_peer_id=group_peer_id,
+            )
+
+        try:
+            return await self._run_read(call, passthrough=(RPCError, TimeoutError, OSError))
+        except (TimeoutError, OSError):
+            raise CommandRuntimeError("group_attachment_interrupted") from None
 
     async def ru_text_once[T](
         self, action: Callable[[TelegramRuText], Awaitable[T]], *,

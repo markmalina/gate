@@ -61,6 +61,13 @@ from app.personal_telegram.ru_channels import (
     CHANNEL_SUMMARY_TOOL,
     ChannelPage,
 )
+from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_PATH,
+    ATTACHMENT_REF_HEADER,
+    ATTACHMENT_TOOL,
+    GroupAttachmentMetadata,
+    GroupAttachmentQuery,
+)
 from app.personal_telegram.ru_history import (
     HISTORY_PATH,
     HISTORY_STOP_HEADER,
@@ -143,6 +150,7 @@ READ_RATE_LIMIT_SCHEMA = {
     "properties": {
         "error": {"enum": [
             "dialog_catalog_rate_limited", "group_directory_rate_limited", "history_rate_limited",
+            "group_attachment_rate_limited",
         ]},
         "sent": {"const": False},
         "retry_after": {"type": "integer", "minimum": 1},
@@ -359,6 +367,26 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             "outputSchema": {
                 "type": "object", "$defs": definitions,
                 "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
+        tools.append({
+            "name": ATTACHMENT_TOOL,
+            "description": (
+                "Find the original attachment in one exact Telegram RU group message. "
+                "Pass a Telegram message link or a dialog (peer_ref or marked peer_id) "
+                "and message_id. Uses current group access and Telegram content restrictions. "
+                "Returns metadata and a download reference for the owner-authenticated "
+                "HTTP range endpoint. Does not read attachment bytes or send messages."
+            ),
+            "inputSchema": GroupAttachmentQuery.model_json_schema(),
+            "outputSchema": {
+                "oneOf": [GroupAttachmentMetadata.model_json_schema(), ERROR_SCHEMA,
+                          READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -952,6 +980,25 @@ async def download_saved_media(
     )
 
 
+async def _dialog_bridge_response(
+    client: httpx.AsyncClient, settings: Settings, authorization: str,
+    path: str, name: str, query: RxInput, *, exclude_unset: bool = False,
+) -> httpx.Response:
+    response = await client.post(
+        BRIDGE_ORIGIN + path,
+        headers={
+            "Authorization": authorization,
+            BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
+        },
+        json={
+            "tool": name,
+            "arguments": query.model_dump(mode="json", exclude_unset=exclude_unset),
+        },
+    )
+    response.raise_for_status()
+    return response
+
+
 def group_directory_tools() -> list[dict[str, Any]]:
     output = GroupDirectoryPage.model_json_schema()
     definitions = output.pop("$defs")
@@ -1107,7 +1154,8 @@ async def dialog_product_call(
     is_directory = name in GROUP_DIRECTORY_INPUTS
     is_channel = name in CHANNEL_INPUTS
     is_history = name in {HISTORY_TOOL, INBOX_TOOL} or is_channel
-    interactive_read = is_catalog or is_directory or is_history
+    is_attachment = name == ATTACHMENT_TOOL
+    interactive_read = is_catalog or is_directory or is_history or is_attachment
     is_ru_text = name in TEXT_INPUTS
     if (
         not product_available(settings)
@@ -1115,7 +1163,7 @@ async def dialog_product_call(
         or (is_group and not settings.gate_personal_group_tools_enabled)
         or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
         or ((is_catalog or is_directory) and not settings.gate_personal_dialog_catalog_enabled)
-        or (is_history and not settings.gate_personal_ru_history_enabled)
+        or ((is_history or is_attachment) and not settings.gate_personal_ru_history_enabled)
         or (is_ru_text and not settings.gate_personal_ru_text_enabled)
     ):
         return _failure(request_id, "personal_product_disabled")
@@ -1128,6 +1176,9 @@ async def dialog_product_call(
     elif is_history:
         models = {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS}
         path, receipt_prefix, dialog = HISTORY_PATH, "", "RU"
+    elif is_attachment:
+        models, path = {ATTACHMENT_TOOL: GroupAttachmentQuery}, HISTORY_PATH
+        receipt_prefix, dialog = "", "RU"
     elif is_ru_text:
         models, path, receipt_prefix, dialog = TEXT_INPUTS, TEXT_PATH, "ru_text_", "RU"
     elif is_owner_media:
@@ -1159,20 +1210,10 @@ async def dialog_product_call(
     result_tool = name if name in DIALOG_RESULT_TOOLS else execute_result
     try:
         async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
-            response = await client.post(
-                BRIDGE_ORIGIN + path,
-                headers={
-                    "Authorization": authorization,
-                    BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
-                },
-                json={
-                    "tool": name,
-                    "arguments": query.model_dump(
-                        mode="json", exclude_unset=is_catalog or is_history,
-                    ),
-                },
+            response = await _dialog_bridge_response(
+                client, settings, authorization, path, name, query,
+                exclude_unset=is_catalog or is_history or is_attachment,
             )
-            response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError, RecursionError) as exc:
         if interactive_read:
@@ -1194,6 +1235,28 @@ async def dialog_product_call(
         if result_tool:
             return _dialog_outcome_pending(request_id, result_tool, query)
         return _failure(request_id, "rx_worker_unavailable")
+    if is_attachment:
+        if payload.get("error") == "group_attachment_rate_limited":
+            wait = payload.get("retry_after")
+            if type(wait) is int and wait > 0:
+                return tool_error_result(
+                    request_id=request_id, code="group_attachment_rate_limited",
+                    message=f"Чтение Telegram приостановлено. Повторить можно через {wait} сек.",
+                    details={"sent": False, "retry_after": wait},
+                )
+        if "error" not in payload:
+            try:
+                media = GroupAttachmentMetadata.model_validate({
+                    **payload,
+                    "download_url": MCP_RESOURCE.removesuffix("/mcp") + ATTACHMENT_PATH,
+                    "download_ref_header": ATTACHMENT_REF_HEADER,
+                })
+            except ValidationError:
+                return _failure(request_id, "group_attachment_response_invalid")
+            return tool_result(
+                media.model_dump(mode="json"), "Доступно вложение из группы Telegram RU.",
+                request_id,
+            )
     if is_catalog:
         if payload.get("error") == "dialog_catalog_rate_limited":
             wait = payload.get("retry_after")

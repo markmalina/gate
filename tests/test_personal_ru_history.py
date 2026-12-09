@@ -21,6 +21,7 @@ from app.personal_telegram.dialog_catalog import (
     SAVED_LABEL,
 )
 from app.personal_telegram.group_directory import COMMON_GROUPS_TOOL
+from app.personal_telegram.ru_group_attachment import ATTACHMENT_TOOL
 from app.personal_telegram.ru_history import (
     HISTORY_TOOL,
     INBOX_TOOL,
@@ -785,7 +786,8 @@ def group_mcp(monkeypatch):
         )
         schemas = {
             tool["name"]: tool["outputSchema"] for tool in product.product_tools(settings)
-            if tool["name"] in {DIALOGS_TOOL, COMMON_GROUPS_TOOL, HISTORY_TOOL, INBOX_TOOL}
+            if tool["name"] in {DIALOGS_TOOL, COMMON_GROUPS_TOOL, HISTORY_TOOL, INBOX_TOOL,
+                                ATTACHMENT_TOOL}
         }
 
         gate = FastAPI()
@@ -815,6 +817,30 @@ def group_mcp(monkeypatch):
         return call
 
     return configure
+
+
+@pytest.mark.anyio
+async def test_mcp_group_attachment_uses_history_worker_for_unenrolled_supergroup(group_mcp):
+    telegram = OwnerViewTelegram()
+    telegram.protected = False
+    telegram.rows.append(message(
+        45, telegram.supergroup, media=types.MessageMediaDocument(
+            document=types.Document(
+                122, 774, b"file-reference", NOW, "application/pdf", 150_000_000, 2,
+                [types.DocumentAttributeFilename("synthetic.pdf")],
+            )
+        )
+    ))
+    call = group_mcp(telegram, -GROUP)
+    catalog = await call(DIALOGS_TOOL, kind="supergroup")
+    selector = {"peer_ref": catalog["items"][0]["peer_ref"], "message_id": 45}
+    media = await call(ATTACHMENT_TOOL, **selector)
+    assert "error" not in media, media
+    assert media["filename"] == "synthetic.pdf"
+    assert media["size"] == 150_000_000
+    assert media["download_url"].endswith("/mcp/personal/ru-group-attachment")
+    telegram.protected = True
+    assert (await call(ATTACHMENT_TOOL, **selector))["error"] == "group_attachment_protected"
 
 
 @pytest.mark.anyio
