@@ -46,6 +46,19 @@ def _file_block(index: int, length: int) -> bytes:
     return bytes([index % 256]) * length
 
 
+class TelegramBlocks:
+    def __init__(self, chunks, on_close):
+        self.chunks = chunks
+        self.on_close = on_close
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+    async def close(self):
+        self.on_close()
+
+
 class TelegramGroup:
     def __init__(self) -> None:
         self.protected = False
@@ -54,6 +67,7 @@ class TelegramGroup:
         self.document_id = 212
         self.returned_group = _GROUP
         self.downloads: list[int] = []
+        self.closed: list[int] = []
 
     async def get_input_entity(self, selector):
         if isinstance(selector, types.PeerChannel):
@@ -92,13 +106,15 @@ class TelegramGroup:
             ),
         )
 
-    async def iter_download(self, location, *, offset, request_size, limit):
+    def iter_download(self, location, *, offset, request_size, limit):
         assert location.id == self.document_id
         self.downloads.append(offset)
         length = min(_SIZE - offset, MEDIA_BLOCK)
         block = _file_block(offset // MEDIA_BLOCK, length)
-        for start in range(0, length, request_size):
-            yield block[start:start + request_size]
+        chunks = (
+            block[start:start + request_size] for start in range(0, length, request_size)
+        )
+        return TelegramBlocks(chunks, lambda: self.closed.append(offset))
 
 
 def _tokens(subject: str = "owner") -> RxTokens:
@@ -156,7 +172,7 @@ async def test_exact_document_requires_current_group_and_message_access():
     telegram.document_id += 1
     with pytest.raises(CommandRuntimeError, match="group_attachment_unavailable"):
         await _read(telegram, block)
-    assert telegram.downloads == [101 * MEDIA_BLOCK]
+    assert telegram.downloads == telegram.closed == [101 * MEDIA_BLOCK]
 
 
 @pytest.mark.parametrize("link", [

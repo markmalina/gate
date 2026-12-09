@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import re
 import unicodedata
 from hashlib import sha256
@@ -261,15 +260,17 @@ async def _read_block(client: Any, location: Any, offset: int, size: int) -> str
     size_to_read = min(MEDIA_BLOCK, size - offset)
     chunk_size = media_chunk_size()
     data = bytearray()
+    chunks = client.iter_download(
+        location, offset=offset, request_size=chunk_size,
+        limit=(size_to_read + chunk_size - 1) // chunk_size,
+    )
     try:
-        async with contextlib.aclosing(client.iter_download(
-            location, offset=offset, request_size=chunk_size,
-            limit=(size_to_read + chunk_size - 1) // chunk_size,
-        )) as chunks:
-            async for chunk in chunks:
-                data.extend(chunk[:size_to_read - len(data)])
+        async for chunk in chunks:
+            data.extend(chunk[:size_to_read - len(data)])
     except (OSError, TimeoutError):
         raise CommandRuntimeError(_INTERRUPTED) from None
+    finally:
+        await chunks.close()
     if len(data) != size_to_read:
         raise CommandRuntimeError(_INTERRUPTED)
     return base64.b64encode(data).decode("ascii")
