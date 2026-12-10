@@ -103,6 +103,10 @@ from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
     TEXT_INPUTS,
     TEXT_PATH,
+    VIDEO_EXECUTE,
+    VIDEO_EXECUTE_TIMEOUT,
+    VIDEO_INPUTS,
+    VIDEO_SESSION_TIMEOUT,
     DocumentExecute,
     DocumentPrepare,
     DocumentResult,
@@ -110,6 +114,8 @@ from app.personal_telegram.ru_text_contract import (
     TextExecute,
     TextPrepare,
     TextResult,
+    VideoPrepare,
+    VideoResult,
 )
 from app.personal_telegram.ru_text_journal import RuTextJournal
 from app.personal_telegram.ru_text_telegram import TelegramRuText
@@ -774,7 +780,7 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
     try:
         from telethon.errors import FloodWaitError, RPCError  # type: ignore[import-untyped]
 
-        async with asyncio.timeout(25):
+        async with asyncio.timeout(VIDEO_EXECUTE_TIMEOUT if name == VIDEO_EXECUTE else 25):
             principal = await authenticate_mcp_oauth(
                 authorization=request.headers.get("Authorization"),
                 settings=config.oauth_settings(),
@@ -876,6 +882,11 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 async def with_text[T](
                     action: Callable[[TelegramRuText], Awaitable[T]],
                 ) -> T:
+                    if name == VIDEO_EXECUTE:
+                        return await worker.ru_text_once(
+                            action, by_id=config.by_peer_id, group_id=config.group_peer_id,
+                            operation_timeout=VIDEO_SESSION_TIMEOUT,
+                        )
                     return await worker.ru_text_once(
                         action, by_id=config.by_peer_id, group_id=config.group_peer_id,
                     )
@@ -884,11 +895,13 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 refs = tokens_for("dialog-catalog")
                 random_key = config.key("ru-text-random")
                 try:
-                    if isinstance(query, (DocumentPrepare, DocumentExecute, DocumentResult)):
+                    if isinstance(query, (
+                        DocumentPrepare, DocumentExecute, DocumentResult, VideoPrepare, VideoResult,
+                    )):
                         return await RuDocumentBridge(
                             RuDocumentJournal(journal.store, approval, random_key, namespace),
                             refs, with_text, rx_id=config.rx_bot_id,
-                            file_hosts=config.rx_file_hosts,
+                            file_hosts=config.rx_file_hosts, video=name in VIDEO_INPUTS,
                         ).call(query)
                     assert isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult))
                     return await RuTextBridge(

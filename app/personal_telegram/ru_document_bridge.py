@@ -1,8 +1,9 @@
-"""Prepare, send and reconcile Work documents using the owner RU session."""
+"""Prepare, send and reconcile Work files using the owner RU session."""
 
 import asyncio
 import hashlib
 import re
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4, uuid5
@@ -15,8 +16,15 @@ from app.personal_telegram.ru_document_journal import RuDocumentJournal
 from app.personal_telegram.ru_document_telegram import TelegramRuDocuments
 from app.personal_telegram.ru_history import HistoryTarget, target_from_peer_ref
 from app.personal_telegram.ru_text_bridge import _DENIAL_TYPES, _SEND_DENIALS, WithTelegramText
-from app.personal_telegram.ru_text_contract import DocumentExecute, DocumentPrepare, DocumentResult
+from app.personal_telegram.ru_text_contract import (
+    DocumentExecute,
+    DocumentPrepare,
+    DocumentResult,
+    VideoPrepare,
+    VideoResult,
+)
 from app.personal_telegram.ru_text_telegram import TelegramRuText, text_peer
+from app.personal_telegram.ru_video_metadata import probe_mp4
 from app.personal_telegram.rx_bridge import safe_code
 from app.personal_telegram.rx_operations import (
     RU_TEXT_FLOOD_WAIT,
@@ -25,11 +33,20 @@ from app.personal_telegram.rx_operations import (
     canonical,
     load_work_files,
 )
+from app.personal_telegram.rx_telegram import Upload
 
-_APPROVAL_PURPOSE = "ru-documents-v1"
 _DOCUMENT_DENIALS = {
     "CHAT_SEND_DOCS_FORBIDDEN", "CHAT_SEND_MEDIA_FORBIDDEN", "FILE_REFERENCE_EXPIRED",
     "MEDIA_CAPTION_TOO_LONG", "MEDIA_INVALID", "MEDIA_EMPTY", "PEER_ID_INVALID",
+}
+_VIDEO_DENIALS = {
+    "CHAT_SEND_VIDEOS_FORBIDDEN", "VIDEO_CONTENT_TYPE_INVALID", "VIDEO_FILE_INVALID",
+    *_DOCUMENT_DENIALS, *_SEND_DENIALS,
+}
+_VIDEO_DENIAL_CODES = {
+    key: f"ru_video_{code.lower()}"
+    for code in _VIDEO_DENIALS
+    for key in (code, "".join(part.title() for part in code.split("_")) + "Error")
 }
 _DOCUMENT_DENIAL_TYPES = {
     "".join(part.title() for part in code.split("_")) + "Error" for code in _DOCUMENT_DENIALS
@@ -39,27 +56,34 @@ _DOCUMENT_DENIAL_TYPES = {
 class RuDocumentBridge:
     def __init__(
         self, journal: RuDocumentJournal, refs: RxTokens, with_telegram: WithTelegramText,
-        *, rx_id: int | None, file_hosts: tuple[str, ...],
+        *, rx_id: int | None, file_hosts: tuple[str, ...], video: bool = False,
     ) -> None:
         self.journal = journal
         self.refs = refs
         self.with_telegram = with_telegram
         self.rx_key = f"user:{rx_id}" if rx_id is not None else None
         self.file_hosts = file_hosts
+        self.video = video
+        self.action = "video" if video else "documents"
+        self.approval_purpose = f"ru-{self.action}-v1"
+        self.peer_kind = "person" if video else "bot"
 
     async def call(
-        self, query: DocumentPrepare | DocumentExecute | DocumentResult,
+        self,
+        query: DocumentPrepare | VideoPrepare | DocumentExecute | DocumentResult | VideoResult,
     ) -> dict[str, Any]:
-        if isinstance(query, DocumentPrepare):
+        if isinstance(query, (DocumentPrepare, VideoPrepare)):
             return await self.prepare(query)
         if isinstance(query, DocumentExecute):
             return await self.execute(query)
         return await self.result(query)
 
-    async def prepare(self, query: DocumentPrepare) -> dict[str, Any]:
+    async def prepare(self, query: DocumentPrepare | VideoPrepare) -> dict[str, Any]:
         target = target_from_peer_ref(query.peer_ref, self.refs)
-        if target.entry.kind != "bot":
-            raise CommandRuntimeError("ru_document_bot_required")
+        if target.entry.kind != self.peer_kind:
+            raise CommandRuntimeError(
+                "ru_video_person_required" if self.video else "ru_document_bot_required"
+            )
         if any(
             not file.file_name or file.file_name in {".", ".."}
             or re.search(r"[/\\\x00-\x1f\x7f]", file.file_name)
@@ -67,31 +91,42 @@ class RuDocumentBridge:
         ):
             raise CommandRuntimeError("rx_work_file_name_invalid")
         peer_key = text_peer(target).key
-        captions = query.captions if query.captions is not None else [""] * len(query.files)
+        if isinstance(query, VideoPrepare):
+            captions = [query.caption]
+        else:
+            captions = query.captions if query.captions is not None else [""] * len(query.files)
         operation = uuid5(
             self.journal.store.scope.binding_id,
-            f"ru-documents:{self.journal.namespace}:{query.request_key}",
+            f"ru-{self.action}:{self.journal.namespace}:{query.request_key}",
         )
         row = await self.journal.lookup(operation)
+        files = []
+        if row is None or self.video:
+            files = [self.normalized_file(file) for file in
+                     await load_work_files(query.files, self.file_hosts)]
         if row is None:
-            files = await load_work_files(query.files, self.file_hosts)
+            video = await probe_mp4(files[0]) if self.video else None
 
             async def resolve(telegram: TelegramRuText) -> dict[str, Any]:
-                _, recipient = await TelegramRuDocuments(telegram).resolve(target)
+                _, recipient = await TelegramRuDocuments(telegram, video=self.video).resolve(target)
                 return recipient
 
             recipient = await self.with_telegram(resolve)
             manifest = [file.public() for file in files]
-            fingerprint = hashlib.sha256(canonical([peer_key, captions, manifest])).hexdigest()
+            payload: list[Any] = [peer_key, captions, manifest]
+            if video is not None:
+                payload.append(video)
+            fingerprint = hashlib.sha256(canonical(payload)).hexdigest()
             row = await self.journal.prepare_draft(operation, fingerprint, peer_key, {
                 "target": target.dump(),
                 "documents": [
-                    {"file": file, "caption": caption, "status": "pending"}
+                    {"file": file, "caption": caption, "status": "pending",
+                     **({"video": video} if video is not None else {})}
                     for file, caption in zip(manifest, captions, strict=True)
                 ],
                 "receipt": {
-                    "action": "documents", "account": "RU", "target_ref": query.peer_ref,
-                    "peer_kind": "bot", "recipient": recipient,
+                    "action": self.action, "account": "RU", "target_ref": query.peer_ref,
+                    "peer_kind": self.peer_kind, "recipient": recipient,
                 },
             })
             if row.fingerprint != fingerprint:
@@ -102,6 +137,9 @@ class RuDocumentBridge:
             or [item["file"]["filename"] for item in documents] != [
                 file.file_name for file in query.files
             ]
+            or (self.video and [item["file"] for item in documents] != [
+                file.public() for file in files
+            ])
         ):
             raise CommandRuntimeError("request_key_payload_conflict")
         if _utc(row.expires_at) <= utc_now():
@@ -111,12 +149,15 @@ class RuDocumentBridge:
             expires_at = _utc(row.expires_at).isoformat()
             receipt.update(
                 approval=self.journal.tokens.encode({
-                    "purpose": _APPROVAL_PURPOSE, "operation": operation.hex,
+                    "purpose": self.approval_purpose, "operation": operation.hex,
                     "digest": row.fingerprint, "expires_at": expires_at,
                 }),
                 expires_at=expires_at,
             )
         return receipt
+
+    def normalized_file(self, file: Upload) -> Upload:
+        return replace(file, mime_type="video/mp4") if self.video else file
 
     async def execute(self, query: DocumentExecute) -> dict[str, Any]:
         from telethon.errors import (  # type: ignore[import-untyped]
@@ -127,7 +168,7 @@ class RuDocumentBridge:
 
         try:
             ticket = self.journal.tokens.decode(query.approval)
-            if ticket["purpose"] != _APPROVAL_PURPOSE or not isinstance(ticket["digest"], str):
+            if ticket["purpose"] != self.approval_purpose or not isinstance(ticket["digest"], str):
                 raise ValueError("Wrong ticket")
             operation = UUID(hex=ticket["operation"])
         except (CommandRuntimeError, KeyError, TypeError, ValueError):
@@ -136,6 +177,8 @@ class RuDocumentBridge:
         if previous is None or previous.fingerprint != ticket["digest"]:
             raise CommandRuntimeError("ru_text_approval_invalid")
         data = self.journal.meta(previous)
+        if data["receipt"]["action"] != self.action:
+            raise CommandRuntimeError("ru_text_approval_invalid")
         # Work uploads local paths anew for each tool call. Names check the
         # requested slots, and each pending file is checked by content below.
         if [item["file"]["filename"] for item in data["documents"]] != [
@@ -159,10 +202,18 @@ class RuDocumentBridge:
             index for index, item in enumerate(data["documents"]) if item["status"] != "delivered"
         )
         in_send = False
+        ready_video: Upload | None = None
+
+        async def approved_file(position: int) -> Upload:
+            (uploaded,) = await load_work_files([query.files[position]], self.file_hosts)
+            file = self.normalized_file(uploaded)
+            if file.public() != data["documents"][position]["file"]:
+                raise CommandRuntimeError("ru_document_files_changed")
+            return file
 
         async def dispatch(telegram: TelegramRuText) -> None:
             nonlocal index, in_send
-            api = TelegramRuDocuments(telegram)
+            api = TelegramRuDocuments(telegram, video=self.video)
             dialog, _ = await api.resolve(target)
             last_delivered = 0
             for position, item in enumerate(data["documents"]):
@@ -170,10 +221,8 @@ class RuDocumentBridge:
                     last_delivered = item["message_id"]
                     continue
                 index = position
-                file, = await load_work_files([query.files[index]], self.file_hosts)
-                if file.public() != item["file"]:
-                    raise CommandRuntimeError("ru_document_files_changed")
-                document = await api.upload(dialog, file)
+                file = ready_video or await approved_file(position)
+                document = await api.upload(dialog, file, item.get("video"))
                 head = max(last_delivered, await api.head(dialog))
                 await self.journal.arm_document(operation, claim, index, document.id, head)
                 in_send = True
@@ -190,6 +239,8 @@ class RuDocumentBridge:
                 last_delivered = found[0]
 
         try:
+            if self.video:
+                ready_video = await approved_file(index)
             await self.with_telegram(dispatch)
         except (FloodWaitError, SlowModeWaitError) as exc:
             code = RU_TEXT_SLOW_MODE if isinstance(exc, SlowModeWaitError) else RU_TEXT_FLOOD_WAIT
@@ -197,12 +248,21 @@ class RuDocumentBridge:
                 operation, claim, index, code, definite=in_send, wait=(code, exc.seconds),
             )
         except RPCError as exc:
+            video_denial = None
+            if self.video:
+                video_denial = (
+                    _VIDEO_DENIAL_CODES.get(exc.message)
+                    or _VIDEO_DENIAL_CODES.get(type(exc).__name__)
+                )
             denied = in_send and (
-                exc.message in (_SEND_DENIALS | _DOCUMENT_DENIALS)
+                video_denial is not None or exc.message in (_SEND_DENIALS | _DOCUMENT_DENIALS)
                 or type(exc).__name__ in (_DENIAL_TYPES | _DOCUMENT_DENIAL_TYPES)
             )
             await self.journal.stopped(
-                operation, claim, index, "ru_document_telegram_error", definite=denied,
+                operation, claim, index,
+                video_denial or ("ru_video_telegram_error" if self.video
+                                 else "ru_document_telegram_error"),
+                definite=denied,
             )
         except (CommandRuntimeError, httpx.HTTPError, TimeoutError, OSError) as exc:
             code = (
@@ -232,7 +292,7 @@ class RuDocumentBridge:
         )
 
         async def readback(telegram: TelegramRuText) -> tuple[int, datetime] | None:
-            api = TelegramRuDocuments(telegram)
+            api = TelegramRuDocuments(telegram, video=self.video)
             dialog, _ = await api.resolve(HistoryTarget.load(data["target"]))
             return await api.verify(dialog, item)
 
@@ -244,18 +304,18 @@ class RuDocumentBridge:
             await self.journal.delivered(operation, None, index, *found)
         return await self.journal.result(operation)
 
-    async def result(self, query: DocumentResult) -> dict[str, Any]:
+    async def result(self, query: DocumentResult | VideoResult) -> dict[str, Any]:
         from telethon.errors import RPCError
 
         operation = UUID(hex=query.operation_id.removeprefix("ru_text_"))
         row = await self.journal.lookup(operation)
-        if row is None or self.journal.meta(row)["receipt"].get("action") != "documents":
+        if row is None or self.journal.meta(row)["receipt"].get("action") != self.action:
             raise CommandRuntimeError("ru_text_operation_not_found")
         receipt = await self.journal.result(operation)
         if query.reconcile and receipt["state"] == "unknown":
             receipt = await self.reconcile(operation, receipt)
         identifiers = receipt["telegram_message_ids"]
-        if not query.check_bot_replies or not identifiers:
+        if not isinstance(query, DocumentResult) or not query.check_bot_replies or not identifiers:
             return receipt
         target = HistoryTarget.load(self.journal.meta(row)["target"])
 

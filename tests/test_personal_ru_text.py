@@ -360,7 +360,7 @@ async def test_expired_dispatch_after_restart_is_fenced_by_attempt_checkpoint(jo
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("kind", ["text", "forward", "documents"])
+@pytest.mark.parametrize("kind", ["text", "forward", "documents", "video"])
 @pytest.mark.parametrize(
     "response_mode", ["normal", "lost", "malformed", "invalid", "http_error", "worker_error"],
 )
@@ -376,12 +376,16 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         query = await draft_for(telegram, [13], key="wire")
         prepare_name = FORWARD_PREPARE
         send_calls = telegram.sent
-    elif kind == "documents":
+    elif kind in {"documents", "video"}:
         from app.personal_telegram import ru_document_bridge
         from app.personal_telegram.ru_text_contract import (
             DOCUMENT_EXECUTE,
             DOCUMENT_PREPARE,
             DOCUMENT_RESULT,
+            VIDEO_EXECUTE,
+            VIDEO_PREPARE,
+            VIDEO_RESULT,
+            VideoPrepare,
         )
         from app.personal_telegram.rx_contract import WorkFile
         from app.personal_telegram.rx_telegram import Upload
@@ -389,26 +393,40 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         from test_personal_ru_documents import DocumentTelegram
         from test_personal_ru_documents import prepare as prepare_documents
 
-        telegram = DocumentTelegram()
+        video = kind == "video"
+        telegram = DocumentTelegram(BY if video else BOT)
+        name, mime = ("test.mp4", "video/mp4") if video else ("test.pdf", "application/pdf")
         work_file = WorkFile(
             download_url="https://files.oaiusercontent.com/test?fixture=1",
-            file_id="file_test", file_name="test.pdf", mime_type="application/pdf",
+            file_id="file_test", file_name=name, mime_type=mime,
         )
         execute_upload = work_file.model_copy(update={
             "file_id": "file_execute_upload",
             "download_url": "https://files.oaiusercontent.com/test?fixture=2",
         })
         execute_files = {"files": [execute_upload.model_dump()]}
-        query = prepare_documents([work_file])
-        prepare_name, execute_name, result_name = (
-            DOCUMENT_PREPARE, DOCUMENT_EXECUTE, DOCUMENT_RESULT,
-        )
+        if video:
+            query = VideoPrepare(
+                request_key="one-video", peer_ref=target(types.PeerUser(BY), "person"),
+                files=[work_file], caption="Проверка",
+            )
+            prepare_name, execute_name, result_name = VIDEO_PREPARE, VIDEO_EXECUTE, VIDEO_RESULT
+        else:
+            query = prepare_documents([work_file])
+            prepare_name, execute_name, result_name = (
+                DOCUMENT_PREPARE, DOCUMENT_EXECUTE, DOCUMENT_RESULT,
+            )
         send_calls = telegram.sends
 
         async def load_files(*_):
-            return [Upload("test.pdf", "application/pdf", "fixture", b"fixture")]
+            return [Upload(name, mime, "fixture", b"fixture")]
+
+        async def probe(_):
+            return {"duration": 1.0, "width": 48, "height": 84, "has_audio": False,
+                    "supports_streaming": True}
 
         monkeypatch.setattr(ru_document_bridge, "load_work_files", load_files)
+        monkeypatch.setattr(ru_document_bridge, "probe_mp4", probe)
     else:
         telegram = Telegram()
         query = prepare("wire")

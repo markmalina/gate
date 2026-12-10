@@ -23,7 +23,12 @@ from app.core.config import Settings, get_settings
 from app.personal_telegram.by_contract import BY_PREPARE
 from app.personal_telegram.group_contract import GROUP_PREPARE
 from app.personal_telegram.owner_media_contract import OWNER_MEDIA_PREPARE
-from app.personal_telegram.ru_text_contract import DOCUMENT_PREPARE, FORWARD_PREPARE, TEXT_PREPARE
+from app.personal_telegram.ru_text_contract import (
+    DOCUMENT_PREPARE,
+    FORWARD_PREPARE,
+    TEXT_PREPARE,
+    VIDEO_PREPARE,
+)
 from app.personal_telegram.rx_contract import RX_PREPARE
 
 MCP_TOOL_OUTPUT_SCHEMAS["gate_get_reply_context"] = FEED_REPLY_CONTEXT_OUTPUT_SCHEMA
@@ -51,6 +56,7 @@ MCP_READ_ONLY_SCOPES = [
 _DRAFT_PREPARATION_TOOLS = {
     BY_PREPARE, GROUP_PREPARE, OWNER_MEDIA_PREPARE, RX_PREPARE, TEXT_PREPARE, FORWARD_PREPARE,
     DOCUMENT_PREPARE,
+    VIDEO_PREPARE,
 }
 
 

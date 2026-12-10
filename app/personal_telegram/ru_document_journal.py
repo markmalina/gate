@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import RuntimeOperationRow, _utc
-from app.personal_telegram.ru_text_journal import _TICKET_TTL, RuTextJournal
+from app.personal_telegram.ru_text_journal import _TICKET_TTL, FILE_SEND_ACTIONS, RuTextJournal
 from app.personal_telegram.rx_operations import RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE
 
 
@@ -19,7 +19,7 @@ class RuDocumentJournal(RuTextJournal):
         data = self.meta(row)
         items = [
             {
-                **item["file"], "caption": item["caption"], "index": index,
+                **item["file"], **item.get("video", {}), "caption": item["caption"], "index": index,
                 "delivery_status": item["status"], "error": item.get("error"),
                 "telegram_message_id": (
                     item.get("message_id") if item["status"] == "delivered" else None
@@ -41,7 +41,8 @@ class RuDocumentJournal(RuTextJournal):
                 _utc(row.available_at).isoformat()
                 if row.error_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE} else None
             ),
-            "bot_replies": {"status": "not_checked", "messages": []},
+            **({"bot_replies": {"status": "not_checked", "messages": []}}
+               if data["receipt"]["action"] == "documents" else {}),
         }
 
     @asynccontextmanager
@@ -51,7 +52,7 @@ class RuDocumentJournal(RuTextJournal):
         async with self.store.sessions.begin() as db:
             row = await self.lock(db, operation)
             data = self.meta(row)
-            if data["receipt"].get("action") != "documents":
+            if data["receipt"].get("action") not in FILE_SEND_ACTIONS:
                 raise CommandRuntimeError("ru_text_operation_not_found")
             yield row, data
             row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)

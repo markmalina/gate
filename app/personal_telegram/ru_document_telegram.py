@@ -1,4 +1,4 @@
-"""Upload and verify separate MTProto documents in a private bot dialog."""
+"""Upload and verify MTProto files in exact private dialogs."""
 
 from datetime import UTC, datetime
 from typing import Any
@@ -12,49 +12,68 @@ from app.personal_telegram.ru_history import (
     matches_message,
 )
 from app.personal_telegram.ru_text_telegram import TelegramRuText
+from app.personal_telegram.ru_video_metadata import VideoMetadata
 from app.personal_telegram.rx_telegram import Upload
 
 _HISTORY_LIMIT = 40
 
 
 class TelegramRuDocuments:
-    def __init__(self, telegram: TelegramRuText) -> None:
+    def __init__(self, telegram: TelegramRuText, *, video: bool = False) -> None:
         self.telegram = telegram
         self.client = telegram.client
+        self.video = video
 
     async def resolve(self, target: HistoryTarget) -> tuple[ResolvedHistory, dict[str, Any]]:
         from telethon.tl import types  # type: ignore[import-untyped]
 
-        if target.entry.kind != "bot":
-            raise CommandRuntimeError("ru_document_bot_required")
+        kind = "person" if self.video else "bot"
+        if target.entry.kind != kind:
+            raise CommandRuntimeError(
+                "ru_video_person_required" if self.video else "ru_document_bot_required"
+            )
         dialog = await self.telegram.resolve_readback(target)
-        bot = await self.client.get_entity(dialog.peer)
+        user = await self.client.get_entity(dialog.peer)
         if (
-            not isinstance(bot, types.User) or not bot.bot or bot.deleted
-            or bot.id != target.peer_id
+            not isinstance(user, types.User) or bool(user.bot) != (kind == "bot")
+            or user.deleted or user.id != target.peer_id
         ):
             raise CommandRuntimeError("ru_text_peer_unavailable")
         return dialog, {
-            "username": getattr(bot, "username", None),
+            "username": user.username,
             "display_name": " ".join(
-                name for name in (bot.first_name, bot.last_name) if name
+                name for name in (user.first_name, user.last_name) if name
             )[:128],
+            **({"verified_owner_by": user.id == self.telegram.by_id} if self.video else {}),
         }
 
-    async def upload(self, dialog: ResolvedHistory, file: Upload) -> Any:
+    async def upload(
+        self, dialog: ResolvedHistory, file: Upload, video: VideoMetadata | None = None,
+    ) -> Any:
         from telethon.tl import functions, types
 
         uploaded = await self.client.upload_file(file.data, file_name=file.filename)
+        attributes: list[Any] = [types.DocumentAttributeFilename(file.filename)]
+        if video is not None:
+            attributes.append(types.DocumentAttributeVideo(
+                video["duration"], video["width"], video["height"],
+                supports_streaming=video["supports_streaming"], nosound=not video["has_audio"],
+            ))
         media = await self.client(functions.messages.UploadMediaRequest(
             peer=dialog.peer,
             media=types.InputMediaUploadedDocument(
-                file=uploaded, mime_type=file.mime_type, force_file=True,
-                attributes=[types.DocumentAttributeFilename(file.filename)],
+                file=uploaded, mime_type=file.mime_type, force_file=video is None,
+                nosound_video=video is not None and not video["has_audio"], attributes=attributes,
             ),
         ))
         document = getattr(media, "document", None)
-        if document is None or not document_matches(document, file.public()):
-            raise CommandRuntimeError("ru_document_upload_unconfirmed")
+        if document is None or not document_matches(
+            document, file.public(), video=video is not None,
+        ):
+            raise CommandRuntimeError(
+                "ru_video_upload_unconfirmed" if video is not None
+                else "ru_document_upload_unconfirmed"
+            )
         return types.InputDocument(document.id, document.access_hash, document.file_reference)
 
     async def head(self, dialog: ResolvedHistory) -> int:
@@ -108,7 +127,7 @@ class TelegramRuDocuments:
             and getattr(row, "reply_to", None) is None
             and isinstance(row.date, datetime) and row.date.utcoffset() is not None
             and getattr(document, "id", None) == item["document_id"]
-            and document_matches(document, item["file"])
+            and document_matches(document, item["file"], video="video" in item)
         )
 
     async def bot_replies(
@@ -138,7 +157,7 @@ class TelegramRuDocuments:
         }
 
 
-def document_matches(document: Any, file: dict[str, Any]) -> bool:
+def document_matches(document: Any, file: dict[str, Any], *, video: bool = False) -> bool:
     from telethon.tl import types
 
     if not isinstance(document, types.Document):
@@ -147,4 +166,12 @@ def document_matches(document: Any, file: dict[str, Any]) -> bool:
         attr.file_name for attr in document.attributes
         if isinstance(attr, types.DocumentAttributeFilename)
     ]
-    return bool(names == [file["filename"]] and document.size == file["size"])
+    if names != [file["filename"]] or document.size != file["size"]:
+        return False
+    return not video or (
+        document.mime_type == "video/mp4"
+        and any(isinstance(attr, types.DocumentAttributeVideo) and not attr.round_message
+                for attr in document.attributes)
+        and not any(isinstance(attr, types.DocumentAttributeAnimated)
+                    for attr in document.attributes)
+    )

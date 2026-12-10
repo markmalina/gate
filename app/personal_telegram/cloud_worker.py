@@ -514,6 +514,7 @@ class RuCloudWorker:
     async def ru_text_once[T](
         self, action: Callable[[TelegramRuText], Awaitable[T]], *,
         by_id: int | None, group_id: int | None,
+        operation_timeout: float | None = None,
     ) -> T:
         from telethon.errors import RPCError
 
@@ -523,7 +524,9 @@ class RuCloudWorker:
             telegram = client.ru_text(owner_id=self.expected_owner, by_id=by_id, group_id=group_id)
             return await action(telegram)
 
-        return await self._run_read(call, passthrough=(RPCError,))
+        return await self._run_read(
+            call, passthrough=(RPCError,), operation_timeout=operation_timeout,
+        )
 
     async def rx_once[T](
         self, function: Callable[[TelegramRx], Awaitable[T]], *, bot_id: int,
@@ -587,13 +590,18 @@ class RuCloudWorker:
 
     async def _run_read[T](
         self, operation: Callable[[RuntimeClient], Awaitable[T]],
-        *, passthrough: tuple[type[Exception], ...] = (),
+        *, passthrough: tuple[type[Exception], ...] = (), operation_timeout: float | None = None,
     ) -> T:
         if not self.enabled or self.saved_messages is not None:
             raise CommandRuntimeError("saved_messages_read_disabled")
+        # A temporary session must finish its action and disconnect within its renewed lease.
+        if operation_timeout is not None:
+            operation_timeout = min(
+                operation_timeout, self.ttl.total_seconds() - self.disconnect_timeout,
+            )
         if self.shared_mode:
             try:
-                async with asyncio.timeout(self.startup_timeout):
+                async with asyncio.timeout(operation_timeout or self.startup_timeout):
                     return await self.shared_call(lambda client, _: operation(client))
             except CommandRuntimeError:
                 raise
@@ -607,23 +615,27 @@ class RuCloudWorker:
         except TimeoutError:
             raise CommandRuntimeError("session_owner_unavailable") from None
         try:
-            return await self._run_with_temporary_owner(operation, passthrough=passthrough)
+            return await self._run_with_temporary_owner(
+                operation, passthrough=passthrough, operation_timeout=operation_timeout,
+            )
         finally:
             self._on_demand_lock.release()
 
     async def _run_with_temporary_owner[T](
         self, operation: Callable[[RuntimeClient], Awaitable[T]], *,
-        passthrough: tuple[type[Exception], ...],
+        passthrough: tuple[type[Exception], ...], operation_timeout: float | None,
     ) -> T:
         token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
         client: RuntimeClient | None = None
         try:
-            async with asyncio.timeout(self.startup_timeout):
+            async with asyncio.timeout(self.startup_timeout) as deadline:
                 client = self.client_factory(await self._open_session(token))
                 await self._connect_verified(client)
                 await self.store.renew_owner(
                     token, now=self.clock(), ttl=self.ttl, health="ready", verified=True
                 )
+                if operation_timeout is not None:
+                    deadline.reschedule(asyncio.get_running_loop().time() + operation_timeout)
                 result = await operation(client)
                 await self.store.renew_owner(token, now=self.clock(), ttl=self.ttl, health="ready")
                 return result
