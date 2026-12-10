@@ -152,7 +152,7 @@ async def read_group_attachment(
             except (CommandRuntimeError, ValueError, KeyError, TypeError):
                 raise CommandRuntimeError("group_attachment_ref_invalid_or_expired") from None
         elif query.message_link is not None:
-            selector, message_id = parse_group_message_link(query.message_link)
+            selector, message_id, _ = parse_group_message_link(query.message_link)
             target = await resolve_group_target(client, selector)
         elif query.message_ref is not None:
             target, message_id = target_from_message_ref(query.message_ref, tokens)

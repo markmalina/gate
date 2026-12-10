@@ -271,13 +271,13 @@ class ResolvedHistory:
     owner_view: bool = False
 
 
-def parse_group_message_link(link: str) -> tuple[int | str, int]:
+def parse_group_message_link(link: str) -> tuple[int | str, int, int | None]:
     # Web K uses a marked chat ID for exact messages in basic groups.
     web_group = re.fullmatch(
         r"https://web\.telegram\.org/k/#(-[1-9][0-9]{0,11})\?message=([1-9][0-9]{0,9})", link,
     )
     if web_group is not None and int(web_group[2]) <= 2**31 - 1:
-        return int(web_group[1]), int(web_group[2])
+        return int(web_group[1]), int(web_group[2]), None
     url = urlsplit(link)
     if (
         url.scheme != "https" or url.netloc not in {"t.me", "telegram.me"}
@@ -305,7 +305,8 @@ def parse_group_message_link(link: str) -> tuple[int | str, int]:
     for value in [*numbers, *params.get("thread", [])]:
         if not re.fullmatch(r"[1-9][0-9]{0,9}", value) or int(value) > 2**31 - 1:
             raise ValueError("Invalid Telegram message or topic ID")
-    return peer, int(numbers[-1])
+    thread = numbers[0] if len(numbers) == 2 else params.get("thread", [None])[0]
+    return peer, int(numbers[-1]), int(thread) if thread is not None else None
 
 
 async def resolve_group_target(client: Any, selector: int | str) -> HistoryTarget:
@@ -623,7 +624,9 @@ def message_protection_reason(
     return "chat" if dialog.restricted else None
 
 
-def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem | None:
+def _project(
+    dialog: ResolvedHistory, row: Any, tokens: RxTokens, *, requested_thread: int | None = None,
+) -> HistoryItem | None:
     from telethon import utils
     from telethon.tl import types
 
@@ -692,8 +695,11 @@ def _project(dialog: ResolvedHistory, row: Any, tokens: RxTokens) -> HistoryItem
         link = f"https://t.me/c/{channel_id}/{row.id}"
         if target.entry.kind == "supergroup" and owner_group_link:
             params = ["single"] if album is not None else []
-            if same_peer and type(topic) is int and 0 < topic <= _MAX_ID:
-                params.append(f"thread={topic}")
+            # Direct replies in non-forum discussions may omit reply_to_top_id.
+            # Preserve the admitted link's routing hint when Telegram omits the topic.
+            link_thread = topic if topic is not None else requested_thread
+            if same_peer and type(link_thread) is int and 0 < link_thread <= _MAX_ID:
+                params.append(f"thread={link_thread}")
             if params:
                 link += "?" + "&".join(params)
     author_ref = None if sender_id is None else tokens.encode({
@@ -917,8 +923,9 @@ async def _read_history(
     query = requested
     positions: list[HistoryPosition] = []
     if query.is_exact():
+        requested_thread = None
         if query.message_link is not None:
-            selector, message_id = parse_group_message_link(query.message_link)
+            selector, message_id, requested_thread = parse_group_message_link(query.message_link)
             if message_id > _MAX_ID:
                 raise CommandRuntimeError("history_message_not_found")
             target = await resolve_group_target(client, selector)
@@ -929,7 +936,10 @@ async def _read_history(
             client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
             owner_view=query.owner_view,
         )
-        exact = _project(dialog, await exact_message(client, dialog, message_id), tokens)
+        exact = _project(
+            dialog, await exact_message(client, dialog, message_id), tokens,
+            requested_thread=requested_thread,
+        )
         assert exact is not None
         return HistoryPage(
             state="ok", items=[exact], coverage="complete", next_cursor=None,

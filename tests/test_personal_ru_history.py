@@ -850,15 +850,20 @@ async def test_mcp_group_attachment_uses_history_worker_for_unenrolled_supergrou
 
 
 @pytest.mark.anyio
-async def test_exact_owner_card_opens_thread_while_protection_and_access_still_apply(group_mcp):
+@pytest.mark.parametrize("top_id", [40, None], ids=["provider-topic", "discussion-root"])
+async def test_exact_owner_card_opens_thread_while_protection_and_access_still_apply(
+    group_mcp, top_id,
+):
     telegram = OwnerViewTelegram()
     telegram.rows.append(message(
         45, telegram.supergroup, text="synthetic protected caption",
         media=types.MessageMediaDocument(),
         noforwards=True, post_author="synthetic protected signature", grouped_id=137,
-        reply_to=types.MessageReplyHeader(reply_to_msg_id=43, reply_to_top_id=40),
+        reply_to=types.MessageReplyHeader(reply_to_msg_id=40, reply_to_top_id=top_id),
     ))
-    thread_path_link = "https://t.me/c/304/40/45?single"
+    thread_path_link = "https://t.me/c/304/41/45?single" if top_id else (
+        "https://t.me/c/304/45?single&thread=40"
+    )
     open_link = "https://t.me/c/304/45?single&thread=40"
     call = group_mcp(telegram, None)
 
