@@ -2,10 +2,10 @@
 
 import httpx
 
+from app.core.watch_diary import OWNER_ID, REPOSITORY, REPOSITORY_ID, diary_issue_url
 from app.infrastructure.watch_voice_github import API, MarkInboxClient, WatchVoiceError, marker
 
 LEGACY_WRITER = "github-actions[bot]"
-REPOSITORY = "markmalina/mark"
 
 
 class AppInboxClient(MarkInboxClient):
@@ -25,12 +25,12 @@ class AppInboxClient(MarkInboxClient):
         if (
             not isinstance(repo, dict)
             or repo.get("full_name") != REPOSITORY
-            or repo.get("id") != 1336157811
+            or repo.get("id") != REPOSITORY_ID
             or repo.get("private") is not True
             or repo.get("archived") is not False
             or repo.get("has_issues") is not True
             or not isinstance(repo.get("owner"), dict)
-            or repo["owner"].get("id") != 23397294
+            or repo["owner"].get("id") != OWNER_ID
         ):
             raise WatchVoiceError("github_private_target_mismatch")
 
@@ -44,7 +44,7 @@ class AppInboxClient(MarkInboxClient):
             or not isinstance(user, dict)
             or user.get("login") not in (self.writer, self.legacy_writer)
             or issue.get("number") != number
-            or issue.get("html_url") != f"https://github.com/{REPOSITORY}/issues/{number}"
+            or issue.get("html_url") != diary_issue_url(number)
             or "pull_request" in issue
             or body.split("\n").count(marker(event_id, 0)) != 1
         ):
@@ -63,10 +63,11 @@ class AppInboxClient(MarkInboxClient):
             raise WatchVoiceError("github_watch_patch_deferred")
 
 
-    async def watch_issue_comments(self, number: int) -> list[str]:
+    async def watch_issue_comments(self, number: int) -> tuple[list[str], list[str]]:
         path = f"/repos/{REPOSITORY}/issues/{number}/comments?per_page=100"
-        url = f"https://github.com/{REPOSITORY}/issues/{number}#issuecomment-"
+        url = diary_issue_url(number) + "#issuecomment-"
         bodies: list[str] = []
+        owner_bodies: list[str] = []
         for page in range(1, self.reconciliation_pages + 1):
             values = await self._get(f"{path}&page={page}")
             if not isinstance(values, list):
@@ -74,7 +75,9 @@ class AppInboxClient(MarkInboxClient):
             for comment in values:
                 if not isinstance(comment, dict) or not isinstance(comment.get("user"), dict):
                     raise WatchVoiceError("github_watch_comment_read_invalid")
-                if comment["user"].get("login") not in (self.writer, self.legacy_writer):
+                author = comment["user"]
+                written_by_gate = author.get("login") in (self.writer, self.legacy_writer)
+                if not written_by_gate and author.get("id") != OWNER_ID:
                     continue
                 body, location = comment.get("body"), comment.get("html_url")
                 if (
@@ -83,7 +86,7 @@ class AppInboxClient(MarkInboxClient):
                     or not location.startswith(url)
                 ):
                     raise WatchVoiceError("github_watch_comment_read_invalid")
-                bodies.append(body)
+                (bodies if written_by_gate else owner_bodies).append(body)
             if len(values) < 100:
-                return bodies
+                return bodies, owner_bodies
         raise WatchVoiceError("github_reconciliation_page_limit")

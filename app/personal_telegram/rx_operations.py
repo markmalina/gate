@@ -8,6 +8,7 @@ import hmac
 import json
 import mimetypes
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
@@ -31,6 +32,7 @@ from app.personal_telegram.rx_contract import (
     RX,
     MediaSend,
     RxSend,
+    WorkFile,
     valid_work_file_host,
 )
 from app.personal_telegram.rx_telegram import Upload
@@ -105,14 +107,20 @@ class RxTokens:
 
 
 async def download_work_files(query: MediaSend, admitted_hosts: tuple[str, ...]) -> list[Upload]:
-    if not query.files:
+    return await load_work_files(query.files, admitted_hosts)
+
+
+async def load_work_files(
+    items: Sequence[WorkFile], admitted_hosts: tuple[str, ...],
+) -> list[Upload]:
+    if not items:
         return []
-    for item in query.files:
+    for item in items:
         check_work_file_origin(item.download_url, admitted_hosts)
     files = []
     total = 0
     async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as http:
-        for item in query.files:
+        for item in items:
             data = bytearray()
             async with http.stream("GET", item.download_url) as response:
                 if response.status_code != 200:

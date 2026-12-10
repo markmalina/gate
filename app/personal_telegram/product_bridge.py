@@ -78,6 +78,8 @@ from app.personal_telegram.owner_media_contract import (
     OwnerMediaTarget,
 )
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
+from app.personal_telegram.ru_document_bridge import RuDocumentBridge
+from app.personal_telegram.ru_document_journal import RuDocumentJournal
 from app.personal_telegram.ru_event_store import EVENT_BRIDGE_PATH, EventStore
 from app.personal_telegram.ru_events import RuEvents
 from app.personal_telegram.ru_group_attachment import (
@@ -101,10 +103,19 @@ from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
     TEXT_INPUTS,
     TEXT_PATH,
+    VIDEO_EXECUTE,
+    VIDEO_EXECUTE_TIMEOUT,
+    VIDEO_INPUTS,
+    VIDEO_SESSION_TIMEOUT,
+    DocumentExecute,
+    DocumentPrepare,
+    DocumentResult,
     ForwardPrepare,
     TextExecute,
     TextPrepare,
     TextResult,
+    VideoPrepare,
+    VideoResult,
 )
 from app.personal_telegram.ru_text_journal import RuTextJournal
 from app.personal_telegram.ru_text_telegram import TelegramRuText
@@ -769,7 +780,7 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
     try:
         from telethon.errors import FloodWaitError, RPCError  # type: ignore[import-untyped]
 
-        async with asyncio.timeout(25):
+        async with asyncio.timeout(VIDEO_EXECUTE_TIMEOUT if name == VIDEO_EXECUTE else 25):
             principal = await authenticate_mcp_oauth(
                 authorization=request.headers.get("Authorization"),
                 settings=config.oauth_settings(),
@@ -861,7 +872,7 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                     response.headers[HISTORY_STOP_HEADER] = page_history.coverage
                     result["coverage"] = "complete"
                 return result
-            if isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult)):
+            if request.url.path == TEXT_PATH:
                 def tokens_for(purpose: str) -> RxTokens:
                     return RxTokens(
                         base64.urlsafe_b64decode(config.key(purpose)),
@@ -871,17 +882,31 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 async def with_text[T](
                     action: Callable[[TelegramRuText], Awaitable[T]],
                 ) -> T:
+                    if name == VIDEO_EXECUTE:
+                        return await worker.ru_text_once(
+                            action, by_id=config.by_peer_id, group_id=config.group_peer_id,
+                            operation_timeout=VIDEO_SESSION_TIMEOUT,
+                        )
                     return await worker.ru_text_once(
                         action, by_id=config.by_peer_id, group_id=config.group_peer_id,
                     )
 
-                text_journal = RuTextJournal(
-                    journal.store, tokens_for("ru-text-approval"),
-                    config.key("ru-text-random"), namespace,
-                )
+                approval = tokens_for("ru-text-approval")
+                refs = tokens_for("dialog-catalog")
+                random_key = config.key("ru-text-random")
                 try:
+                    if isinstance(query, (
+                        DocumentPrepare, DocumentExecute, DocumentResult, VideoPrepare, VideoResult,
+                    )):
+                        return await RuDocumentBridge(
+                            RuDocumentJournal(journal.store, approval, random_key, namespace),
+                            refs, with_text, rx_id=config.rx_bot_id,
+                            file_hosts=config.rx_file_hosts, video=name in VIDEO_INPUTS,
+                        ).call(query)
+                    assert isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult))
                     return await RuTextBridge(
-                        text_journal, tokens_for("dialog-catalog"), with_text,
+                        RuTextJournal(journal.store, approval, random_key, namespace),
+                        refs, with_text,
                         rx_id=config.rx_bot_id,
                     ).call(query)
                 except FloodWaitError as exc:

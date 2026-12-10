@@ -8,15 +8,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.config import Settings
+from app.core.watch_diary import diary_issue_number
 from app.infrastructure.watch_app_inbox import AppInboxClient
 from app.infrastructure.watch_mark_transcript import WatchMarkTranscript, watch_transcript_readback
-from app.infrastructure.watch_voice_github import REPOSITORY, WatchVoiceError, marker
-from app.models.watch_voice import WatchEarlyCard, WatchVoiceNote
+from app.infrastructure.watch_voice_github import WatchVoiceError, marker
+from app.models.watch_voice import WatchEarlyCard, WatchVoiceNote, WatchWorkText
 
 EARLY_STATUS = "Статус: запись обнаружена; расшифровка ожидается."
 UPDATE_RETRY = timedelta(seconds=60)
@@ -45,6 +46,11 @@ class MarkUpdate:
     transcript: str | None
     pending_part: int | None
     pending_digest: str | None
+    detected_at: datetime
+    received_at: datetime | None
+    stopped_at: datetime | None
+    stop_reason: str | None
+    work_digest: str | None
 
     @property
     def phase(self) -> str:
@@ -78,26 +84,45 @@ def mark_publication_source() -> ColumnElement[bool]:
     )
 
 
+def _publication_version() -> ColumnElement[int]:
+    return case(
+        (
+            WatchWorkText.event_id.is_not(None),
+            func.coalesce(WatchVoiceNote.mark_publish_version, 0) + 1,
+        ),
+        else_=WatchVoiceNote.mark_publish_version,
+    )
+
+
 def _queue(scope: dict[str, str], *columns: Any) -> Any:
     return (
         select(*columns)
-        .select_from(WatchVoiceNote)
-        .join(WatchEarlyCard, and_(
-            WatchEarlyCard.id == WatchVoiceNote.id,
-            WatchEarlyCard.workspace_key == WatchVoiceNote.workspace_key,
-            WatchEarlyCard.account_id == WatchVoiceNote.account_id,
-            WatchEarlyCard.file_id == WatchVoiceNote.file_id,
-            WatchEarlyCard.revision == WatchVoiceNote.revision,
+        .select_from(WatchEarlyCard)
+        .outerjoin(WatchVoiceNote, and_(
+            WatchVoiceNote.id == WatchEarlyCard.id,
+            WatchVoiceNote.workspace_key == WatchEarlyCard.workspace_key,
+            WatchVoiceNote.account_id == WatchEarlyCard.account_id,
+            WatchVoiceNote.file_id == WatchEarlyCard.file_id,
+            WatchVoiceNote.revision == WatchEarlyCard.revision,
         ))
+        .outerjoin(WatchWorkText, WatchWorkText.event_id == WatchEarlyCard.id)
         .where(
-            WatchVoiceNote.workspace_key == scope["workspace_key"],
-            WatchVoiceNote.account_id == scope["account_id"],
-            mark_publication_source(),
-            WatchVoiceNote.mark_publish_version > 0,
+            WatchEarlyCard.workspace_key == scope["workspace_key"],
+            WatchEarlyCard.account_id == scope["account_id"],
+            or_(
+                and_(WatchWorkText.event_id.is_(None), mark_publication_source()),
+                and_(
+                    WatchWorkText.event_id.is_not(None),
+                    or_(
+                        WatchVoiceNote.id.is_(None),
+                        WatchVoiceNote.transcription_state == "rejected",
+                    ),
+                ),
+            ),
             WatchEarlyCard.state == "saved",
             WatchEarlyCard.issue_number.is_not(None),
             WatchEarlyCard.issue_url.is_not(None),
-            WatchVoiceNote.mark_publish_version > WatchEarlyCard.mark_published_version,
+            _publication_version() > WatchEarlyCard.mark_published_version,
             WatchEarlyCard.mark_update_blocked.is_(False),
             or_(
                 WatchEarlyCard.mark_update_retry_at.is_(None),
@@ -124,11 +149,23 @@ _STATUS_TEXT = {
 def mark_block(job: MarkUpdate, transcript: WatchMarkTranscript | None) -> str:
     state = job.phase
     lines = [f"Статус: {_STATUS_TEXT[state]}", f"ID Gate: `{job.event_id}`."]
+    if state in {"received", "starting", "recognizing"}:
+        since = job.recognition_started_at or job.received_at or job.detected_at
+        lines.append(f"Текущий этап с {since.replace(tzinfo=since.tzinfo or UTC).isoformat()}.")
+    if state in {"rejected", "unknown"}:
+        if job.stopped_at is not None:
+            stopped = job.stopped_at.replace(tzinfo=job.stopped_at.tzinfo or UTC)
+            detected = job.detected_at.replace(tzinfo=job.detected_at.tzinfo or UTC)
+            elapsed = max(0, round((stopped - detected).total_seconds()))
+            lines.append(f"Остановлено {stopped.isoformat()}, через {elapsed} с после обнаружения.")
+        if job.stop_reason and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", job.stop_reason):
+            lines.append(f"Причина Gate: `{job.stop_reason}`.")
     if state == "transcribed" and job.ready_at is not None:
         ready_at = job.ready_at
         if ready_at.tzinfo is None:
             ready_at = ready_at.replace(tzinfo=UTC)
-        lines.append(f"Текст сохранён в Gate: {ready_at.isoformat()}.")
+        origin = " из Work" if job.work_digest is not None else ""
+        lines.append(f"Текст сохранён в Gate{origin}: {ready_at.isoformat()}.")
     if transcript is not None:
         lines.append(transcript.label)
         if len(transcript.parts) == 1:
@@ -225,8 +262,8 @@ async def enroll_mark_backfill(
         if len(rows) != len(event_ids):
             raise WatchVoiceError("watch_mark_backfill_source_ineligible")
         if any(
-            card_url != f"https://github.com/{REPOSITORY}/issues/{number}"
-            or (note_url is not None and note_url != card_url)
+            diary_issue_number(card_url) != number
+            or (note_url is not None and diary_issue_number(note_url) != number)
             for _, note_url, card_url, number in rows
         ) or len({row.issue_number for row in rows}) != len(event_ids):
             raise WatchVoiceError("watch_mark_backfill_card_mismatch")
@@ -293,9 +330,17 @@ async def _prepare_transcript(
     client: AppInboxClient,
     job: MarkUpdate,
     transcript: WatchMarkTranscript,
-) -> list[str] | None:
-    comments = await client.watch_issue_comments(job.issue_number)
+) -> tuple[list[str], bool] | None:
+    comments, owner_comments = await client.watch_issue_comments(job.issue_number)
     parts = _verified_parts(job, transcript, comments)
+    # Older Work clients could post their accepted text directly in the same issue.
+    if (
+        job.work_digest is not None
+        and not parts
+        and job.pending_part is None
+        and job.transcript in owner_comments
+    ):
+        return comments, True
     if job.pending_part is not None:
         if job.pending_digest != transcript.digest:
             raise WatchVoiceError("watch_mark_pending_part_conflict")
@@ -306,11 +351,11 @@ async def _prepare_transcript(
     if len(transcript.parts) == 1:
         if parts:
             raise WatchVoiceError("watch_mark_transcript_conflict")
-        return comments
+        return comments, False
 
     number = next((i for i in range(1, len(transcript.parts) + 1) if i not in parts), None)
     if number is None:
-        return comments
+        return comments, False
     await _set_pending_part(factory, job, number, transcript.digest)
     try:
         await client.post(
@@ -320,12 +365,12 @@ async def _prepare_transcript(
         if not exc.unknown:
             await _set_pending_part(factory, job, None, None)
         raise
-    comments = await client.watch_issue_comments(job.issue_number)
+    comments, _ = await client.watch_issue_comments(job.issue_number)
     parts = _verified_parts(job, transcript, comments)
     if number not in parts:
         raise WatchVoiceError("watch_mark_pending_part_unconfirmed", unknown=True)
     await _set_pending_part(factory, job, None, None)
-    return comments if len(parts) == len(transcript.parts) else None
+    return (comments, False) if len(parts) == len(transcript.parts) else None
 
 
 async def publish_mark_update(
@@ -336,35 +381,50 @@ async def publish_mark_update(
     async with factory() as session:
         row = (await session.execute(_queue(
             scope, WatchEarlyCard.id, WatchEarlyCard.issue_number, WatchEarlyCard.issue_url,
-            WatchVoiceNote.issue_url, WatchVoiceNote.mark_publish_version,
-            WatchVoiceNote.transcription_state, WatchVoiceNote.recognition_started_at,
-            WatchVoiceNote.text_saved_at, WatchVoiceNote.transcribed_at, WatchVoiceNote.transcript,
+            WatchVoiceNote.issue_url, _publication_version(),
+            case(
+                (WatchWorkText.event_id.is_not(None), "transcribed"),
+                else_=WatchVoiceNote.transcription_state,
+            ),
+            WatchVoiceNote.recognition_started_at,
+            func.coalesce(WatchWorkText.saved_at, WatchVoiceNote.text_saved_at),
+            WatchVoiceNote.transcribed_at,
+            func.coalesce(WatchWorkText.transcript, WatchVoiceNote.transcript),
             WatchEarlyCard.mark_pending_part, WatchEarlyCard.mark_pending_digest,
+            WatchEarlyCard.detected_at, WatchVoiceNote.received_at,
+            WatchVoiceNote.transcription_stopped_at,
+            func.coalesce(WatchVoiceNote.transcription_stop_reason, WatchVoiceNote.last_error),
+            WatchWorkText.transcript_sha256,
         ).order_by(WatchEarlyCard.detected_at, WatchEarlyCard.id).limit(1))).one_or_none()
     if row is None:
         return False
     job = MarkUpdate(*row)
-    body_path = f"https://github.com/{REPOSITORY}/issues/{job.issue_number}"
     changes: dict[str, object]
     try:
-        if job.issue_number <= 0 or job.issue_url != body_path or (
-            job.source_issue_url and job.source_issue_url != body_path
+        if (
+            job.issue_number <= 0
+            or diary_issue_number(job.issue_url) != job.issue_number
+            or (job.source_issue_url is not None
+                and diary_issue_number(job.source_issue_url) != job.issue_number)
         ):
             raise WatchVoiceError("watch_mark_source_mismatch")
         body = await client.watch_issue_body(job.issue_number, job.event_id)
         transcript = None
         comments: list[str] = []
+        prior_owner_text = False
         if job.phase == "transcribed" and job.transcript is not None:
             transcript = WatchMarkTranscript.from_text(job.event_id, job.transcript)
+            if job.work_digest is not None and transcript.digest != job.work_digest:
+                raise WatchVoiceError("watch_mark_transcript_invalid")
             # Validate this issue before preparing any comments.
             merged_issue_body(body, job.event_id, mark_block(job, None), job.version)
             prepared = await _prepare_transcript(factory, client, job, transcript)
             if prepared is None:
                 return True
-            comments = prepared
+            comments, prior_owner_text = prepared
         elif job.pending_part is not None:
             raise WatchVoiceError("watch_mark_pending_part_conflict")
-        expected = merged_issue_body(
+        expected = body if prior_owner_text else merged_issue_body(
             body, job.event_id, mark_block(job, transcript), job.version,
         )
         if expected != body:
@@ -372,7 +432,7 @@ async def publish_mark_update(
             verified = await client.watch_issue_body(job.issue_number, job.event_id)
             if verified != expected:
                 raise WatchVoiceError("github_watch_issue_readback_mismatch")
-        if transcript is not None:
+        if transcript is not None and not prior_owner_text:
             verified_text = watch_transcript_readback(job.event_id, expected, comments)
             if verified_text != job.transcript:
                 raise WatchVoiceError("watch_mark_transcript_readback_failed")

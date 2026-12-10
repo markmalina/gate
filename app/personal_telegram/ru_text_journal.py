@@ -22,6 +22,7 @@ from app.personal_telegram.rx_operations import (
 _TICKET_TTL = timedelta(minutes=15)
 _DISPATCH_TTL = timedelta(seconds=45)
 _SEND_INTERVAL = timedelta(seconds=1)
+FILE_SEND_ACTIONS = frozenset({"documents", "video"})
 
 
 class RuTextJournal(RxOperations):
@@ -95,6 +96,7 @@ class RuTextJournal(RxOperations):
 
     async def claim(
         self, operation: UUID, fingerprint: str, rx_key: str | None,
+        *, document_claim: UUID | None = None, approval_expires_at: str | None = None,
     ) -> tuple[RuntimeOperationRow, dict[str, Any] | None]:
         async with self.store.sessions.begin() as db:
             binding = await db.scalar(
@@ -109,9 +111,18 @@ class RuTextJournal(RxOperations):
             )
             if row is None or row.fingerprint != fingerprint:
                 raise CommandRuntimeError("ru_text_approval_invalid")
+            data = self.meta(row)
+            is_document = data["receipt"].get("action") in FILE_SEND_ACTIONS
+            if is_document != (document_claim is not None) or (
+                is_document and _utc(row.expires_at).isoformat() != approval_expires_at
+            ):
+                raise CommandRuntimeError("ru_text_approval_invalid")
             now = utc_now()
             self.expire(row, now)
-            if row.state != "prepared":
+            retrying = (
+                is_document and row.state == "rejected" and _utc(row.expires_at) > now
+            )
+            if row.state != "prepared" and not retrying:
                 return row, self.public(row)
             peer_keys = legacy_text_peer_keys(row.peer_key)
             if row.peer_key == rx_key:
@@ -122,6 +133,10 @@ class RuTextJournal(RxOperations):
                 return row, limited
             row.state = "running"
             row.available_at = now + _DISPATCH_TTL
+            if document_claim is not None:
+                row.error_code = None
+                data["active_claim"] = document_claim.hex
+                row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
             return row, None
 
     async def arm(self, operation: UUID, random_id: int | list[int]) -> None:

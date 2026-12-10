@@ -242,6 +242,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     watch_update_wake = (
         watch_mark_wake if getattr(settings, "gate_watch_mark_updates_enabled", False) else None
     )
+    _app.state.watch_update_wake = watch_update_wake
     watch_archive_wake = (
         asyncio.Event()
         if watch_wake_enabled and getattr(settings, "gate_watch_webhook_archive_enabled", False)

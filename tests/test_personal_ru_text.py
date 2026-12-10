@@ -360,23 +360,78 @@ async def test_expired_dispatch_after_restart_is_fenced_by_attempt_checkpoint(jo
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("is_forward", [False, True])
+@pytest.mark.parametrize("kind", ["text", "forward", "documents", "video"])
 @pytest.mark.parametrize(
     "response_mode", ["normal", "lost", "malformed", "invalid", "http_error", "worker_error"],
 )
 async def test_public_mcp_reads_same_operation_after_ru_response_loss(
-    journal, monkeypatch, is_forward, response_mode,
+    journal, monkeypatch, kind, response_mode,
 ):
-    if is_forward:
+    execute_name, result_name = TEXT_EXECUTE, TEXT_RESULT
+    execute_files = {}
+    if kind == "forward":
         from test_personal_ru_forward import ForwardTelegram, draft_for
 
         telegram = ForwardTelegram()
         query = await draft_for(telegram, [13], key="wire")
         prepare_name = FORWARD_PREPARE
+        send_calls = telegram.sent
+    elif kind in {"documents", "video"}:
+        from app.personal_telegram import ru_document_bridge
+        from app.personal_telegram.ru_text_contract import (
+            DOCUMENT_EXECUTE,
+            DOCUMENT_PREPARE,
+            DOCUMENT_RESULT,
+            VIDEO_EXECUTE,
+            VIDEO_PREPARE,
+            VIDEO_RESULT,
+            VideoPrepare,
+        )
+        from app.personal_telegram.rx_contract import WorkFile
+        from app.personal_telegram.rx_telegram import Upload
+
+        from test_personal_ru_documents import DocumentTelegram
+        from test_personal_ru_documents import prepare as prepare_documents
+
+        video = kind == "video"
+        telegram = DocumentTelegram(BY if video else BOT)
+        name, mime = ("test.mp4", "video/mp4") if video else ("test.pdf", "application/pdf")
+        work_file = WorkFile(
+            download_url="https://files.oaiusercontent.com/test?fixture=1",
+            file_id="file_test", file_name=name, mime_type=mime,
+        )
+        execute_upload = work_file.model_copy(update={
+            "file_id": "file_execute_upload",
+            "download_url": "https://files.oaiusercontent.com/test?fixture=2",
+        })
+        execute_files = {"files": [execute_upload.model_dump()]}
+        if video:
+            query = VideoPrepare(
+                request_key="one-video", peer_ref=target(types.PeerUser(BY), "person"),
+                files=[work_file], caption="Проверка",
+            )
+            prepare_name, execute_name, result_name = VIDEO_PREPARE, VIDEO_EXECUTE, VIDEO_RESULT
+        else:
+            query = prepare_documents([work_file])
+            prepare_name, execute_name, result_name = (
+                DOCUMENT_PREPARE, DOCUMENT_EXECUTE, DOCUMENT_RESULT,
+            )
+        send_calls = telegram.sends
+
+        async def load_files(*_):
+            return [Upload(name, mime, "fixture", b"fixture")]
+
+        async def probe(_):
+            return {"duration": 1.0, "width": 48, "height": 84, "has_audio": False,
+                    "supports_streaming": True}
+
+        monkeypatch.setattr(ru_document_bridge, "load_work_files", load_files)
+        monkeypatch.setattr(ru_document_bridge, "probe_mp4", probe)
     else:
         telegram = Telegram()
         query = prepare("wire")
         prepare_name = TEXT_PREPARE
+        send_calls = telegram.sent
     settings = Settings(
         GATE_ENV="production",
         GATE_MCP_ENABLED=True,
@@ -387,9 +442,9 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         MCP_OAUTH_JWKS_URL="https://oauth.example/jwks.json",
     )
     names = {entry["name"]: entry for entry in product.product_tools(settings)}
-    assert names[TEXT_EXECUTE]["annotations"]["openWorldHint"]
+    assert names[execute_name]["annotations"]["openWorldHint"]
     assert set(names) >= {TEXT_PREPARE, TEXT_EXECUTE, TEXT_RESULT, FORWARD_PREPARE}
-    assert TEXT_RESULT in names[TEXT_EXECUTE]["description"]
+    assert result_name in names[execute_name]["description"]
 
     async def authorize(**kwargs):
         assert kwargs["authorization"] == "Bearer fixture"
@@ -425,6 +480,7 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         expected_provider_owner=OWNER,
         by_peer_id=BY,
         rx_bot_id=BOT,
+        rx_file_hosts=(),
         group_peer_id=-GROUP,
         key=lambda purpose: base64.urlsafe_b64encode(
             b"k" * 32 if purpose == "dialog-catalog" else b"a" * 32,
@@ -452,7 +508,7 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         calls.append(command["tool"])
         response = await ru_transport.handle_async_request(request)
         await response.aread()
-        if command["tool"] == TEXT_EXECUTE and response.json().get("state") == "succeeded":
+        if command["tool"] == execute_name and response.json().get("state") == "succeeded":
             accepted.append(response.json())
             if response_mode == "lost":
                 raise httpx.ReadTimeout("response lost after durable write", request=request)
@@ -467,8 +523,8 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
             if response_mode == "worker_error":
                 return httpx.Response(200, json={"error": "rx_worker_unavailable"}, request=request)
         if (
-            command["tool"] == TEXT_RESULT and response_mode == "lost"
-            and calls.count(TEXT_RESULT) == 1
+            command["tool"] == result_name and response_mode == "lost"
+            and calls.count(result_name) == 1
         ):
             raise httpx.RemoteProtocolError("receipt lookup interrupted", request=request)
         return response
@@ -492,38 +548,38 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
             assert response.status_code == 200
             return response.json()["result"]
 
-        denied = await call(TEXT_EXECUTE, {"approval": "short"})
+        denied = await call(execute_name, {"approval": "short", **execute_files})
         assert denied["isError"] and denied["structuredContent"]["sent"] is False
         assert not calls
-        denied = await call(TEXT_EXECUTE, {"approval": "x" * 64})
+        denied = await call(execute_name, {"approval": "x" * 64, **execute_files})
         assert denied["isError"] and denied["structuredContent"]["sent"] is False
         assert denied["structuredContent"]["error"] == "ru_text_approval_invalid"
-        assert not telegram.sent and not accepted
+        assert not send_calls and not accepted
         calls.clear()
 
         draft = (await call(prepare_name, args))["structuredContent"]
         operation = {"operation_id": draft["operation_id"]}
-        result = await call(TEXT_EXECUTE, {"approval": draft["approval"]})
+        result = await call(execute_name, {"approval": draft["approval"], **execute_files})
         assert not result["isError"]
         if response_mode == "normal":
             assert result["structuredContent"] == accepted[0]
         else:
             assert "Исход уточняется" in result["content"][0]["text"]
             assert result["structuredContent"] == {
-                "state": "unknown", "error": "ru_receipt_unconfirmed", "result_tool": TEXT_RESULT,
+                "state": "unknown", "error": "ru_receipt_unconfirmed", "result_tool": result_name,
                 "result_arguments": {},
             }
         if response_mode == "lost":
-            pending = await call(TEXT_RESULT, operation)
+            pending = await call(result_name, operation)
             assert pending["structuredContent"] == {
                 **result["structuredContent"], "result_arguments": operation,
             }
-        stored = await asyncio.gather(call(TEXT_RESULT, operation), call(TEXT_RESULT, operation))
+        stored = await asyncio.gather(call(result_name, operation), call(result_name, operation))
     assert len(accepted) == 1 and accepted[0]["state"] == "succeeded"
     assert all(receipt["structuredContent"] == accepted[0] for receipt in stored)
-    assert calls.count(prepare_name) == calls.count(TEXT_EXECUTE) == 1
-    if is_forward:
+    assert calls.count(prepare_name) == calls.count(execute_name) == 1
+    if kind == "forward":
         assert accepted[0]["action"] == "forward" and len(telegram.forwards) == 1
-        assert not telegram.sent
+        assert not send_calls
     else:
-        assert len(telegram.sent) == 1
+        assert len(send_calls) == 1

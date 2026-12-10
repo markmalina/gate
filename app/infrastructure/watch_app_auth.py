@@ -11,10 +11,9 @@ from typing import Any
 import httpx
 import jwt
 
+from app.core.watch_diary import OWNER_ID, REPOSITORY, REPOSITORY_ID
+
 API = "https://api.github.com"
-OWNER_ID = 23397294
-REPO_ID = 1336157811
-REPO = "markmalina/mark"
 
 
 @dataclass(frozen=True)
@@ -84,7 +83,7 @@ async def issue_mark_token(
             or installation_permissions.get("issues") != "write"
         ):
             raise AppAuthError("github_app_identity_mismatch")
-        payload = {"repository_ids": [REPO_ID], "permissions": {"issues": "write"}}
+        payload = {"repository_ids": [REPOSITORY_ID], "permissions": {"issues": "write"}}
         result = await _json(
             await http.post(
                 f"{API}/app/installations/{identity.installation_id}/access_tokens",
@@ -127,8 +126,8 @@ async def issue_mark_token(
             raise AppAuthError("github_app_token_scope_mismatch")
         repo = repositories[0]
         if (
-            repo.get("id") != REPO_ID
-            or repo.get("full_name") != REPO
+            repo.get("id") != REPOSITORY_ID
+            or repo.get("full_name") != REPOSITORY
             or repo.get("private") is not True
             or not isinstance(repo.get("owner"), dict)
             or repo["owner"].get("id") != OWNER_ID

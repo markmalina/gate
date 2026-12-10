@@ -8,12 +8,12 @@ from app.infrastructure.watch_voice_github import WatchVoiceError
 
 def run_case(authors):
     def handler(req):
-        if req.url.path == "/repos/markmalina/mark":
+        if req.url.path == "/repos/markmalina/Diary":
             return httpx.Response(
                 200,
                 json={
                     "id": 1336157811,
-                    "full_name": "markmalina/mark",
+                    "full_name": "markmalina/Diary",
                     "private": True,
                     "archived": False,
                     "has_issues": True,
@@ -25,7 +25,7 @@ def run_case(authors):
             json=[
                 {
                     "number": i + 1,
-                    "html_url": f"https://github.com/markmalina/mark/issues/{i + 1}",
+                    "html_url": f"https://github.com/markmalina/Diary/issues/{i + 1}",
                     "user": {"login": author},
                     "body": "same body",
                     "created_at": "2026-11-15T00:00:00Z",

@@ -310,12 +310,14 @@ PERSONAL_WRITE_TOOLS = {
     "gate_personal_by_prepare", "gate_personal_group_prepare", "gate_personal_ru_text_prepare",
     "gate_personal_ru_forward_prepare", "gate_personal_rx_prepare",
     "gate_personal_owner_media_prepare", "gate_personal_command_prepare",
+    "gate_personal_ru_document_prepare", "gate_personal_ru_video_prepare",
     "gate_personal_command_execute", "gate_personal_command_cancel",
 }
 PERSONAL_SEND_TOOLS = {
     "gate_personal_send_hello_world", "gate_personal_by_execute", "gate_personal_group_execute",
     "gate_personal_ru_text_execute", "gate_personal_rx_execute",
     "gate_personal_owner_media_execute",
+    "gate_personal_ru_document_execute", "gate_personal_ru_video_execute",
 }
 
 

@@ -9,7 +9,8 @@ from typing import Any
 
 import httpx
 
-REPOSITORY = "markmalina/mark"
+from app.core.watch_diary import REPOSITORY, diary_issue_url
+
 API = "https://api.github.com"
 MAX_BODY_BYTES = 24_000
 
@@ -136,7 +137,9 @@ class MarkInboxClient:
         reconciliation: bool = False,
     ) -> GithubReceipt:
         number = issue_number if part else obj["number"]
-        expected_url = f"https://github.com/{REPOSITORY}/issues/{number}"
+        if type(number) is not int or number <= 0:
+            raise ValueError("receipt issue number mismatch")
+        expected_url = diary_issue_url(number)
         valid_url = (
             obj["html_url"].startswith(expected_url + "#issuecomment-")
             if part
@@ -148,9 +151,7 @@ class MarkInboxClient:
             expected_writers.add(self.legacy_writer)
         # Verify exact body and writer, not a forgeable marker alone.
         if (
-            type(number) is not int
-            or number <= 0
-            or not valid_url
+            not valid_url
             or writer not in expected_writers
             or obj.get("body") != expected_body
             or "pull_request" in obj

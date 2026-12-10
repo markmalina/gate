@@ -103,7 +103,7 @@ async def setup(tmp_path, monkeypatch, **target_changes):
             transcript="synthetic initial",
             delivery_state="delivered",
             issue_number=100,
-            issue_url="https://github.com/markmalina/mark/issues/100",
+            issue_url="https://github.com/markmalina/Diary/issues/100",
         )
         target = row(world, "target", now - timedelta(minutes=1), **target_changes)
         older = row(world, "older", cutover + timedelta(minutes=1))
@@ -325,14 +325,14 @@ def test_transcribed_pending_continues_same_issue_without_stt(tmp_path, monkeypa
             transcript="x" * 24001,
             next_part=1,
             issue_number=101,
-            issue_url="https://github.com/markmalina/mark/issues/101",
+            issue_url="https://github.com/markmalina/Diary/issues/101",
         ) as env:
             receipt = await invoke(env)
             assert receipt["delivered"] == receipt["published_parts"] == 1
             assert env.world.provider_calls == 0 and env.world.posts == 1
             assert not env.world.issues and len(env.world.comments) == 1
             assert env.world.comments[0]["html_url"].startswith(
-                "https://github.com/markmalina/mark/issues/101#"
+                "https://github.com/markmalina/Diary/issues/101#"
             )
             no_dropbox(env)
 
