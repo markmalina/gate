@@ -1,6 +1,7 @@
 """Verify exact RU document delivery, uncertain outcomes and partial retries."""
 
 import asyncio
+import subprocess
 from datetime import timedelta
 from io import BytesIO
 from types import SimpleNamespace
@@ -23,14 +24,21 @@ from app.personal_telegram.ru_text_contract import (
     DOCUMENT_EXECUTE,
     DOCUMENT_PREPARE,
     DOCUMENT_RESULT,
+    VIDEO_EXECUTE,
+    VIDEO_PREPARE,
+    VIDEO_RESULT,
     DocumentExecute,
     DocumentPrepare,
     DocumentResult,
+    VideoExecute,
+    VideoPrepare,
+    VideoResult,
 )
 from app.personal_telegram.ru_text_telegram import TelegramRuText
 from app.personal_telegram.rx_contract import WorkFile
 from app.personal_telegram.rx_operations import RxTokens
 from pypdf import PdfWriter
+from telethon.errors import ChatSendVideosForbiddenError
 from telethon.tl import functions, types
 
 from test_personal_by_dialog import journal as journal_fixture
@@ -47,11 +55,14 @@ def anyio_backend():
 
 
 class DocumentTelegram:
-    def __init__(self):
+    def __init__(self, peer_id=BOT):
+        self.peer_id = peer_id
         self.uploads = {}
         self.documents = {}
+        self.upload_requests = []
         self.sends = []
         self.history = []
+        self.denied = False
         self.lose_response = False
         self.show_lost_send = True
         self.readback_available = True
@@ -60,10 +71,14 @@ class DocumentTelegram:
         self.proceed.set()
 
     async def get_entity(self, peer):
-        return types.User(peer.user_id, bot=peer.user_id == BOT, username="SyntheticTestBot")
+        bot = peer.user_id == BOT
+        return types.User(
+            peer.user_id, bot=bot, username="SyntheticTestBot" if bot else "SyntheticPerson",
+            first_name="Synthetic", last_name="Contact",
+        )
 
     async def get_messages(self, peer, *, ids=None, min_id=0, limit=1):
-        assert peer.user_id == BOT
+        assert peer.user_id == self.peer_id
         if self.sends and not self.readback_available:
             raise TimeoutError
         if ids is not None:
@@ -76,9 +91,10 @@ class DocumentTelegram:
         return upload
 
     async def __call__(self, request):
-        assert request.peer.user_id == BOT
+        assert request.peer.user_id == self.peer_id
         if isinstance(request, functions.messages.UploadMediaRequest):
-            assert request.media.force_file
+            assert bool(request.media.force_file) == (self.peer_id == BOT)
+            self.upload_requests.append(request)
             doc_id = 100 + request.media.file.id
             document = types.Document(
                 doc_id, 200, b"synthetic", NOW, request.media.mime_type,
@@ -90,11 +106,13 @@ class DocumentTelegram:
         self.sends.append(request)
         self.entered.set()
         await self.proceed.wait()
+        if self.denied:
+            raise ChatSendVideosForbiddenError(request)
         document = self.documents[request.media.id.id]
         msg_id = 1000 + len(self.sends)
         if not self.lose_response or self.show_lost_send:
             self.history.append(message(
-                msg_id, types.PeerUser(BOT), sender=types.PeerUser(OWNER), out=True,
+                msg_id, types.PeerUser(self.peer_id), sender=types.PeerUser(OWNER), out=True,
                 text=request.message, media=types.MessageMediaDocument(document=document),
             ))
         if self.lose_response:
@@ -134,11 +152,11 @@ def work_files(monkeypatch):
     return files, bodies
 
 
-def new_bridge(journal):
-    tg = DocumentTelegram()
+def new_bridge(journal, *, video=False):
+    tg = DocumentTelegram(BY if video else BOT)
     bridge = RuDocumentBridge(
         RuDocumentJournal(journal.store, RxTokens(b"a" * 32, OWNER, "owner"), b"stable", "owner"),
-        RxTokens(b"k" * 32, OWNER, "owner"), tg.run, rx_id=BOT, file_hosts=(),
+        RxTokens(b"k" * 32, OWNER, "owner"), tg.run, rx_id=BOT, file_hosts=(), video=video,
     )
     return tg, bridge
 
@@ -160,13 +178,16 @@ def test_work_file_inputs_use_the_existing_owner_confirmation_surface():
         MCP_OAUTH_JWKS_URL="https://oauth.example/jwks.json",
     )
     tools = {tool["name"]: tool for tool in product_tools(settings)}
-    for name in (DOCUMENT_PREPARE, DOCUMENT_EXECUTE):
+    for name in (DOCUMENT_PREPARE, DOCUMENT_EXECUTE, VIDEO_PREPARE, VIDEO_EXECUTE):
         assert tools[name]["_meta"]["openai/fileParams"] == ["files"]
         assert tools[name]["securitySchemes"] == [
             {"type": "oauth2", "scopes": ["gate:personal:owner"]},
         ]
     assert tools[DOCUMENT_EXECUTE]["annotations"]["openWorldHint"]
     assert tools[DOCUMENT_RESULT]["annotations"]["readOnlyHint"]
+    assert tools[VIDEO_EXECUTE]["annotations"]["openWorldHint"]
+    assert tools[VIDEO_RESULT]["annotations"]["readOnlyHint"]
+    assert tools[VIDEO_PREPARE]["inputSchema"]["properties"]["files"]["maxItems"] == 1
 
 
 @pytest.mark.anyio
@@ -317,3 +338,93 @@ async def test_postgres_concurrent_replay_has_one_sender(pg_grants, work_files):
     assert sent["telegram_message_ids"] == [1001]
     assert await bridge.call(execute) == sent
     assert len(tg.sends) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("has_audio", [False, True])
+async def test_ru_video_is_native_and_has_a_durable_receipt(
+    journal, work_files, tmp_path, has_audio,
+):
+    files, bodies = work_files
+    path = tmp_path / "synthetic.mp4"
+    audio = ["-f", "lavfi", "-i", "sine=frequency=440"] if has_audio else []
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=48x84",
+         *audio, "-t", "1.2", "-c:v", "libx264", "-movflags", "+faststart", str(path)],
+        check=True, timeout=15,
+    )
+    data = path.read_bytes()
+    url_path = "/synthetic-1.pdf"
+    bodies[url_path] = data
+    file = files[0].model_copy(update={"file_name": "Проверка.mp4"})
+    query = VideoPrepare(
+        request_key="one-video", peer_ref=target(types.PeerUser(BY), "person"),
+        files=[file], caption="Проверка видео в личном чате",
+    )
+    tg, bridge = new_bridge(journal, video=True)
+    with pytest.raises(CommandRuntimeError, match="ru_video_person_required"):
+        await bridge.call(query.model_copy(update={"peer_ref": target(types.PeerUser(BOT), "bot")}))
+    draft = await bridge.call(query)
+    assert draft["action"] == "video" and draft["account"] == "RU"
+    assert draft["recipient"]["verified_owner_by"] is True
+    (item,) = draft["items"]
+    assert item["filename"] == "Проверка.mp4" and item["size"] == len(data)
+    assert (item["width"], item["height"], item["duration"]) == (48, 84, 1.2)
+    assert item["caption"] == query.caption and item["has_audio"] is has_audio
+    assert not tg.uploads and not tg.sends
+    with pytest.raises(CommandRuntimeError, match="request_key_payload_conflict"):
+        await bridge.call(query.model_copy(update={"caption": "Другая подпись"}))
+    execute = VideoExecute(approval=draft["approval"], files=[file])
+    bodies[url_path] = data[:-1] + bytes([data[-1] ^ 1])
+    with pytest.raises(CommandRuntimeError, match="request_key_payload_conflict"):
+        await bridge.call(query)
+    changed = await bridge.call(execute)
+    assert changed["state"] == "rejected" and changed["error"] == "ru_document_files_changed"
+    assert not tg.uploads and not tg.sends
+    bodies[url_path] = data
+    tg.lose_response = True
+    tg.readback_available = False
+    unknown = await bridge.call(execute)
+    assert unknown["state"] == "unknown" and not unknown["retryable"]
+    assert len(tg.sends) == 1
+    (upload,) = tg.upload_requests
+    assert upload.media.mime_type == "video/mp4"
+    assert bool(upload.media.nosound_video) is not has_audio
+    video = upload.media.attributes[1]
+    assert isinstance(video, types.DocumentAttributeVideo) and video.supports_streaming
+    assert bool(video.nosound) is not has_audio
+    tg.readback_available = True
+    result = await bridge.call(VideoResult(operation_id=draft["operation_id"]))
+    assert result["state"] == "succeeded" and result["telegram_message_ids"] == [1001]
+    assert tg.history[0].message == query.caption
+    assert await bridge.call(execute) == result
+    assert len(tg.sends) == 1
+
+
+@pytest.mark.anyio
+async def test_ru_video_rejects_bad_bytes_and_reports_telegram_video_denial(
+    journal, work_files, monkeypatch,
+):
+    from app.personal_telegram import ru_document_bridge
+
+    files, _ = work_files
+    file = files[0].model_copy(update={"file_name": "synthetic.mp4"})
+    query = VideoPrepare(
+        request_key="invalid-video", peer_ref=target(types.PeerUser(BY), "person"), files=[file],
+    )
+    tg, bridge = new_bridge(journal, video=True)
+    with pytest.raises(CommandRuntimeError, match="ru_video_mp4_unreadable"):
+        await bridge.call(query)
+    assert not tg.uploads and not tg.sends
+
+    async def probe(_):
+        return {"duration": 1.0, "width": 48, "height": 84, "has_audio": False,
+                "supports_streaming": True}
+
+    monkeypatch.setattr(ru_document_bridge, "probe_mp4", probe)
+    draft = await bridge.call(query)
+    tg.denied = True
+    receipt = await bridge.call(VideoExecute(approval=draft["approval"], files=[file]))
+    assert receipt["state"] == "rejected"
+    assert receipt["error"] == "ru_video_chat_send_videos_forbidden"
+    assert not receipt["telegram_message_ids"] and not tg.history

@@ -22,6 +22,7 @@ from app.personal_telegram.rx_operations import (
 _TICKET_TTL = timedelta(minutes=15)
 _DISPATCH_TTL = timedelta(seconds=45)
 _SEND_INTERVAL = timedelta(seconds=1)
+FILE_SEND_ACTIONS = frozenset({"documents", "video"})
 
 
 class RuTextJournal(RxOperations):
@@ -111,7 +112,7 @@ class RuTextJournal(RxOperations):
             if row is None or row.fingerprint != fingerprint:
                 raise CommandRuntimeError("ru_text_approval_invalid")
             data = self.meta(row)
-            is_document = data["receipt"].get("action") == "documents"
+            is_document = data["receipt"].get("action") in FILE_SEND_ACTIONS
             if is_document != (document_claim is not None) or (
                 is_document and _utc(row.expires_at).isoformat() != approval_expires_at
             ):

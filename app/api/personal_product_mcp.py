@@ -92,6 +92,11 @@ from app.personal_telegram.ru_text_contract import (
     TEXT_PATH,
     TEXT_PREPARE,
     TEXT_RESULT,
+    VIDEO_EXECUTE,
+    VIDEO_EXECUTE_TIMEOUT,
+    VIDEO_INPUTS,
+    VIDEO_PREPARE,
+    VIDEO_RESULT,
 )
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
@@ -184,6 +189,7 @@ PRODUCT_READ_TOOLS: dict[
 DIALOG_EXECUTE_RESULTS = {
     TEXT_EXECUTE: TEXT_RESULT,
     DOCUMENT_EXECUTE: DOCUMENT_RESULT,
+    VIDEO_EXECUTE: VIDEO_RESULT,
     RX_EXECUTE: RX_RESULT,
     BY_EXECUTE: BY_RESULT,
     GROUP_EXECUTE: GROUP_RESULT,
@@ -512,10 +518,30 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             },
             prepare=DOCUMENT_PREPARE, execute=DOCUMENT_EXECUTE,
         )
-        for tool in document_tools:
-            if tool["name"] in {DOCUMENT_PREPARE, DOCUMENT_EXECUTE}:
+        video_tools = owner_text_tools(
+            VIDEO_INPUTS,
+            {
+                VIDEO_PREPARE: (
+                    "Prepare one attached Work MP4 as a playable Telegram video from personal "
+                    "RU to a person selected by exact peer_ref. Use the same request_key for "
+                    "the same intent. Show the sending account, recipient, file name, size, "
+                    "duration and exact caption. Obtain explicit owner approval before execute."
+                ),
+                VIDEO_EXECUTE: (
+                    "Send the approved native RU video once. Supply the same MP4 with the "
+                    "approval from prepare. Do not retry an uncertain delivery."
+                ),
+                VIDEO_RESULT: (
+                    "Read the native RU video delivery receipt, including the verified Telegram "
+                    "message ID. Reconcile an unknown result against the same dialog history."
+                ),
+            },
+            prepare=VIDEO_PREPARE, execute=VIDEO_EXECUTE,
+        )
+        for tool in document_tools + video_tools:
+            if tool["name"] in {DOCUMENT_PREPARE, DOCUMENT_EXECUTE, VIDEO_PREPARE, VIDEO_EXECUTE}:
                 work_file_tool(tool)
-        tools.extend(ru_tools + document_tools)
+        tools.extend(ru_tools + document_tools + video_tools)
     if settings.gate_personal_owner_media_tools_enabled:
         tools.extend(owner_media_tools())
     return tools
@@ -1284,7 +1310,10 @@ async def dialog_product_call(
     execute_result = DIALOG_EXECUTE_RESULTS.get(name)
     result_tool = name if name in DIALOG_RESULT_TOOLS else execute_result
     try:
-        async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
+        timeout = VIDEO_EXECUTE_TIMEOUT + 2 if name == VIDEO_EXECUTE else 27
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, trust_env=False,
+        ) as client:
             response = await _dialog_bridge_response(
                 client, settings, authorization, path, name, query,
                 exclude_unset=is_catalog or is_history or is_attachment,
@@ -1487,7 +1516,9 @@ async def dialog_product_call(
                         "Повторите после восстановления сессии.",
             )
         if (
-            (interactive_read or name in {TEXT_PREPARE, FORWARD_PREPARE, DOCUMENT_PREPARE})
+            (interactive_read or name in {
+                TEXT_PREPARE, FORWARD_PREPARE, DOCUMENT_PREPARE, VIDEO_PREPARE,
+            })
             and code in {"session_owner_unavailable", "telegram_connection_unavailable"}
         ):
             return _failure(
@@ -1497,7 +1528,7 @@ async def dialog_product_call(
             )
         host = payload.get("work_file_host")
         if (
-            name in {RX_PREPARE, OWNER_MEDIA_PREPARE, DOCUMENT_PREPARE}
+            name in {RX_PREPARE, OWNER_MEDIA_PREPARE, DOCUMENT_PREPARE, VIDEO_PREPARE}
             and code in {"rx_work_file_host_unconfigured", "rx_untrusted_work_file"}
             and isinstance(host, str)
             and valid_work_file_host(host)
@@ -1533,17 +1564,24 @@ async def dialog_product_call(
                     return _dialog_outcome_pending(request_id, result_tool, query)
                 return _failure(request_id, "ru_forward_receipt_invalid")
             receipt_summary = f"Пересылка RU. Подтверждено {len(delivered)} из {len(items)}."
-    if receipt and payload.get("action") == "documents":
+    if receipt and payload.get("action") in ("documents", "video"):
+        video = payload["action"] == "video"
         delivered = payload.get("telegram_message_ids")
         items = payload.get("items")
         if (
             not isinstance(delivered, list) or not isinstance(items, list) or not items
+            or (video and len(items) != 1)
             or (payload["state"] == "succeeded" and len(delivered) != len(items))
         ):
             if result_tool:
                 return _dialog_outcome_pending(request_id, result_tool, query)
             return _failure(request_id, "ru_document_receipt_invalid")
-        if payload["state"] == "prepared":
+        if video:
+            receipt_summary = (
+                "Черновик отправки видео из Telegram RU готов." if payload["state"] == "prepared"
+                else f"Видео RU. Telegram подтвердил {len(delivered)} из 1."
+            )
+        elif payload["state"] == "prepared":
             receipt_summary = "Черновик отправки документов из Telegram RU готов."
         else:
             receipt_summary = f"Документы RU. Telegram подтвердил {len(delivered)} из {len(items)}."
