@@ -240,7 +240,8 @@ class StoredVoice:
 
     async def download(self, _voice: TelegramVoiceReference) -> DownloadedVoice:
         if (
-            len(self.note.data) != self.note.size_bytes
+            self.note.data is None
+            or len(self.note.data) != self.note.size_bytes
             or hashlib.sha256(self.note.data).hexdigest() != self.note.sha256
         ):
             raise WatchVoiceError("watch_voice_archive_integrity_failed")

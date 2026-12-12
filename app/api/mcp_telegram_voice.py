@@ -43,6 +43,7 @@ from app.application.telegram_voice_transcription import (
 from app.application.telegram_voice_update import extract_telegram_voice
 from app.core.config import Settings
 from app.core.mcp_security import Principal
+from app.infrastructure.audio_original import original_bytes
 from app.infrastructure.billing_budget import SqlBillingBudgetService
 from app.infrastructure.openai_transcription import (
     OpenAITranscriptionClient,
@@ -133,11 +134,13 @@ async def _latest_voice_archive_tool_result(
     file_payload: bool = False,
     settings: Settings | None = None,
     transcript_payload: bool = False,
+    exact_id: UUID | None = None,
 ) -> JsonObject:
     result = await session.execute(
         select(TelegramVoiceArchive, Account)
         .join(Account, Account.id == TelegramVoiceArchive.account_id)
         .where(
+            TelegramVoiceArchive.id == exact_id if exact_id else
             _voice_account_selector_filter(account_alias),
             Account.id.in_(principal.access_scope.account_ids),
             TelegramVoiceArchive.account_id.in_(
@@ -191,7 +194,14 @@ async def _latest_voice_archive_tool_result(
         "has_more": False,
         "processing_history": telegram_processing_history(archive),
     }
+    if getattr(archive, "original_receipt", None):
+        context["original_ref"] = f"voice:file:{archive_id}"
     if transcript_payload:
+        if exact_id and archive.transcription_status != "transcribed":
+            return _tool_error_result(
+                request_id=request_id, code="transcript_unavailable",
+                message="No stored transcript",
+            )
         if settings is None:
             raise ValueError("settings are required for transcription")
         return await _voice_transcript_tool_result(
@@ -201,18 +211,24 @@ async def _latest_voice_archive_tool_result(
             session=session,
             settings=settings,
         )
+    data = archive.data if settings is None else await original_bytes(archive, settings)
+    if not data:
+        return _tool_error_result(
+            request_id=request_id, code="original_unavailable",
+            message="Verified private original unavailable",
+        )
     if file_payload:
         return _voice_file_tool_result(
             request_id=request_id,
             context=context,
             archive_id=archive_id,
-            data=archive.data,
+            data=data,
             media_type=archive.media_type,
         )
     return _voice_audio_tool_result(
         request_id=request_id,
         context=context,
-        data=archive.data,
+        data=data,
         media_type=archive.media_type,
     )
 
@@ -287,7 +303,8 @@ async def _voice_transcript_tool_result(
             processing_history=context["processing_history"],
         )
     if (
-        len(archive.data) != archive.size_bytes
+        archive.data is None
+        or len(archive.data) != archive.size_bytes
         or hashlib.sha256(archive.data).hexdigest() != archive.sha256
     ):
         return _tool_error_result(

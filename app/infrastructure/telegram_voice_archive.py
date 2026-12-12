@@ -249,7 +249,7 @@ class SessionFactoryTelegramVoiceArchiveStore(TelegramVoiceArchiveStore):
 def _existing_result(archive: TelegramVoiceArchive) -> TelegramVoiceArchiveResult:
     audio = None
     if archive.transcription_status is None:
-        if len(archive.data) != archive.size_bytes or (
+        if archive.data is None or len(archive.data) != archive.size_bytes or (
             hashlib.sha256(archive.data).hexdigest() != archive.sha256
         ):
             raise TelegramVoiceError("telegram_voice_archive_integrity_failed")

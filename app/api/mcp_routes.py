@@ -1347,6 +1347,10 @@ def _gate_get_reply_context_tool(settings: Settings) -> JsonObject:
                         {"type": "string", "pattern": RU_BUSINESS_CHAT_SELECTOR_PATTERN},
                         {
                             "type": "string",
+                            "pattern": "^(call|voice):(file|transcript):[0-9a-fA-F-]{36}$",
+                        },
+                        {
+                            "type": "string",
                             "pattern": "^watch-voice(-file)?:(latest|[0-9a-fA-F-]{36})$",
                         },
                         {

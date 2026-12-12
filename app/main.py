@@ -151,6 +151,19 @@ def _start_audio_workers(
     dropbox_call_worker_enabled: bool,
     dropbox_call_wake_event: asyncio.Event,
 ) -> None:
+    permit = getattr(settings, "gate_audio_retention_permit", None)
+    if getattr(settings, "gate_audio_retention_poll", False):
+        from app.worker.audio_retention import retention_loop
+
+        tasks["audio_retention"] = asyncio.create_task(
+            retention_loop(settings, database_runtime.session_factory)
+        )
+    elif permit and permit.get_secret_value():
+        from app.worker.audio_retention import process_approved_batch
+
+        tasks["audio_retention"] = asyncio.create_task(
+            process_approved_batch(settings, database_runtime.session_factory)
+        )
     if getattr(settings, "gate_watch_voice_enabled", False):
         tasks["watch_voice"] = asyncio.create_task(
             run_watch_voice_worker_loop(
@@ -200,6 +213,7 @@ async def _stop_workers(tasks: dict[str, asyncio.Task[None]]) -> None:
     for name in (
         "beta_space",
         "alpha_transcription",
+        "audio_retention",
         "watch_wake",
         "watch_mark",
         "watch_archive",
