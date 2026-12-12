@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import re
+import tempfile
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,30 @@ async def download_attachment(
         raise TransferError(f"group_attachment_interrupted ({saved}/{media.size} bytes)") from None
 
 
+async def _download_with_refresh(
+    client: httpx.AsyncClient, bearer: str, query: GroupAttachmentQuery,
+    media: GroupAttachment, partial: Path,
+) -> None:
+    # Once HTTP headers are sent, expiry mid-stream looks like a short body.
+    # A fresh lookup also checks current access before reusing a saved prefix.
+    for attempt in range(3):
+        try:
+            await download_attachment(client, bearer, media, partial)
+            return
+        except TransferError as exc:
+            reason = str(exc).split(" ", 1)[0]
+            if attempt == 2 or reason not in {
+                "group_attachment_ref_invalid_or_expired", "group_attachment_interrupted",
+            }:
+                raise
+            if reason == "group_attachment_interrupted":
+                await asyncio.sleep(2**attempt)
+        refreshed = await _lookup(client, bearer, query)
+        if refreshed.model_copy(update={"attachment_ref": media.attachment_ref}) != media:
+            raise TransferError("group_attachment_changed")
+        media = refreshed
+
+
 def _file_hashes(source: Path, expected_size: int) -> tuple[str, str]:
     original_digest = sha256()
     dropbox_digest = sha256()
@@ -150,6 +175,38 @@ def _file_hashes(source: Path, expected_size: int) -> tuple[str, str]:
     if size != expected_size:
         raise TransferError("group_attachment_local_size_mismatch")
     return original_digest.hexdigest(), dropbox_digest.hexdigest()
+
+
+class _SessionExpired(TransferError):
+    pass
+
+
+def _save_state(checkpoint: Path, cursor: dict[str, Any]) -> None:
+    # Only the local transfer client holds the opaque cursor. Never log it.
+    temp = tempfile.NamedTemporaryFile(dir=checkpoint.parent, mode="w", delete=False)
+    staging = Path(temp.name)
+    try:
+        with temp:
+            json.dump(cursor, temp)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(staging, checkpoint)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def _load_cursor(checkpoint: Path, size: int) -> tuple[str, int]:
+    try:
+        cursor = json.loads(checkpoint.read_text())
+        session, offset = cursor["session_id"], cursor["offset"]
+        if (
+            not isinstance(session, str) or not session
+            or type(offset) is not int or not _BLOCK <= offset < size or offset % _BLOCK
+        ):
+            raise ValueError
+        return session, offset
+    except (ValueError, KeyError, TypeError):
+        raise TransferError("dropbox_checkpoint_invalid") from None
 
 
 class DropboxTransfer:
@@ -188,6 +245,13 @@ class DropboxTransfer:
             )
             if response.status_code in {401, 403}:
                 raise TransferError("dropbox_access_denied")
+            if response.status_code == 409 and endpoint == "upload_session/append_v2":
+                error = response.json().get("error", {})
+                if isinstance(error, dict):
+                    if error.get(".tag") == "not_found":
+                        raise _SessionExpired("dropbox_session_expired")
+                    if not data and error.get(".tag") == "incorrect_offset":
+                        return {"correct_offset": error.get("correct_offset")}
             response.raise_for_status()
             if not response.content:
                 return {}
@@ -197,30 +261,59 @@ class DropboxTransfer:
             if not isinstance(result, dict):
                 raise ValueError("Invalid Dropbox upload response")
             return result
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, AttributeError):
             raise TransferError("dropbox_upload_unconfirmed") from None
 
-    async def _send(self, path: str, source: Path, size: int) -> None:
+    async def _resume(self, checkpoint: Path, size: int) -> tuple[str, int]:
+        session, offset = _load_cursor(checkpoint, size)
+        # An empty append reconciles a lost ACK without sending any bytes twice.
+        result = await self._upload("upload_session/append_v2", {
+            "cursor": {"session_id": session, "offset": offset},
+        }, b"")
+        confirmed = result.get("correct_offset", offset)
+        if (
+            type(confirmed) is not int or confirmed not in (offset, offset + _BLOCK)
+            or confirmed >= size
+        ):
+            raise TransferError("dropbox_session_offset_invalid")
+        return session, confirmed
+
+    async def _send(self, path: str, source: Path, size: int, checkpoint: Path) -> None:
         commit = {
             "path": path, "mode": "add", "autorename": False, "strict_conflict": True, "mute": True,
         }
         with source.open("rb") as stream:
-            chunk = stream.read(_BLOCK)
             if size <= _BLOCK:
+                chunk = stream.read(_BLOCK)
                 if len(chunk) != size:
                     raise TransferError("group_attachment_local_size_mismatch")
                 await self._upload("upload", commit, chunk)
                 return
-            started = await self._upload("upload_session/start", {}, chunk)
-            session = started.get("session_id")
-            if not isinstance(session, str) or not session:
-                raise TransferError("dropbox_upload_unconfirmed")
-            offset = len(chunk)
+            resume = None
+            if checkpoint.exists():
+                try:
+                    resume = await self._resume(checkpoint, size)
+                except _SessionExpired:
+                    # Only an explicit not_found allows a new session.
+                    checkpoint.unlink()
+            if resume is None:
+                chunk = stream.read(_BLOCK)
+                if len(chunk) != _BLOCK:
+                    raise TransferError("group_attachment_local_size_mismatch")
+                started = await self._upload("upload_session/start", {}, chunk)
+                session = started.get("session_id")
+                if not isinstance(session, str) or not session:
+                    raise TransferError("dropbox_upload_unconfirmed")
+                offset = len(chunk)
+            else:
+                session, offset = resume
+                stream.seek(offset)
             while offset < size:
+                cursor = {"session_id": session, "offset": offset}
+                _save_state(checkpoint, cursor)
                 chunk = stream.read(min(_BLOCK, size - offset))
                 if len(chunk) != min(_BLOCK, size - offset):
                     raise TransferError("group_attachment_local_size_mismatch")
-                cursor = {"session_id": session, "offset": offset}
                 offset += len(chunk)
                 if offset == size:
                     await self._upload("upload_session/finish", {
@@ -234,15 +327,16 @@ class DropboxTransfer:
         expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         path = dropbox_destination(folder, media.filename)
-        filename = path.rsplit("/", 1)[-1]
         original_digest, dropbox_digest = _file_hashes(source, media.size)
         if expected_sha256 is not None and original_digest != expected_sha256:
             raise TransferError("group_attachment_sha256_mismatch")
+        binding = sha256(json.dumps([media.version, path, original_digest]).encode()).hexdigest()
+        checkpoint = source.with_name(f".dropbox-{binding}.json")
         prior = await self._stat(path)
         outcome = "already_present"
         if prior is None:
             try:
-                await self._send(path, source, media.size)
+                await self._send(path, source, media.size, checkpoint)
                 outcome = "uploaded"
             except TransferError as exc:
                 if str(exc) != "dropbox_upload_unconfirmed":
@@ -252,6 +346,41 @@ class DropboxTransfer:
             prior = await self._stat(path)
             if prior is None:
                 raise TransferError("dropbox_upload_unconfirmed")
+        receipt = self._verified(
+            prior, path, media, original_digest, dropbox_digest, outcome,
+        )
+        checkpoint.unlink(missing_ok=True)
+        return receipt
+
+    async def reuse(
+        self, hashes: Path, media: GroupAttachment, folder: str, expected_sha256: str | None,
+    ) -> dict[str, Any] | None:
+        if not hashes.exists():
+            return None
+        try:
+            saved = json.loads(hashes.read_text())
+            original, digest = saved["sha256"], saved["dropbox_content_hash"]
+            if not all(
+                isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                for value in (original, digest)
+            ):
+                return None
+        except (ValueError, KeyError, TypeError):
+            return None
+        if expected_sha256 is not None and original != expected_sha256:
+            raise TransferError("group_attachment_sha256_mismatch")
+        path = dropbox_destination(folder, media.filename)
+        prior = await self._stat(path)
+        if prior is None:
+            return None
+        return self._verified(prior, path, media, original, digest, "already_present")
+
+    @staticmethod
+    def _verified(
+        prior: dict[str, Any], path: str, media: GroupAttachment,
+        original_digest: str, dropbox_digest: str, outcome: str,
+    ) -> dict[str, Any]:
+        filename = path.rsplit("/", 1)[-1]
         if (
             prior.get(".tag") != "file" or prior.get("name") != filename
             or prior.get("size") != media.size or prior.get("content_hash") != dropbox_digest
@@ -299,15 +428,25 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             except BlockingIOError:
                 raise TransferError("group_attachment_transfer_running") from None
             partial = working / "original.part"
-            await download_attachment(client, gate_token, media, partial)
+            dropbox = DropboxTransfer(client, dropbox_token)
+            hashes = working / "hashes.json"
+            if not partial.exists():
+                existing = await dropbox.reuse(hashes, media, args.dropbox_folder, expected_sha256)
+                if existing is not None:
+                    return existing
+            await _download_with_refresh(client, gate_token, query, media, partial)
             try:
-                receipt = await DropboxTransfer(client, dropbox_token).copy(
+                receipt = await dropbox.copy(
                     partial, media, args.dropbox_folder, expected_sha256=expected_sha256,
                 )
             except TransferError as exc:
                 if str(exc) == "group_attachment_sha256_mismatch":
                     partial.unlink()
                 raise
+            _save_state(hashes, {
+                "sha256": receipt["sha256"],
+                "dropbox_content_hash": receipt["dropbox_content_hash"],
+            })
             partial.unlink()
             return receipt
 

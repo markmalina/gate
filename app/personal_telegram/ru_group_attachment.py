@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import re
 import unicodedata
+from contextlib import suppress
 from hashlib import sha256
 from typing import Any, Final, Literal
 
@@ -76,12 +77,19 @@ class GroupAttachmentQuery(RxInput):
         return self
 
 
-class GroupAttachmentRead(RxInput):
+class _AttachmentReference(RxInput):
     attachment_ref: str = Field(min_length=1, max_length=3200, pattern=r"^[A-Za-z0-9_=-]+$")
+
+
+class GroupAttachmentRead(_AttachmentReference):
+    # Older Gate callers omit length and still receive a whole HTTP block.
     offset: int | None = Field(default=None, strict=True, ge=0, lt=MAX_ATTACHMENT_SIZE)
+    length: int = Field(
+        default=MEDIA_BLOCK, strict=True, ge=1, le=MEDIA_BLOCK, multiple_of=ATTACHMENT_PART_BYTES,
+    )
 
 
-class GroupAttachmentPart(GroupAttachmentRead):
+class GroupAttachmentPart(_AttachmentReference):
     offset: int = Field(
         default=0, strict=True, ge=0, lt=MAX_ATTACHMENT_SIZE, multiple_of=ATTACHMENT_PART_BYTES,
     )
@@ -206,7 +214,7 @@ async def read_group_attachment(
         )
         if isinstance(query, GroupAttachmentRead) and query.offset is not None:
             result.offset = query.offset
-            result.data = await _read_block(client, location, query.offset, size)
+            result.data = await _read_block(client, location, query.offset, size, query.length)
         return result
     except CommandRuntimeError as exc:
         if str(exc) in {"history_dialog_unavailable", "history_peer_mismatch"}:
@@ -230,10 +238,10 @@ async def read_group_attachment(
         raise
 
 
-async def _read_block(client: Any, location: Any, offset: int, size: int) -> str:
-    if offset % MEDIA_BLOCK or offset >= size:
+async def _read_block(client: Any, location: Any, offset: int, size: int, length: int) -> str:
+    if offset % ATTACHMENT_PART_BYTES or offset >= size:
         raise CommandRuntimeError("group_attachment_offset_invalid")
-    size_to_read = min(MEDIA_BLOCK, size - offset)
+    size_to_read = min(length, size - offset)
     chunk_size = media_chunk_size()
     data = bytearray()
     chunks = client.iter_download(
@@ -241,12 +249,21 @@ async def _read_block(client: Any, location: Any, offset: int, size: int) -> str
         limit=(size_to_read + chunk_size - 1) // chunk_size,
     )
     try:
-        async for chunk in chunks:
-            data.extend(chunk[:size_to_read - len(data)])
-    except (OSError, TimeoutError):
+        try:
+            async for chunk in chunks:
+                data.extend(chunk[:size_to_read - len(data)])
+                if len(data) == size_to_read:
+                    break
+        except BaseException:
+            # Telethon 1.44 close() can fail if sender acquisition failed first.
+            # Preserve the original access, transport or cancellation error.
+            with suppress(Exception):
+                await chunks.close()
+            raise
+        else:
+            await chunks.close()
+    except OSError:
         raise CommandRuntimeError(_INTERRUPTED) from None
-    finally:
-        await chunks.close()
     if len(data) != size_to_read:
         raise CommandRuntimeError(_INTERRUPTED)
     return base64.b64encode(data).decode("ascii")
