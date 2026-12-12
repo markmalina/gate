@@ -59,10 +59,10 @@ async def mcp_group_attachment_download(
 
 async def _group_attachment_read(
     client: httpx.AsyncClient, settings: Settings, authorization: str,
-    reference: str, offset: int | None = None,
+    reference: str, offset: int | None = None, *, length: int = MEDIA_BLOCK,
 ) -> tuple[GroupAttachment, bytes]:
     try:
-        query = GroupAttachmentRead(attachment_ref=reference, offset=offset)
+        query = GroupAttachmentRead(attachment_ref=reference, offset=offset, length=length)
         response = await _dialog_bridge_response(
             client, settings, authorization, HISTORY_PATH, ATTACHMENT_READ, query,
         )
@@ -89,7 +89,9 @@ async def _group_attachment_read(
         media = GroupAttachment.model_validate(result.model_dump(exclude={"data", "offset"}))
         checked_attachment_filename(media.filename)
         data = base64.b64decode(result.data, validate=True) if result.data is not None else b""
-        expected = 0 if offset is None else min(MEDIA_BLOCK, media.size - offset)
+        if offset is not None and offset >= media.size:
+            raise HTTPException(416, detail="group_attachment_offset_invalid")
+        expected = 0 if offset is None else min(length, media.size - offset)
         if media.attachment_ref != reference or result.offset != offset or len(data) != expected:
             raise ValueError("Invalid group attachment block")
         return media, data
@@ -125,10 +127,10 @@ async def group_attachment_part_call(
         return _failure(request_id, "invalid_arguments")
     try:
         access = await _attachment_owner(settings, authorization)
-        block_start = part.offset - part.offset % MEDIA_BLOCK
         async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
             media, data = await _group_attachment_read(
-                client, settings, access, part.attachment_ref, block_start,
+                client, settings, access, part.attachment_ref, part.offset,
+                length=ATTACHMENT_PART_BYTES,
             )
     except McpOAuthError as exc:
         return personal_oauth_error(request_id, exc.error, PRODUCT_OWNER_SCOPE, settings)
@@ -141,13 +143,9 @@ async def group_attachment_part_call(
                 details={"sent": False, "retry_after": retry_after},
             )
         return _failure(request_id, exc.detail, message=ATTACHMENT_FAILURE_MESSAGES.get(exc.detail))
-    start = part.offset - block_start
-    selected = data[start:start + ATTACHMENT_PART_BYTES]
-    if not selected:
-        return _failure(request_id, "group_attachment_offset_invalid")
     output = GroupAttachmentPartData(
         offset=part.offset, size=media.size, version=media.version,
-        data=base64.b64encode(selected).decode("ascii"),
+        data=base64.b64encode(data).decode("ascii"),
     )
     return tool_result(output.model_dump(mode="json"), "Блок оригинала Telegram RU.", request_id)
 
@@ -173,18 +171,28 @@ async def download_group_attachment(
         if if_match is not None and if_match != etag:
             raise HTTPException(412, detail="group_attachment_changed")
         start, end = _media_range(byte_range, media.size)
-        block_start = start - start % MEDIA_BLOCK
-        current, first = await _group_attachment_read(client, settings, access, ref, block_start)
+        # Telegram reads aligned chunks. Skip already saved chunks on resume.
+        block_start = start - start % ATTACHMENT_PART_BYTES
+        next_block = start - start % MEDIA_BLOCK + MEDIA_BLOCK
+
+        def read_length(offset: int, boundary: int) -> int:
+            needed = min(end + 1, boundary) - offset
+            return needed + (-needed % ATTACHMENT_PART_BYTES)
+
+        current, first = await _group_attachment_read(
+            client, settings, access, ref, block_start, length=read_length(block_start, next_block),
+        )
         if current != media:
             raise HTTPException(412, detail="group_attachment_changed")
 
     async def blocks() -> AsyncIterator[bytes]:
         yield first[start - block_start:end - block_start + 1]
         async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
-            for offset in range(block_start + MEDIA_BLOCK, end + 1, MEDIA_BLOCK):
+            for offset in range(next_block, end + 1, MEDIA_BLOCK):
                 try:
                     current, data = await _group_attachment_read(
                         client, settings, access, ref, offset,
+                        length=read_length(offset, offset + MEDIA_BLOCK),
                     )
                 except HTTPException:
                     # An already-started response is incomplete. Content-Length lets
