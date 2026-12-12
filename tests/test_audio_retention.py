@@ -280,6 +280,25 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
                 approved,
                 restored,
             )
+        # Enforce the separate one-record pilot envelope on a small volume.
+        pilot = permit.model_copy(update={"free_bytes": 151_000_000})
+        async with factory() as s:
+            await pilot.guard(s)
+            for updates in (
+                {"free_bytes": 150_000_000},
+                {"measured_at": datetime.now(UTC) - timedelta(seconds=121)},
+                {"batch": batch.model_copy(update={"items": (item, item)})},
+                {
+                    "batch": batch.model_copy(
+                        update={"items": (item.model_copy(update={"size": 1_048_577}),)}
+                    )
+                },
+            ):
+                with pytest.raises(UnsafeOriginal, match="reserve"):
+                    await pilot.model_copy(update=updates).guard(s)
+            with pytest.raises(UnsafeOriginal, match="wal_stop"):
+                await pilot.model_copy(update={"lsn": "0/0"}).guard(s)
+        permit = pilot
         changed = True
         with pytest.raises(UnsafeOriginal, match="revision"):
             await run()
@@ -365,7 +384,7 @@ async def test_loop_ignores_absent_and_unchanged_grants(monkeypatch, tmp_path):
 
 @pytest.mark.anyio
 async def test_live_dependencies_and_each_scoped_read_path(factory, monkeypatch):
-    from app.worker.audio_inventory import inventory
+    from app.worker.audio_inventory import inventory, preview_watch
     from app.worker.audio_retention import process_approved_batch
     from pydantic import SecretStr
 
@@ -462,6 +481,18 @@ async def test_live_dependencies_and_each_scoped_read_path(factory, monkeypatch)
             return store
 
         monkeypatch.setattr(Originals, "connect", connect)
+        assert await preview_watch(factory, SETTINGS, store) == {
+            "verified": 1,
+            "bytes": len(DATA),
+            "approved": 0,
+        }
+        assert await preview_watch(
+            factory, SETTINGS.model_copy(update={"gate_workspace_id": "other"}), store
+        ) == {"verified": 0, "bytes": 0, "approved": 0}
+        unavailable = True
+        with pytest.raises(httpx.HTTPStatusError):
+            await preview_watch(factory, SETTINGS, store)
+        unavailable = False
         items = [await prepare(factory, SETTINGS, store, k) for k in rows]
         batch = Batch(items=tuple(items), restore_comment_988=1)
         permit = Permit(batch=batch, lsn=lsn, measured_at=datetime.now(UTC), free_bytes=500_000_000)
@@ -474,6 +505,7 @@ async def test_live_dependencies_and_each_scoped_read_path(factory, monkeypatch)
         )
         await process_approved_batch(settings, factory)
         assert sum(r["records"] for r in await inventory(factory) if r["external"]) == 2
+        assert (await preview_watch(factory, SETTINGS, store))["verified"] == 0
 
         async def read(selector, account=voice.account_id):
             scope = AccessScope(

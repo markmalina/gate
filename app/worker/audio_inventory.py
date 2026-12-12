@@ -5,12 +5,13 @@ import asyncio
 import json
 import sys
 from typing import Any
+from uuid import UUID
 
 import httpx
 from pydantic import TypeAdapter
 from sqlalchemy import text
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.infrastructure.audio_original import Originals, digest, source
 from app.infrastructure.database import database_runtime_lifespan
 from app.worker.audio_retention import (
@@ -53,13 +54,49 @@ async def inventory(factory: Factory) -> list[dict[str, Any]]:
         return [dict(row) for row in result.mappings()]
 
 
+async def preview_watch(factory: Factory, settings: Settings, store: Originals) -> dict[str, int]:
+    """Check one small owner note. Never issue a permit or a restore assertion."""
+    async with factory() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        await session.execute(text("SET LOCAL statement_timeout='5s'"))
+        candidate = await session.scalar(
+            text("""
+            SELECT id FROM watch_voice_notes
+            WHERE account_id=:account AND workspace_key=:workspace
+              AND transcription_state='transcribed' AND delivery_state='delivered'
+              AND transcription_stop_reason IS NULL AND transcription_stopped_at IS NULL
+              AND greatest(transcribed_at,text_saved_at) <= now()-interval '168 hours'
+              AND received_at <= transcribed_at AND delivered_at >= transcribed_at
+              AND last_error IS NULL AND trim(transcript) <> ''
+              AND NOT webhook_archived AND mark_publish_version=0
+              AND original_receipt IS NULL AND size_bytes=octet_length(data)
+              AND size_bytes BETWEEN 1 AND 1048576
+            ORDER BY size_bytes,id LIMIT 1
+            """),
+            {"account": settings.dropbox_call_account_id, "workspace": settings.gate_workspace_id},
+        )
+        if candidate is None:
+            return {"verified": 0, "bytes": 0, "approved": 0}
+        key = Selection(kind="watch", id=UUID(candidate))
+        _, covered = await snapshot(session, settings, key)
+    item = await prepare(factory, settings, store, covered)
+    return {"verified": 1, "bytes": item.size, "approved": 0}
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "mode",
         nargs="?",
         default="inventory",
-        choices=("inventory", "coverage", "plan", "import-voice", "protect-missing"),
+        choices=(
+            "inventory",
+            "preview-watch",
+            "coverage",
+            "plan",
+            "import-voice",
+            "protect-missing",
+        ),
     )
     parser.add_argument("--restore-comment", type=int)
     parser.add_argument("--full-account-confirmed", action="store_true")
@@ -71,6 +108,11 @@ async def main() -> None:
         factory = runtime.session_factory
         if args.mode == "inventory":
             print(json.dumps(await inventory(factory)))
+            return
+        if args.mode == "preview-watch":
+            async with httpx.AsyncClient(timeout=30) as http:
+                store = await Originals.connect(settings, http)
+                print(json.dumps(await preview_watch(factory, settings, store)))
             return
         if args.mode == "coverage":
             keys = TypeAdapter(list[Selection]).validate_json(sys.stdin.read())

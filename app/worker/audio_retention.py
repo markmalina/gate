@@ -97,7 +97,21 @@ class Permit(BaseModel):
 
     async def guard(self, session: AsyncSession) -> None:
         age = datetime.now(UTC) - self.measured_at
-        if not timedelta() <= age <= timedelta(minutes=10) or self.free_bytes < 256 * MIB:
+        # Keep a 128 MiB floor and headroom for the next 16 MiB WAL segment.
+        # With less than the normal reserve allow only one tiny, freshly
+        # measured transaction, never the ordinary batch or a stale restart.
+        small = self.free_bytes < 256 * MIB
+        if not timedelta() <= age <= timedelta(seconds=120 if small else 600):
+            raise UnsafeOriginal("reserve_unconfirmed")
+        if small and (
+            self.free_bytes < 144 * MIB
+            or len(self.batch.items) != 1
+            or self.batch.items[0].size > MIB
+            or await session.scalar(
+                text("SELECT pg_size_bytes(current_setting('wal_segment_size'))")
+            )
+            != 16 * MIB
+        ):
             raise UnsafeOriginal("reserve_unconfirmed")
         delta = await session.scalar(
             text(
@@ -106,7 +120,7 @@ class Permit(BaseModel):
             ),
             {"start": self.lsn},
         )
-        if delta is None or not 0 <= delta < min(self.free_bytes - 128 * MIB, 64 * MIB):
+        if delta is None or not 0 <= delta < (4 if small else 64) * MIB:
             raise UnsafeOriginal("wal_stop")
 
 
