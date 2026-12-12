@@ -1306,4 +1306,3 @@
 - [tests/test_work_ownership.py](../../../tests/test_work_ownership.py) (168)
 - [tests/test_worker_health.py](../../../tests/test_worker_health.py) (122)
 - [tests/test_worker_health_loop.py](../../../tests/test_worker_health_loop.py) (41)
-
