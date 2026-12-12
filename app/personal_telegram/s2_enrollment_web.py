@@ -10,11 +10,13 @@ import os
 import re
 import secrets
 import sys
+from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import import_module
+from math import ceil
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
@@ -65,6 +67,8 @@ from app.personal_telegram.s2_session_vault import (
 
 COOKIE = "__Host-gate-s2"
 BY_PHONE = re.compile(r"\+375[0-9]{9}")
+BY_ATTEMPT_WINDOW_SECONDS = 600
+MAX_ENROLLMENT_ATTEMPTS = 4
 RECOVERY_CHECK_INTERVAL = 5
 LOG = logging.getLogger("uvicorn.error")
 HEADERS = {
@@ -320,6 +324,7 @@ class Enrollment:
         self.unlock_after = 0.0
         self.next_code_after = 0.0
         self.attempts = 0
+        self.by_attempt_starts: deque[float] = deque()
         self.state = "ready"
         self.image: bytes | None = None
         self.code_length = 0
@@ -338,6 +343,14 @@ class Enrollment:
     @property
     def enrolled(self) -> bool:
         return self.config.envelope_path.is_file()
+
+    def by_attempt_retry_after(self, now: float) -> int:
+        cutoff = now - BY_ATTEMPT_WINDOW_SECONDS
+        while self.by_attempt_starts and self.by_attempt_starts[0] <= cutoff:
+            self.by_attempt_starts.popleft()
+        if len(self.by_attempt_starts) < MAX_ENROLLMENT_ATTEMPTS:
+            return 0
+        return ceil(self.by_attempt_starts[0] - cutoff)
 
     async def sign_in_by_code(self, client: Any, phone_number: str) -> None:
         phone = f"+{phone_number}"
@@ -375,6 +388,8 @@ class Enrollment:
             import_module("qrcode").make(token.url).save(image, format="PNG")
             self.image = image.getvalue()
             self.state = "qr"
+            if self.config.account == "BY":
+                LOG.info("s2_by_enrollment_qr_ready")
             await waiter
         finally:
             if not waiter.done():
@@ -903,7 +918,20 @@ async def start(request: Request) -> Response:
             return RedirectResponse("/", status_code=303, headers=HEADERS)
         if current.task and not current.task.done():
             return RedirectResponse("/", status_code=303, headers=HEADERS)
-        if current.attempts >= 4 or current.deadline - monotonic() < 180:
+        now = monotonic()
+        if current.deadline - now < 180:
+            return enrollment_page(request, "Окно проверки закрыто.", status=409)
+        by = current.config.account == "BY"
+        if by:
+            retry_after = current.by_attempt_retry_after(now)
+            if retry_after:
+                response = enrollment_page(
+                    request, f"Лимит попыток. Повтори вход через {retry_after} сек.",
+                    '<p><a href="/">Вернуться к входу</a></p>', status=429,
+                )
+                response.headers["Retry-After"] = str(retry_after)
+                return response
+        elif current.attempts >= MAX_ENROLLMENT_ATTEMPTS:
             return enrollment_page(request, "Окно проверки закрыто.", status=409)
         if current.config.recovery is not None:
             try:
@@ -911,13 +939,15 @@ async def start(request: Request) -> Response:
             except (CommandRuntimeError, OSError, SQLAlchemyError, TimeoutError, ValueError):
                 return enrollment_page(request, "Gate пока не готов к замене сессии.", status=409)
         if method == "code":
-            now = monotonic()
             if now < current.next_code_after:
                 return enrollment_page(
                     request, "Подожди перед следующим запросом кода.", status=429,
                 )
             current.next_code_after = now + 60
-        current.attempts += 1
+        if by:
+            current.by_attempt_starts.append(now)
+        else:
+            current.attempts += 1
         current.state = "starting"
         current.task = asyncio.create_task(current.run(method, phone=phone))
     return RedirectResponse("/", status_code=303, headers=HEADERS)

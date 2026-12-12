@@ -89,7 +89,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     current = Enrollment(config) if config and enrollment_enabled else None
     app.state.enrollment = current
     if enrollment_enabled:
-        LOG.info("s2_by_enrollment_ready" if current else "s2_by_enrollment_configuration_missing")
+        if current is None:
+            LOG.info("s2_by_enrollment_configuration_missing")
+        elif current.enrolled:
+            LOG.info("s2_by_saved_session_present")
+        else:
+            LOG.info("s2_by_enrollment_ready")
     run_id = os.getenv(VERIFY_SAVED_SESSION, "")
     probe = (
         asyncio.create_task(verify_saved_session(config, run_id)) if config and run_id else None
