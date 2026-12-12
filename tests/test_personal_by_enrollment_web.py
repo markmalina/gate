@@ -12,6 +12,7 @@ pytest.importorskip("telethon")
 from app.personal_telegram import by_enrollment_web as by_web
 from app.personal_telegram import s2_enrollment_web as web
 from app.personal_telegram.cloud_session import open_cloud_session
+from telethon.errors import SessionPasswordNeededError
 from telethon.tl.types import User
 from telethon.tl.types.auth import SentCode, SentCodeTypeApp
 
@@ -59,6 +60,129 @@ def test_by_configuration_fails_closed_outside_its_mount_and_service(
     ) is None
     monkeypatch.setattr(by_web, "vault_is_mounted", lambda: False)
     assert by_web.read_config(environment) is None
+
+
+@pytest.mark.anyio
+async def test_by_qr_attempt_limit_recovers_in_same_process(
+    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = by_web.read_config(environment)
+    assert config is not None
+    app = by_web.app
+    origin = {"Origin": config.origin}
+    now = 100.0
+    starts = []
+
+    async def expire_qr(self, method, *, phone):
+        starts.append((method, phone))
+        self.state = "expired"
+
+    monkeypatch.setattr(by_web, "read_config", lambda _environment: config)
+    monkeypatch.setenv(by_web.ENABLED, "true")
+    monkeypatch.setattr(web, "monotonic", lambda: now)
+    monkeypatch.setattr(web.Enrollment, "run", expire_qr)
+
+    async with by_web.lifespan(app), AsyncClient(
+        transport=ASGITransport(app=app), base_url=config.origin,
+    ) as client:
+        access = {"access": config.access}
+        assert (await client.post("/unlock", data=access, headers=origin)).status_code == 303
+        current = app.state.enrollment
+        for _ in range(4):
+            assert (await client.post("/start", headers=origin)).status_code == 303
+            await current.task
+            now += 30
+
+        assert (await client.post("/unlock", data=access, headers=origin)).status_code == 303
+        denied = await client.post("/start", headers=origin)
+        assert denied.status_code == 429
+        assert denied.headers["retry-after"] == "480"
+        assert len(starts) == 4
+        now = 699
+        assert (await client.post("/unlock", data=access, headers=origin)).status_code == 303
+        assert (await client.post("/start", headers=origin)).headers["retry-after"] == "1"
+        now += 1
+        assert (await client.post("/start", headers=origin)).status_code == 303
+        await current.task
+        assert app.state.enrollment is current
+        assert starts == [("qr", "")] * 5
+
+
+@pytest.mark.anyio
+async def test_by_qr_is_private_and_saves_verified_owner_after_2fa(
+    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("qrcode")
+    environment["GATE_BY_OWNER_PHONE"] = ""
+    config = by_web.read_config(environment)
+    assert config is not None
+    app = by_web.app
+    origin = {"Origin": config.origin}
+    qr_requested = asyncio.Event()
+    scanned = asyncio.Event()
+
+    class QR:
+        url = "tg://login?token=Zml4dHVyZQ"
+
+        async def wait(self):
+            qr_requested.set()
+            await scanned.wait()
+            raise SessionPasswordNeededError(request=None)
+
+    class Telegram:
+        class session:
+            @staticmethod
+            def save():
+                return "fixture-qr-session"
+
+        async def connect(self):
+            pass
+
+        async def qr_login(self):
+            return QR()
+
+        async def sign_in(self, *, password):
+            assert password == "fixture-only"
+
+        async def get_me(self):
+            return User(id=123, is_self=True, phone="375000000000")
+
+        async def disconnect(self):
+            assert not config.envelope_path.exists()
+
+        def is_connected(self):
+            return False
+
+    monkeypatch.setattr(by_web, "read_config", lambda _environment: config)
+    monkeypatch.setenv(by_web.ENABLED, "true")
+    monkeypatch.setattr(web, "TelegramClient", lambda *args, **kwargs: Telegram())
+    transport = ASGITransport(app=app)
+    async with (
+        by_web.lifespan(app),
+        AsyncClient(transport=transport, base_url=config.origin) as owner,
+        AsyncClient(transport=transport, base_url=config.origin) as guest,
+    ):
+        assert (await owner.post(
+            "/unlock", data={"access": config.access}, headers=origin,
+        )).status_code == 303
+        assert (await owner.post("/start", headers=origin)).status_code == 303
+        await asyncio.wait_for(qr_requested.wait(), 2)
+        assert (await guest.get("/qr")).status_code == 404
+        qr = await owner.get("/qr")
+        assert qr.status_code == 200 and qr.content.startswith(b"\x89PNG")
+        assert qr.headers["cache-control"] == "no-store, private"
+        scanned.set()
+        async with asyncio.timeout(2):
+            while app.state.enrollment.state != "password":
+                await asyncio.sleep(0)
+        assert (await owner.get("/qr")).status_code == 404
+        assert (await owner.post(
+            "/confirm", data={"password": "fixture-only"}, headers=origin,
+        )).status_code == 303
+        await asyncio.wait_for(app.state.enrollment.task, 2)
+        assert "Белорусский аккаунт подтверждён" in (await owner.get("/")).text
+    result = open_cloud_session(config.cipher, config.envelope_path.read_bytes())
+    assert result.owner_user_id == 123 and result.session_ref == "session_gate_by"
 
 
 @pytest.mark.anyio
