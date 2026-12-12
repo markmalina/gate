@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import TYPE_CHECKING, Any
 
 from app.personal_telegram.by_contract import ByRead
@@ -14,6 +16,11 @@ if TYPE_CHECKING:
 _SCAN_LIMIT = 40
 
 
+def _filters(query: ByRead) -> str:
+    raw = json.dumps(query.history_filters(), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def _cursor_bounds(
     token: str, query: ByRead, tokens: RxTokens,
 ) -> tuple[int, int]:
@@ -23,7 +30,7 @@ def _cursor_bounds(
         if (
             cursor.get("purpose") == "owner-dialog-history-v1"
             and cursor.get("peer_id") == query.peer_id
-            and cursor.get("filters") == query.history_filters()
+            and cursor.get("filters") in (_filters(query), query.history_filters())
             and type(snapshot) is int and type(before) is int
             and 0 < before <= snapshot < 2**31
         ):
@@ -77,7 +84,7 @@ async def read_owner_history(
     if len(rows) > seen and next_before > 1:
         next_cursor = tokens.encode({
             "purpose": "owner-dialog-history-v1", "peer_id": query.peer_id,
-            "snapshot": snapshot, "before": next_before, "filters": query.history_filters(),
+            "snapshot": snapshot, "before": next_before, "filters": _filters(query),
         })
     if next_cursor is not None and len(messages) < query.limit:
         state = "partial"

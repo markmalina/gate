@@ -583,3 +583,51 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         assert not send_calls
     else:
         assert len(send_calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("wait", [FloodWaitError, SlowModeWaitError])
+async def test_reconcile_persists_telegram_pause(journal, wait, monkeypatch):
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    draft = await ru.call(prepare("reconcile-wait"))
+    tg.readback_lost = True
+    assert (await ru.call(TextExecute(approval=draft["approval"])))["state"] == "unknown"
+    calls = []
+
+    async def limited(*args, **kwargs):
+        calls.append(1)
+        raise wait(None, capture=30)
+
+    monkeypatch.setattr(tg, "get_messages", limited)
+    query = TextResult(operation_id=draft["operation_id"], reconcile=True)
+    first = await ru.call(query)
+    assert await bridge(journal.store, tg).call(query) == first
+    assert len(calls) == len(tg.sent) == 1
+    assert first["state"] == "unknown" and first["retry_at"]
+
+
+@pytest.mark.anyio
+async def test_exact_readback_cannot_cross_topics(monkeypatch):
+    from app.personal_telegram import ru_text_telegram
+    from app.personal_telegram.ru_text_telegram import TextDraft
+
+    peer = types.PeerChannel(90)
+    destination = SimpleNamespace(entry=SimpleNamespace(kind="supergroup"), peer_id=-1000000000090)
+    draft = TextDraft(destination, "test", 11, None)
+    row = message(
+        50, peer, out=True, text="test",
+        reply_to=types.MessageReplyHeader(
+            forum_topic=True, reply_to_msg_id=11, reply_to_top_id=10,
+        ),
+    )
+
+    async def exact(client, dialog, identifier):
+        assert identifier == 50
+        return row
+
+    monkeypatch.setattr(ru_text_telegram, "exact_message", exact)
+    api = TelegramRuText(Telegram(), owner_id=OWNER, by_id=BY, group_id=-GROUP)
+    assert await api.verify(None, draft, 10, 50) == NOW
+    with pytest.raises(CommandRuntimeError, match="ru_text_delivery_unknown"):
+        await api.verify(None, draft, 12, 50)

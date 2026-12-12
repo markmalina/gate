@@ -131,17 +131,22 @@ class TelegramRuDocuments:
         )
 
     async def bot_replies(
-        self, dialog: ResolvedHistory, message_ids: list[int],
+        self, dialog: ResolvedHistory, message_ids: list[int], before: int = 0,
     ) -> dict[str, Any]:
         from telethon.tl import types
 
         rows = await self.client.get_messages(
-            dialog.peer, min_id=min(message_ids), limit=_HISTORY_LIMIT + 1,
+            dialog.peer, min_id=min(message_ids), limit=_HISTORY_LIMIT + 1, offset_id=before,
         )
         replies = []
+        boundary = before or 2**31
+        for row in rows:
+            if not min(message_ids) < row.id < boundary:
+                raise CommandRuntimeError("reply_provider_order_invalid")
+            boundary = row.id
         for row in reversed(rows[:_HISTORY_LIMIT]):
             if (
-                not isinstance(row, types.Message) or row.out or not row.message
+                not isinstance(row, types.Message) or row.out
                 or not matches_message(dialog, row, row.id)
                 or row.id <= min(message_ids) or row.sender_id != dialog.target.peer_id
             ):
@@ -152,8 +157,10 @@ class TelegramRuDocuments:
                 "document_message_id": reply_to if reply_to in message_ids else None,
             })
         return {
-            "status": "observed" if replies else "not_observed",
+            "status": ("observed" if replies else
+                       "partial" if len(rows) > _HISTORY_LIMIT else "not_observed"),
             "messages": replies, "history_truncated": len(rows) > _HISTORY_LIMIT,
+            "before": rows[_HISTORY_LIMIT - 1].id if len(rows) > _HISTORY_LIMIT else None,
         }
 
 

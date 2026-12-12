@@ -625,22 +625,21 @@ def _provider_message_id(response: dict[str, object]) -> str | None:
     if response.get("ok") is not True or not isinstance(result, dict):
         return None
     value = result.get("message_id")
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
-        return None
-    normalized = str(value).strip()
-    return normalized or None
+    return str(value) if type(value) is int and value > 0 else None
 
 
 def _provider_failure(exc: Exception) -> tuple[DemoDeliveryState, str]:
     if isinstance(exc, TelegramApiError):
-        if exc.error_code in {400, 403}:
-            return DemoDeliveryState.BLOCKED, f"telegram_api_{exc.error_code}"
         if (
             (exc.http_status is not None and exc.http_status >= 500)
             or (exc.error_code is not None and exc.error_code >= 500)
         ):
             return DemoDeliveryState.UNKNOWN, "telegram_provider_unknown"
-        return DemoDeliveryState.FAILED, "telegram_api_failed"
+        if exc.error_code in {400, 403}:
+            return DemoDeliveryState.BLOCKED, f"telegram_api_{exc.error_code}"
+        if exc.error_code is not None and 400 <= exc.error_code < 500:
+            return DemoDeliveryState.FAILED, "telegram_api_failed"
+        return DemoDeliveryState.UNKNOWN, "telegram_outcome_unconfirmed"
     if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
         return DemoDeliveryState.UNKNOWN, "telegram_transport_unknown"
     return DemoDeliveryState.UNKNOWN, "telegram_outcome_unconfirmed"

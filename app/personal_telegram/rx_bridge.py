@@ -6,12 +6,13 @@ import base64
 import re
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
 import httpx
 
-from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.rx_contract import (
     RX_CHUNK,
     RX_EXECUTE,
@@ -25,7 +26,13 @@ from app.personal_telegram.rx_contract import (
     RxResult,
     RxSend,
 )
-from app.personal_telegram.rx_operations import RxOperations, download_work_files, request_digest
+from app.personal_telegram.rx_operations import (
+    RU_TEXT_FLOOD_WAIT,
+    RU_TEXT_SLOW_MODE,
+    RxOperations,
+    download_work_files,
+    request_digest,
+)
 from app.personal_telegram.rx_telegram import TelegramRx, Upload
 
 if TYPE_CHECKING:
@@ -80,8 +87,18 @@ class RxBridge:
         if isinstance(query, RxResult):
             operation = UUID(hex=query.operation_id[3:])
             previous = await self.journal.get(operation)
-            if previous["state"] == "unknown" and previous["direction"] == "rx_to_ru":
-                return await self.reconcile_rich(operation, previous)
+            if previous["state"] == "unknown":
+                retry_at = previous.get("retry_at")
+                if retry_at and datetime.fromisoformat(retry_at) > utc_now():
+                    return previous
+                if await self.journal.readback_paused(
+                    self.journal.dialog.peer_key, self.journal.physical_peer_key,
+                ):
+                    return previous
+                if previous["direction"] == "rx_to_ru":
+                    return await self.reconcile_rich(operation, previous)
+                if previous.get("transfer_state") == "accepted":
+                    return await self.reconcile_outgoing(operation, previous)
             if previous["state"] == "running":
                 return {**previous, "state": "unknown", "error": "rx_delivery_unknown"}
             return previous
@@ -102,8 +119,7 @@ class RxBridge:
                 if str(error) != "rx_operation_not_found":
                     raise
             else:
-                if existing["state"] != "rejected" or existing["error"] != "rx_rate_limited":
-                    return existing
+                return existing
         files = await download_work_files(query, self.config.rx_file_hosts)
         if tool == RX_PREPARE:
             button = None
@@ -122,7 +138,7 @@ class RxBridge:
         uploads: list[Upload],
         approved: dict[str, Any],
     ) -> dict[str, Any]:
-        from telethon.errors import RPCError  # type: ignore[import-untyped]
+        from telethon.errors import RPCError, SlowModeWaitError  # type: ignore[import-untyped]
 
         kind = query.payload.kind
         count = len(query.payload.items) if kind == "album" else 1
@@ -137,6 +153,8 @@ class RxBridge:
                 "count": count,
                 "text_digest": _text_digest(query.payload.text),
                 "captions": [_text_digest(m.caption) for m in query.payload.items],
+                "kinds": [m.kind for m in query.payload.items],
+                "reply_to": query.payload.reply_to,
             }
         previous = await self.journal.reserve(
             operation,
@@ -157,17 +175,22 @@ class RxBridge:
                         uploads,
                         self.journal.random_ids(operation, count),
                         approved["button"],
+                        lambda ids: self.journal.acknowledge_ids(operation, ids),
                     )
                 )
                 finished = {"state": "succeeded", "details": {"telegram_message_ids": ids, **extra}}
             else:
                 assert context is not None
                 result = await self.rich_call(operation, query, uploads)
-                finished = await self.rich_result(result, context=context)
+                finished = await self.rich_result(result, context=context, operation=operation)
         except RPCError as error:
             retry = getattr(error, "seconds", None)
             if type(retry) is int and retry > 0:
-                finished = {"state": "rejected", "code": "rx_rate_limited", "retry_after": retry}
+                wait = (
+                    RU_TEXT_SLOW_MODE if isinstance(error, SlowModeWaitError)
+                    else RU_TEXT_FLOOD_WAIT
+                )
+                finished = {"state": "rejected", "code": wait, "retry_after": retry}
             elif error.message in KNOWN_RPC:
                 finished = {"state": "rejected", "code": KNOWN_RPC[error.message]}
             else:
@@ -239,19 +262,60 @@ class RxBridge:
             raise CommandRuntimeError("rx_operator_response_invalid")
         return result
 
+    async def reconcile_outgoing(
+        self, operation: UUID, previous: dict[str, Any],
+    ) -> dict[str, Any]:
+        from telethon.errors import FloodWaitError, RPCError, SlowModeWaitError
+
+        ids = previous.get("telegram_acknowledged_ids")
+        if not ids:
+            return previous
+
+        async def verify(tg: TelegramRx) -> bool:
+            for identifier in ids:
+                if not (await tg.get(identifier)).out:
+                    return False
+            return True
+
+        try:
+            if await self.with_telegram(verify):
+                return await self.journal.finish(
+                    operation, state="succeeded", details={"telegram_message_ids": ids},
+                )
+        except (FloodWaitError, SlowModeWaitError) as exc:
+            return await self.journal.finish(
+                operation, state="unknown", retry_after=exc.seconds,
+                code=(RU_TEXT_SLOW_MODE if isinstance(exc, SlowModeWaitError)
+                      else RU_TEXT_FLOOD_WAIT),
+            )
+        except (CommandRuntimeError, RPCError, OSError, ValueError):
+            pass
+        return previous
+
     async def reconcile_rich(self, operation: UUID, previous: dict[str, Any]) -> dict[str, Any]:
+        from telethon.errors import FloodWaitError, RPCError, SlowModeWaitError
+
         context = previous.get("verification")
         if not isinstance(context, dict):
             return previous
         try:
             result = await self.rich_call(operation, None)
-            finished = await self.rich_result(result, context=context)
-        except (CommandRuntimeError, httpx.HTTPError, ValueError):
+            # Refusal to look up a receipt says nothing about the original send.
+            if result.get("error"):
+                return previous
+            finished = await self.rich_result(result, context=context, operation=operation)
+        except (FloodWaitError, SlowModeWaitError) as exc:
+            return await self.journal.finish(
+                operation, state="unknown", retry_after=exc.seconds,
+                code=(RU_TEXT_SLOW_MODE if isinstance(exc, SlowModeWaitError)
+                      else RU_TEXT_FLOOD_WAIT),
+            )
+        except (CommandRuntimeError, httpx.HTTPError, RPCError, OSError, ValueError):
             return previous
         return await self.journal.finish(operation, **finished)
 
     async def rich_result(
-        self, result: dict[str, Any], *, context: dict[str, Any]
+        self, result: dict[str, Any], *, context: dict[str, Any], operation: UUID,
     ) -> dict[str, Any]:
         error = result.get("error")
         if error in {
@@ -278,13 +342,26 @@ class RxBridge:
             and isinstance(ids, list)
             and len(ids) == context["count"]
             and all(type(i) is int and i > 0 for i in ids)
+            and len(set(ids)) == len(ids)
         ):
+            await self.journal.acknowledge_ids(operation, ids, bot=True)
             details["bot_api_message_ids"] = ids
+            # Bot API message IDs are in the bot's own namespace. A media
+            # object ID from the trusted operator is independent of that ID.
+            media_ids = result.get("telegram_media_ids")
+            if (
+                isinstance(media_ids, list) and len(media_ids) == len(ids)
+                and all(type(value) is int and value != 0 for value in media_ids)
+            ):
+                context = {**context, "media_ids": media_ids}
             try:
                 history = await self.with_telegram(
                     lambda tg: tg.history(RxHistory(after_id=context["after_id"] or None, limit=10))
                 )
-                matched = self.match_rich(history["messages"], context)
+                matched = (
+                    self.match_rich(history["messages"], context)
+                    if history["state"] == "ok" and not history.get("next_cursor") else []
+                )
             except CommandRuntimeError:
                 matched = []
             if len(matched) == context["count"]:
@@ -305,7 +382,12 @@ class RxBridge:
             msg
             for msg in reversed(history)
             if msg["message_id"] > context["after_id"] and msg["direction"] == "rx_to_ru"
+            and msg.get("reply_to") == context.get("reply_to")
+            and not msg.get("protected") and not msg.get("forwarded")
         ]
+        media_ids = context.get("media_ids")
+        if kind != "text" and not media_ids:
+            return []
         if kind == "album":
             groups: dict[str, list[dict[str, Any]]] = {}
             for msg in incoming:
@@ -315,17 +397,16 @@ class RxBridge:
                 group
                 for group in groups.values()
                 if [_text_digest(m["text"]) for m in group] == context["captions"]
+                and [m["kind"] for m in group] == context.get("kinds")
+                and [m.get("media_id") for m in group] == media_ids
             ]
         else:
             matches = [
                 [msg]
                 for msg in incoming
-                if msg["kind"] == kind
-                and (
-                    kind
-                    not in {"text", "photo", "video", "audio", "voice", "document", "animation"}
-                    or _text_digest(msg["text"]) == context["text_digest"]
-                )
+                if msg["kind"] == kind and not msg.get("album_id")
+                and _text_digest(msg["text"]) == context["text_digest"]
+                and (kind == "text" or [msg.get("media_id")] == media_ids)
             ]
         return [msg["message_id"] for msg in matches[0]] if len(matches) == 1 else []
 

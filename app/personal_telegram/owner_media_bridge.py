@@ -21,6 +21,8 @@ from app.personal_telegram.owner_media_contract import (
 )
 from app.personal_telegram.rx_contract import MAX_MEDIA
 from app.personal_telegram.rx_operations import (
+    RU_TEXT_FLOOD_WAIT,
+    RU_TEXT_SLOW_MODE,
     RxOperations,
     RxTokens,
     canonical,
@@ -157,7 +159,11 @@ class OwnerMediaBridge:
         }
 
     async def execute(self, query: OwnerMediaExecute) -> dict[str, Any]:
-        from telethon.errors import RPCError  # type: ignore[import-untyped]
+        from telethon.errors import (  # type: ignore[import-untyped]
+            FloodWaitError,
+            RPCError,
+            SlowModeWaitError,
+        )
 
         ticket = self.journal.tokens.decode(query.approval)
         purpose = ticket.get("purpose")
@@ -191,9 +197,11 @@ class OwnerMediaBridge:
             adapter = OwnerMediaTransport(dialog, self.journal.tokens)
             ids, _ = await adapter.send(
                 query.payload, files, self.journal.random_ids(operation, count), None,
+                lambda ids: self.journal.acknowledge_ids(operation, ids),
             )
             return ids
 
+        retry_after = None
         state = "unknown"
         code: str | None = "owner_media_delivery_unknown"
         details = None
@@ -206,6 +214,10 @@ class OwnerMediaBridge:
         except CommandRuntimeError as exc:
             if str(exc) in ByBridge.pre_send_errors | GroupBridge.pre_send_errors:
                 state, code = "rejected", str(exc)
+        except (FloodWaitError, SlowModeWaitError) as wait:
+            retry_after = wait.seconds
+            state = "rejected"
+            code = RU_TEXT_SLOW_MODE if isinstance(wait, SlowModeWaitError) else RU_TEXT_FLOOD_WAIT
         except RPCError as exc:
             if exc.message in _TELEGRAM_MEDIA_REJECTIONS:
                 state, code = "rejected", "owner_media_telegram_denied"
@@ -213,5 +225,7 @@ class OwnerMediaBridge:
         except (TimeoutError, OSError, ValueError):
             pass
         finally:
-            final = await self.journal.finish(operation, state=state, code=code, details=details)
+            final = await self.journal.finish(
+                operation, state=state, code=code, details=details, retry_after=retry_after,
+            )
         return self.receipt(final)

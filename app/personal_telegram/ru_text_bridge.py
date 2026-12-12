@@ -163,14 +163,17 @@ class RuTextBridge:
         }
 
     async def reconcile(self, operation: UUID, receipt: dict[str, Any]) -> dict[str, Any]:
-        from telethon.errors import RPCError  # type: ignore[import-untyped]
+        from telethon.errors import (  # type: ignore[import-untyped]
+            FloodWaitError,
+            RPCError,
+            SlowModeWaitError,
+        )
 
         row = await self.journal.lookup(operation)
         if row is None or row.state != "unknown":
             return await self.journal.result(operation)
-        if row.error_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}:
-            if _utc(row.available_at) > utc_now():
-                return receipt
+        if await self.journal.readback_paused(row.peer_key, self.rx_key):
+            return receipt
         data = self.journal.meta(row)
         if receipt.get("action") == "forward":
             return await self.reconcile_forward(operation, data, receipt)
@@ -184,6 +187,13 @@ class RuTextBridge:
 
         try:
             sent_at = await self.with_telegram(readback)
+        except (FloodWaitError, SlowModeWaitError) as exc:
+            return await self.journal.settle(
+                operation, state="unknown", code="ru_text_delivery_unknown",
+                wait_code=(RU_TEXT_SLOW_MODE if isinstance(exc, SlowModeWaitError)
+                           else RU_TEXT_FLOOD_WAIT),
+                wait_seconds=exc.seconds,
+            )
         except (CommandRuntimeError, OSError, TimeoutError, RPCError):
             return receipt
         return await self.journal.settle(

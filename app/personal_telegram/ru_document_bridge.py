@@ -280,10 +280,13 @@ class RuDocumentBridge:
         return receipt
 
     async def reconcile(self, operation: UUID, receipt: dict[str, Any]) -> dict[str, Any]:
-        from telethon.errors import RPCError
+        from telethon.errors import FloodWaitError, RPCError, SlowModeWaitError
 
         row = await self.journal.lookup(operation)
-        if row is None or row.state != "unknown" or self.journal.waiting(row):
+        if (
+            row is None or row.state != "unknown"
+            or await self.journal.readback_paused(row.peer_key, self.rx_key)
+        ):
             return await self.journal.result(operation)
         data = self.journal.meta(row)
         index, item = next(
@@ -298,6 +301,10 @@ class RuDocumentBridge:
 
         try:
             found = await self.with_telegram(readback)
+        except (FloodWaitError, SlowModeWaitError) as exc:
+            code = RU_TEXT_SLOW_MODE if isinstance(exc, SlowModeWaitError) else RU_TEXT_FLOOD_WAIT
+            await self.journal.pause_readback(operation, code, exc.seconds)
+            return await self.journal.result(operation)
         except (CommandRuntimeError, RPCError, OSError, TimeoutError):
             return receipt
         if found is not None:
@@ -305,7 +312,7 @@ class RuDocumentBridge:
         return await self.journal.result(operation)
 
     async def result(self, query: DocumentResult | VideoResult) -> dict[str, Any]:
-        from telethon.errors import RPCError
+        from telethon.errors import FloodWaitError, RPCError, SlowModeWaitError
 
         operation = UUID(hex=query.operation_id.removeprefix("ru_text_"))
         row = await self.journal.lookup(operation)
@@ -317,15 +324,42 @@ class RuDocumentBridge:
         identifiers = receipt["telegram_message_ids"]
         if not isinstance(query, DocumentResult) or not query.check_bot_replies or not identifiers:
             return receipt
+        retry = receipt.get("bot_reply_retry_at") or receipt.get("retry_at")
+        if (
+            (retry and datetime.fromisoformat(retry) > utc_now())
+            or await self.journal.readback_paused(row.peer_key, self.rx_key)
+        ):
+            return {**receipt, "bot_replies": {"status": "paused", "messages": []}}
         target = HistoryTarget.load(self.journal.meta(row)["target"])
+
+        before = 0
+        if query.reply_cursor:
+            cursor = self.journal.tokens.decode(query.reply_cursor)
+            marker = cursor.get("before")
+            if (
+                cursor.get("purpose") != "document-replies"
+                or cursor.get("operation") != operation.hex
+                or type(marker) is not int or not min(identifiers) < marker < 2**31
+            ):
+                raise CommandRuntimeError("reply_cursor_invalid")
+            before = marker
 
         async def read_replies(telegram: TelegramRuText) -> dict[str, Any]:
             api = TelegramRuDocuments(telegram)
             dialog, _ = await api.resolve(target)
-            return await api.bot_replies(dialog, identifiers)
+            return await api.bot_replies(dialog, identifiers, before)
 
         try:
             replies = await self.with_telegram(read_replies)
+            if marker := replies.pop("before", None):
+                replies["next_cursor"] = self.journal.tokens.encode({
+                    "purpose": "document-replies", "operation": operation.hex, "before": marker,
+                })
+        except (FloodWaitError, SlowModeWaitError) as exc:
+            code = RU_TEXT_SLOW_MODE if isinstance(exc, SlowModeWaitError) else RU_TEXT_FLOOD_WAIT
+            await self.journal.pause_readback(operation, code, exc.seconds)
+            receipt = await self.journal.result(operation)
+            replies = {"status": "paused", "messages": []}
         except (CommandRuntimeError, RPCError, OSError, TimeoutError):
             replies = {"status": "unavailable", "messages": []}
         return {**receipt, "bot_replies": replies}
