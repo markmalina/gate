@@ -57,12 +57,20 @@ async def initial_plan(
     return Batch(restore_comment_988=None, items=tuple(items))
 
 
+def check_pilot_parent(batch: Batch, expected: str) -> None:
+    if len(batch.items) != 1 or (batch.items[0].parent_digest or "private") != expected:
+        raise UnsafeOriginal("independent_parent_mismatch")
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("plan", "apply"))
     parser.add_argument("--source", choices=("watch", "call"), required=True)
     parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--expected-parent", help="Independent parent digest or private")
     args = parser.parse_args()
+    if args.pilot != (args.expected_parent is not None) or args.expected_parent == "":
+        parser.error("--pilot requires --expected-parent and vice versa")
     approval = None
     if args.mode == "apply":
         approval = InitialApproval.model_validate_json(sys.stdin.readline(2048))
@@ -77,6 +85,8 @@ async def main() -> None:
         async with asyncio.timeout(540), httpx.AsyncClient(timeout=30) as http:
             store = await Originals.connect(settings, http)
             batch = await initial_plan(factory, settings, store, args.source, pilot=args.pilot)
+            if args.pilot:
+                check_pilot_parent(batch, args.expected_parent)
             if approval is None:
                 # Bind scope and versions without logging file names.
                 print(

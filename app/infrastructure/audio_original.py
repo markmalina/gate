@@ -40,17 +40,25 @@ class Original:
 
     def parent(self, meta: dict[str, Any]) -> str:
         shared = meta.get("sharing_info")
+        legacy = meta.get("parent_shared_folder_id")
+        path = meta.get("path_lower")
+        if self.source_path and (
+            not isinstance(path, str)
+            or path.casefold() != self.source_path.casefold()
+            or any(part in {"", ".", ".."} for part in path.split("/")[1:])
+        ):
+            raise UnsafeOriginal("untrusted_parent")
         if shared is None:
+            if legacy is not None:
+                raise UnsafeOriginal("ambiguous_parent")
             return ""
         folder = shared.get("parent_shared_folder_id") if isinstance(shared, dict) else None
-        path = meta.get("path_lower")
         if (
             not isinstance(folder, str)
             or not folder
+            or "\n" in folder
+            or (legacy is not None and legacy != folder)
             or not self.source_path
-            or not isinstance(path, str)
-            or path.casefold() != self.source_path.casefold()
-            or any(part in {"", ".", ".."} for part in path.split("/")[1:])
         ):
             raise UnsafeOriginal("untrusted_parent")
         return digest(f"{folder}\n{path}".encode())
@@ -59,7 +67,9 @@ class Original:
         if self.parent(meta) != parent_digest:
             raise UnsafeOriginal("changed_parent")
         # Generic lookup and uploads still reject all shared files.
-        plain = {k: v for k, v in meta.items() if k != "sharing_info"}
+        plain = {
+            k: v for k, v in meta.items() if k not in {"sharing_info", "parent_shared_folder_id"}
+        }
         if Original.parse(plain, size) != Original(self.file_id, self.revision):
             raise UnsafeOriginal("revision_changed")
 
@@ -74,6 +84,8 @@ class Original:
             or not rev
             or meta.get("size") != size
             or meta.get("sharing_info") is not None
+            or meta.get("parent_shared_folder_id") is not None
+            or meta.get("has_explicit_shared_members") is True
             or meta.get("is_downloadable") is False
             or meta.get(".tag", "file") != "file"
         ):
@@ -115,10 +127,38 @@ class Originals:
             raise UnsafeOriginal("invalid_response")
         return meta
 
+    async def _check_directory(self, ref: Original, meta: dict[str, Any]) -> None:
+        if not ref.source_path:
+            return
+        # A file response alone may omit sharing_info. Never infer a private
+        # source when the containing directory contradicts the file.
+        path = meta["path_lower"].rsplit("/", 1)[0]
+        try:
+            folder = await self._rpc("get_metadata", path=path)
+        except httpx.HTTPStatusError as exc:
+            # protect_missing must only interpret a 409 for the file itself.
+            raise UnsafeOriginal("directory_unavailable") from exc
+        if folder.get(".tag") != "folder" or folder.get("path_lower") != path:
+            raise UnsafeOriginal("directory_mismatch")
+        shared = folder.get("sharing_info")
+        parent = None
+        if shared is not None:
+            if not isinstance(shared, dict):
+                raise UnsafeOriginal("ambiguous_parent")
+            parent = shared.get("shared_folder_id") or shared.get("parent_shared_folder_id")
+            if not isinstance(parent, str) or not parent:
+                raise UnsafeOriginal("ambiguous_parent")
+        legacy = folder.get("parent_shared_folder_id")
+        if legacy is not None and legacy != parent:
+            raise UnsafeOriginal("ambiguous_parent")
+        if parent != (meta.get("sharing_info") or {}).get("parent_shared_folder_id"):
+            raise UnsafeOriginal("directory_mismatch")
+
     async def bind(self, ref: Original, size: int) -> str:
         meta = await self._rpc("get_metadata", path=ref.file_id)
         pin = ref.parent(meta)
         ref.check(meta, size, pin)
+        await self._check_directory(ref, meta)
         return pin
 
     async def read(self, ref: Original, size: int, sha: str, parent_digest: str = "") -> bytes:
@@ -141,6 +181,7 @@ class Originals:
     async def confirm(self, ref: Original, size: int, parent_digest: str = "") -> None:
         meta = await self._rpc("get_metadata", path=ref.file_id)
         ref.check(meta, size, parent_digest)
+        await self._check_directory(ref, meta)
 
     async def protect_missing(self, ref: Original, data: bytes) -> None:
         """Protect a confirmed missing source separately. Never authorize local removal."""

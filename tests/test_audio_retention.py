@@ -255,18 +255,32 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
         _, covered = await snapshot(session, SETTINGS, Selection(kind="call", id=row.id))
         lsn = await session.scalar(text("select pg_current_wal_insert_lsn()::text"))
     changed = False
+    directory_parent = "42"
+    requests = []
 
     def respond(req):
+        requests.append(req.url.path.rsplit("/", 1)[-1])
         if req.url.path.endswith("/download"):
             return httpx.Response(
                 200, headers={"Dropbox-API-Result": json.dumps(meta)}, content=DATA
             )
         assert req.url.path.endswith("/get_metadata")
+        if json.loads(req.content)["path"] == "/alpha/calls":
+            return httpx.Response(
+                200,
+                json={
+                    ".tag": "folder",
+                    "path_lower": "/alpha/calls",
+                    "sharing_info": {"parent_shared_folder_id": directory_parent},
+                },
+            )
         return httpx.Response(200, json={**meta, "rev": "new"} if changed else meta)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         store = Originals(http, "test")
         item = await prepare(factory, SETTINGS, store, covered)
+        assert requests.count("download") == 1
+        assert requests.count("get_metadata") == (4 if shared else 2)
         if shared:
             assert item.parent_digest == digest(b"42\n/alpha/calls/synthetic.ogg")
         else:
@@ -312,6 +326,10 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
                 await pilot.model_copy(update={"lsn": "0/0"}).guard(s)
         permit = pilot
         if shared:
+            directory_parent = "43"
+            with pytest.raises(UnsafeOriginal, match="directory_mismatch"):
+                await run()
+            directory_parent = "42"
             meta["sharing_info"]["parent_shared_folder_id"] = "43"
             with pytest.raises(UnsafeOriginal, match="changed_parent"):
                 await run()
@@ -645,7 +663,7 @@ async def test_local_batch_selection_is_bounded_and_skips_incomplete_records(fac
 
 @pytest.mark.anyio
 async def test_initial_cleanup_requires_exact_scope_and_never_fabricates_restore(factory):
-    from app.worker.audio_initial import InitialApproval, initial_plan
+    from app.worker.audio_initial import InitialApproval, check_pilot_parent, initial_plan
 
     row = call()
     async with factory.begin() as s:
@@ -665,6 +683,9 @@ async def test_initial_cleanup_requires_exact_scope_and_never_fabricates_restore
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         store = Originals(http, "test")
         batch = await initial_plan(factory, SETTINGS, store, "call", pilot=True)
+        check_pilot_parent(batch, "private")
+        with pytest.raises(UnsafeOriginal, match="independent_parent_mismatch"):
+            check_pilot_parent(batch, "a" * 64)
         async with factory() as s:
             saved, covered = await snapshot(s, SETTINGS, batch.items[0])
             assert saved.data == DATA and saved.original_receipt is None
@@ -707,3 +728,52 @@ async def test_initial_cleanup_requires_exact_scope_and_never_fabricates_restore
             assert current.original_receipt["initial_without_backup"] == "989"
             assert "restore_988" not in current.original_receipt
             assert "coverage" not in current.original_receipt
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("problem", ["omitted", "legacy", "changed", "moved", "unknown", "missing"])
+async def test_parent_disagreement_blocks_before_initial_cleanup(factory, problem):
+    from app.infrastructure.audio_original import source
+    from app.worker.audio_initial import initial_plan
+
+    row = call()
+    row.source_path = "/Alpha/Calls/synthetic.ogg"
+    async with factory.begin() as s:
+        s.add(row)
+    file = {**META, "path_lower": row.source_path.lower()}
+    folder = {
+        ".tag": "folder",
+        "path_lower": "/alpha/calls",
+        "sharing_info": {"parent_shared_folder_id": "42"},
+    }
+    if problem == "legacy":
+        file["parent_shared_folder_id"] = "42"
+        with pytest.raises(UnsafeOriginal):
+            Original.parse(file, len(DATA))
+    if problem == "changed":
+        file["sharing_info"] = {"parent_shared_folder_id": "43"}
+    if problem == "moved":
+        file["path_lower"] = "/alpha/calls/other.ogg"
+    if problem == "unknown":
+        folder["sharing_info"] = {}
+
+    def respond(req):
+        assert req.url.path.endswith("/get_metadata")
+        if json.loads(req.content)["path"] == META["id"]:
+            return httpx.Response(200, json=file)
+        if problem == "missing":
+            return httpx.Response(
+                409, json={"error": {".tag": "path", "path": {".tag": "not_found"}}}
+            )
+        return httpx.Response(200, json=folder)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        store = Originals(http, "test")
+        with pytest.raises(UnsafeOriginal):
+            await initial_plan(factory, SETTINGS, store, "call", pilot=True)
+        if problem == "missing":
+            with pytest.raises(UnsafeOriginal, match="directory_unavailable"):
+                await store.protect_missing(source(row), DATA)
+    async with factory() as s:
+        current = await s.get(PhoneCallRecording, row.id)
+        assert current.data == DATA and current.original_receipt is None
