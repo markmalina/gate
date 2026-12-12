@@ -77,13 +77,16 @@ class DocumentTelegram:
             first_name="Synthetic", last_name="Contact",
         )
 
-    async def get_messages(self, peer, *, ids=None, min_id=0, limit=1):
+    async def get_messages(self, peer, *, ids=None, min_id=0, limit=1, offset_id=0):
         assert peer.user_id == self.peer_id
         if self.sends and not self.readback_available:
             raise TimeoutError
         if ids is not None:
             return next((row for row in self.history if row.id == ids), None)
-        return [row for row in reversed(self.history) if row.id > min_id][:limit]
+        return [
+            row for row in reversed(self.history)
+            if row.id > min_id and (not offset_id or row.id < offset_id)
+        ][:limit]
 
     async def upload_file(self, data, *, file_name):
         upload = types.InputFile(len(self.uploads) + 1, 1, file_name, "fixture")
@@ -428,3 +431,37 @@ async def test_ru_video_rejects_bad_bytes_and_reports_telegram_video_denial(
     assert receipt["state"] == "rejected"
     assert receipt["error"] == "ru_video_chat_send_videos_forbidden"
     assert not receipt["telegram_message_ids"] and not tg.history
+
+
+@pytest.mark.anyio
+async def test_bot_reply_behind_outgoing_page_and_new_pause(journal, work_files, monkeypatch):
+    from telethon.errors import FloodWaitError
+
+    files, _ = work_files
+    tg, bridge = new_bridge(journal)
+    draft = await bridge.call(prepare(files[:1]))
+    sent = await bridge.call(DocumentExecute(approval=draft["approval"], files=files[:1]))
+    tg.history.append(message(1002, types.PeerUser(BOT), sender=types.PeerUser(BOT), text="ok"))
+    tg.history.append(message(
+        1003, types.PeerUser(BOT), sender=types.PeerUser(BOT), text="",
+        media=types.MessageMediaPhoto(photo=types.PhotoEmpty(id=88)),
+    ))
+    tg.history.extend(message(i, types.PeerUser(BOT), out=True) for i in range(1004, 1060))
+    check = DocumentResult(operation_id=sent["operation_id"], check_bot_replies=True)
+    first = (await bridge.call(check))["bot_replies"]
+    assert first["status"] == "partial"
+    page = check.model_copy(update={"reply_cursor": first["next_cursor"]})
+    second = (await bridge.call(page))["bot_replies"]
+    assert [m["telegram_message_id"] for m in second["messages"]] == [1002, 1003]
+    calls = []
+
+    async def limited(*args, **kwargs):
+        calls.append(1)
+        raise FloodWaitError(None, capture=30)
+
+    monkeypatch.setattr(tg, "get_messages", limited)
+    for _ in range(2):
+        receipt = await bridge.call(check)
+        assert receipt["state"] == "succeeded"
+        assert receipt["bot_replies"]["status"] == "paused"
+    assert len(calls) == len(tg.sends) == 1

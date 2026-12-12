@@ -358,13 +358,22 @@ class RxOperations:
                 raise CommandRuntimeError("ru_binding_not_found")
             rows = (await db.scalars(self.scope_query())).all()
             existing = next((row for row in rows if row.id == operation), None)
-            if existing and (
-                existing.error_code != "rx_rate_limited" or _utc(existing.available_at) > now
-            ):
+            # A legacy rate-limit receipt may actually follow an accepted send.
+            # An operation ID is single use, even after its pause expires.
+            if existing is not None:
                 return self.receipt(existing)
             peer_keys = legacy_text_peer_keys(self.dialog.peer_key, self.physical_peer_key)
             text_rows = (await db.scalars(text_fence_query(binding.id, peer_keys, now).where(
-                RuntimeOperationRow.capability == RU_TEXT_CAPABILITY,
+                RuntimeOperationRow.capability.in_((
+                    RU_TEXT_CAPABILITY, "owner_dialog_media", "by_owner_text",
+                    "group_owner_text", _CAPABILITY,
+                )),
+                or_(
+                    RuntimeOperationRow.capability != self.dialog.capability,
+                    RuntimeOperationRow.client_namespace != self.namespace,
+                    RuntimeOperationRow.peer_key != self.dialog.peer_key,
+                    RuntimeOperationRow.error_code.in_((RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE)),
+                ),
             ))).all()
             if check_text_fence(list(text_rows), peer_keys, now):
                 raise CommandRuntimeError("ru_text_rate_limited")
@@ -384,19 +393,6 @@ class RxOperations:
             )
             if used + count > self.dialog.direction_limits[direction]:
                 raise CommandRuntimeError("rx_acceptance_limit")
-            if existing is not None:
-                existing.state = "running"
-                existing.error_code = None
-                existing.available_at = now + timedelta(seconds=45)
-                if context is not None:
-                    meta = self.meta(existing)
-                    meta["receipt"]["verification"] = context
-                    existing.payload_ciphertext = self.store._cipher.seal(
-                        self.store.scope,
-                        operation,
-                        meta,
-                    )
-                return None
             metadata = {
                 "count": count,
                 "direction": direction,
@@ -429,6 +425,43 @@ class RxOperations:
             )
         return None
 
+    async def readback_paused(
+        self, peer_key: str, physical_peer_key: str | None = None,
+    ) -> bool:
+        # A FloodWait applies to the account, SlowMode only to the same peer.
+        keys = legacy_text_peer_keys(peer_key, physical_peer_key)
+        if peer_key == physical_peer_key:
+            keys.add(_PEER_KEY)
+        row = RuntimeOperationRow
+        async with self.store.sessions() as db:
+            return await db.scalar(select(row.id).where(
+                row.binding_id == self.store.scope.binding_id,
+                row.available_at > utc_now(),
+                or_(
+                    row.error_code == RU_TEXT_FLOOD_WAIT,
+                    and_(row.peer_key.in_(keys), row.error_code == RU_TEXT_SLOW_MODE),
+                ),
+            ).limit(1)) is not None
+
+    async def acknowledge_ids(
+        self, operation: UUID, ids: list[int], *, bot: bool = False,
+    ) -> None:
+        """Commit provider evidence before readback, including partial albums."""
+        async with self.store.sessions.begin() as db:
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if row is None or row.state not in {"running", "unknown"}:
+                raise CommandRuntimeError("rx_operation_not_pending")
+            meta = self.meta(row)
+            receipt = meta["receipt"]
+            key = "bot_api_message_ids" if bot else "telegram_acknowledged_ids"
+            if receipt.get(key) and receipt[key] != ids:
+                raise CommandRuntimeError("rx_confirmation_changed")
+            receipt[key] = ids
+            receipt["transfer_state"] = "accepted" if len(ids) == meta["count"] else "partial"
+            row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, meta)
+
     async def finish(
         self,
         operation: UUID,
@@ -447,11 +480,23 @@ class RxOperations:
             if row.state not in {"running", "unknown"}:
                 return self.receipt(row)
             meta = self.meta(row)
+            receipt = meta["receipt"]
             if details is not None:
-                meta["receipt"].update(details)
+                receipt.update(details)
+            if state == "rejected" and (
+                receipt.get("telegram_acknowledged_ids") or receipt.get("bot_api_message_ids")
+            ):
+                state = "unknown"
+                if code not in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}:
+                    code = "rx_delivery_readback_pending"
             if retry_after is not None:
-                row.available_at = utc_now() + timedelta(seconds=retry_after)
+                until = utc_now() + timedelta(seconds=max(1, retry_after))
+                if receipt.get("retry_at"):
+                    until = max(until, _utc(row.available_at))
+                row.available_at = until
                 meta["receipt"]["retry_at"] = _utc(row.available_at).isoformat()
+            elif state == "succeeded":
+                receipt.pop("retry_at", None)
             row.state = state
             row.error_code = code
             row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, meta)

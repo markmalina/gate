@@ -2075,15 +2075,10 @@ async def test_outcome_flush_failure_rolls_back_around_committed_sending_fence()
         async with sessions() as sender_session:
             event.listen(sender_session.sync_session, "before_flush", fail_outbound_flush)
             try:
-                with pytest.raises(
-                    RuntimeError,
-                    match="injected reply outcome flush failure",
-                ):
-                    await SqlTelegramReplySender(
-                        session=sender_session,
-                        telegram=telegram,
-                        settings=_settings(),
-                    ).send(_command(seed, seed.draft_ids[0]))
+                result = await SqlTelegramReplySender(
+                    session=sender_session, telegram=telegram, settings=_settings(),
+                ).send(_command(seed, seed.draft_ids[0]))
+                assert result.status == "unknown" and result.provider_message_id == "705"
             finally:
                 event.remove(
                     sender_session.sync_session,
@@ -2099,7 +2094,7 @@ async def test_outcome_flush_failure_rolls_back_around_committed_sending_fence()
                 )
             ).scalar_one()
             committed_attempt_id = committed.id
-            assert committed.status == SendAttemptStatus.SENDING.value
+            assert committed.status == SendAttemptStatus.UNKNOWN.value
 
         replay = await _send_once(
             sessions,
@@ -2109,7 +2104,8 @@ async def test_outcome_flush_failure_rolls_back_around_committed_sending_fence()
         )
 
         assert replay.attempt_id == committed_attempt_id
-        assert replay.status == SendAttemptStatus.SENDING.value
+        assert replay.status == SendAttemptStatus.UNKNOWN.value
+        assert replay.provider_message_id == "705"
         assert replay.sent is False
         assert replay.idempotent_replay is True
         assert telegram.probe_calls == 1
@@ -2128,7 +2124,7 @@ async def test_outcome_flush_failure_rolls_back_around_committed_sending_fence()
 
         assert len(attempts) == 1
         assert attempts[0].id == committed_attempt_id
-        assert attempts[0].status == SendAttemptStatus.SENDING.value
+        assert attempts[0].status == SendAttemptStatus.UNKNOWN.value
         assert task is not None
         assert task.status == ReplyTaskStatus.NEEDS_REPLY.value
         assert draft is not None
@@ -2262,3 +2258,29 @@ async def test_document_mime_substitution_is_rejected_before_provider_io() -> No
                 ).send(_document_command(seed, data))
         assert telegram.calls == []
 
+
+
+@pytest.mark.anyio
+async def test_business_retry_after_stops_next_probe_and_exact_replay() -> None:
+    from app.services.telegram import TelegramClient
+
+    class Limited(_ImmediateTelegram):
+        async def send_plain_message(self, **_kwargs: object) -> dict[str, object]:
+            self.send_calls += 1
+            return TelegramClient._parse_telegram_response(httpx.Response(429, json={
+                "ok": False, "error_code": 429, "parameters": {"retry_after": 60},
+            }))
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions, draft_count=2)
+        telegram = Limited()
+        for replay in (False, True):
+            result = await _send_once(
+                sessions, seed=seed, draft_id=seed.draft_ids[0], telegram=telegram,
+            )
+            assert result.idempotent_replay is replay
+            assert result.status == "failed" and result.error_code == "telegram_api_429"
+        with pytest.raises(ReplySendError) as error:
+            await _send_once(sessions, seed=seed, draft_id=seed.draft_ids[1], telegram=telegram)
+        assert error.value.code == "telegram_rate_limited"
+        assert telegram.probe_calls == telegram.send_calls == 1

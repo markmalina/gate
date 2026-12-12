@@ -77,6 +77,7 @@ class DocumentExecute(TextExecute):
 class DocumentResult(TextResult):
     reconcile: bool = True
     check_bot_replies: bool = False
+    reply_cursor: str | None = Field(default=None, min_length=1, max_length=1400)
 
 
 class VideoPrepare(RxInput):

@@ -1045,7 +1045,8 @@ async def test_saved_message_readback_checks_exact_id_self_direction_and_text(
 
 
 @pytest.mark.anyio
-async def test_readback_recovers_on_new_worker_lease_without_resending(runtime):
+@pytest.mark.parametrize("flood", [False, True])
+async def test_readback_recovers_on_new_worker_lease_without_resending(runtime, flood):
     operation = await enqueue(runtime, "readback-retry", peer=PeerIdentity("self", 42))
     fence = RecordingSavedMessagesFence()
     stop = asyncio.Event()
@@ -1053,6 +1054,10 @@ async def test_readback_recovers_on_new_worker_lease_without_resending(runtime):
     dispatcher = saved_dispatch(runtime, operation, fence)
 
     async def unavailable(message_id, *, owner_id, text):
+        if flood:
+            from telethon.errors import FloodWaitError
+
+            raise FloodWaitError(None, capture=1)
         raise TimeoutError
 
     token = await runtime.store.acquire_owner(now=NOW, ttl=TTL)
@@ -1073,13 +1078,19 @@ async def test_readback_recovers_on_new_worker_lease_without_resending(runtime):
 
     token = await runtime.store.acquire_owner(now=NOW, ttl=TTL)
     await runtime.store.renew_owner(token, now=NOW, ttl=TTL, health="ready", verified=True)
+    if flood:
+        paused = await dispatcher.dispatch_once(
+            runtime.store, token, verified_owner_id=42, send=client.send_saved_message,
+            verify=client.verify_saved_message, clock=lambda: NOW, stop=stop,
+        )
+        assert paused.state == "unknown"
     result = await dispatcher.dispatch_once(
         runtime.store,
         token,
         verified_owner_id=42,
         send=client.send_saved_message,
         verify=client.verify_saved_message,
-        clock=lambda: NOW,
+        clock=lambda: NOW + timedelta(seconds=1),
         stop=stop,
     )
     assert result.state == "succeeded" and result.telegram_sent_at == NOW
