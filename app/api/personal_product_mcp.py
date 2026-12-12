@@ -370,7 +370,10 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "Filter a single dialog by an author_ref from a previous result if needed. "
                 "For a direct owner request to read messages in a selected person, bot or "
                 "group dialog, set owner_view=true for the initial query or exact message. "
-                "Protected, temporary and forwarded content stays redacted. For owner group "
+                "Catalog selection does not enable owner_view for history. Identify the "
+                "source as Telegram RU MTProto. Null text is not an empty history. "
+                "Check captions and report restrictions. Protected, temporary and "
+                "forwarded content stays redacted. For owner group "
                 "cards, link opens the exact message in the signed-in Telegram client. "
                 "Show it as an Open in Telegram action in the owner's private session. "
                 "The link does not grant download permission. Owner view also "
@@ -1199,16 +1202,56 @@ def _dialog_rejected_before_dispatch(exc: httpx.HTTPError | ValueError | Recursi
     )
 
 
+_RU_SOURCE = "Telegram RU, полное соединение (MTProto)."
+_OWNER_READ_HINT = (
+    " По прямому запросу владельца укажите owner_view=true отдельно при чтении "
+    "истории, поиске или открытии сообщения. Если в схеме нет owner_view, "
+    "сообщите, что эта версия подключения не поддерживает режим владельца."
+)
+
+
+def _ru_history_note(query: HistoryQuery, page: McpHistoryPage) -> str:
+    """Describe only the returned projection, never copy content into the summary."""
+    if not page.items:
+        return ""
+    # Exact reads have no applied filters. A continuation inherits the original filters.
+    owner = query.owner_view or page.applied.get("owner_view") is True
+    hidden = [item for item in page.items if not (item.text or item.caption)]
+    if not hidden:
+        return ""
+    note = (
+        " На странице только метаданные."
+        if len(hidden) == len(page.items) else " Для части сообщений текст не выдан."
+    )
+    if any(item.protected for item in hidden):
+        note += " Содержимое защищённых или временных сообщений скрыто."
+    if any(item.forwarded_from for item in hidden):
+        note += " Текст пересланных сообщений скрыт."
+    ordinary = [i for i in hidden if not i.protected and not i.forwarded_from]
+    if not owner and any(
+        i.chat.kind in {"person", "bot", "group", "supergroup"} and i.kind != "service"
+        for i in ordinary
+    ):
+        note += " Режим владельца не выбран." + _OWNER_READ_HINT
+    elif any(i.kind == "text" for i in ordinary):
+        note += " Источник не предоставил текст в доступном режиме."
+    if any(i.kind not in {"text", "service"} for i in ordinary):
+        note += " Подпись к вложению не получена. Доступ к файлу проверяется отдельно."
+    if any(i.kind == "service" for i in ordinary):
+        note += " Служебные события выдаются без текста."
+    return note
+
+
 def _ru_history_result(
     request_id: Any, query: HistoryQuery, page: McpHistoryPage, stop: str | None,
 ) -> dict[str, Any]:
+    note = _ru_history_note(query, page)
     if query.is_exact():
+        summary = "Точное сообщение найдено." if page.items else "Сообщение не получено."
+        if query.owner_view and page.items and page.items[0].link:
+            summary += " Откройте точное сообщение в Telegram."
         return tool_result(
-            page.model_dump(mode="json"),
-            "Откройте точное сообщение в Telegram."
-            if query.owner_view and page.items and page.items[0].link
-            else "Сообщение RU прочитано по точной ссылке.",
-            request_id,
+            page.model_dump(mode="json"), f"{_RU_SOURCE} {summary}{note}", request_id,
         )
 
     size = len(page.items)
@@ -1246,7 +1289,9 @@ def _ru_history_result(
             else f"Сообщений на странице истории RU — {size}."
         )
         summary = f"{prefix} {details[page.coverage]}"
-    return tool_result(page.model_dump(mode="json"), summary, request_id)
+    return tool_result(
+        page.model_dump(mode="json"), f"{_RU_SOURCE} {summary}{note}", request_id,
+    )
 
 
 async def dialog_product_call(
@@ -1386,7 +1431,7 @@ async def dialog_product_call(
                 "Цель RU выбрана." if page.state == "selected"
                 else f"Каталог RU: {len(page.items)}. Охват: {page.coverage}."
             )
-            return tool_result(page.model_dump(mode="json"), text, request_id)
+            return tool_result(page.model_dump(mode="json"), f"{_RU_SOURCE} {text}", request_id)
     if is_directory:
         if payload.get("error") == "group_directory_rate_limited":
             wait = payload.get("retry_after")
@@ -1414,10 +1459,17 @@ async def dialog_product_call(
                 request_id,
             )
     if is_history:
-        if name == HISTORY_TOOL and isinstance(query, HistoryQuery) and query.is_exact():
+        if name == HISTORY_TOOL and isinstance(query, HistoryQuery):
             code = payload.get("error")
+            if code == "history_search_requires_control_dialog":
+                message = f"{_RU_SOURCE} Поиск по тексту ограничен в выбранном диалоге."
+                if not query.owner_view and not query.cursor:
+                    message += _OWNER_READ_HINT
+                return _failure(request_id, code, message=message)
             if code == "history_dialog_unavailable":
-                return _failure(request_id, code, message="У аккаунта RU нет доступа к диалогу.")
+                return _failure(
+                    request_id, code, message=f"{_RU_SOURCE} Доступ к диалогу не подтверждён.",
+                )
             if code == "history_message_not_found":
                 return _failure(request_id, code, message="Telegram не вернул выбранное сообщение.")
         if payload.get("error") == "history_rate_limited":
