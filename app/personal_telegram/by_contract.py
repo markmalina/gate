@@ -66,7 +66,7 @@ class ByRead(ByTarget):
             raise ValueError("Choose either message_id or after_id")
         has_filter = any(value is not None for value in self.history_filters().values())
         if (self.message_id is not None or self.after_id is not None) and (
-            self.cursor is not None or has_filter
+            (self.message_id is not None and self.cursor is not None) or has_filter
         ):
             raise ValueError("Use history filters without message_id or after_id")
         if self.start_at is not None and self.end_at is not None and self.start_at >= self.end_at:

@@ -4,7 +4,7 @@ import hashlib
 import json
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
 from uuid import UUID, uuid4
@@ -345,6 +345,7 @@ class SqlTelegramReplySender:
                 reservation=reservation,
                 status=status,
                 error_code=error_code,
+                retry_after=exc.retry_after if isinstance(exc, TelegramApiError) else None,
                 error_detail=error_code
                 if isinstance(reservation.context.formatting, RichPreview)
                 or reservation.context.media is not None
@@ -359,11 +360,11 @@ class SqlTelegramReplySender:
                 telegram_result=telegram_result,
             )
         except Exception:
-            if (
-                not isinstance(reservation.context.formatting, RichPreview)
-                and reservation.context.media is None
-            ):
-                raise
+            pending = (
+                "media_receipt_pending" if reservation.context.media else
+                "rich_receipt_pending" if isinstance(reservation.context.formatting, RichPreview)
+                else "telegram_receipt_pending"
+            )
             # Provider accepted, but receipt transaction failed or its commit
             # outcome is ambiguous. Never label this as a safe failed-to-send.
             await self._session.rollback()
@@ -371,15 +372,30 @@ class SqlTelegramReplySender:
                 command=command,
                 reservation=reservation,
                 status=SendAttemptStatus.UNKNOWN.value,
-                error_code="media_receipt_pending"
-                if reservation.context.media
-                else "rich_receipt_pending",
-                error_detail="media_receipt_pending"
-                if reservation.context.media
-                else "rich_receipt_pending",
+                error_code=pending,
+                error_detail=pending,
                 provider_message_id=_provider_message_id(telegram_result),
                 media_evidence=assessment if reservation.context.media else None,
             )
+
+    async def _require_no_pause(self, bot_id: UUID) -> None:
+        # Keep retry_after across processes. Only a provider refusal can add
+        # this event. Exact receipt replays bypass the check and all provider I/O.
+        until = await self._session.scalar(
+            select(AuditLog.metadata_["until"].as_string()).where(
+                AuditLog.bot_id == bot_id, AuditLog.action == "business_send_retry_after",
+                AuditLog.metadata_["until"].as_string() > datetime.now(UTC).isoformat(),
+            ).limit(1)
+        )
+        if until:
+            raise ReplySendError(code="telegram_rate_limited", message=f"Paused until {until}")
+
+    def _record_pause(self, bot_id: UUID, seconds: int) -> None:
+        until = datetime.now(UTC) + timedelta(seconds=seconds)
+        self._session.add(AuditLog(
+            actor="telegram", action="business_send_retry_after", bot_id=bot_id,
+            metadata_={"until": until.isoformat()},
+        ))
 
     async def _admit_dispatch(
         self, *, command: SendApprovedReplyCommand, reservation: _Reservation,
@@ -419,6 +435,7 @@ class SqlTelegramReplySender:
                 raise ReplySendError(
                     code="account_send_disabled", message="Sending is disabled for this account",
                 )
+            await self._require_no_pause(reservation.context.bot_id)
             await self._require_reserved_execution_budget(command, reservation)
             # Expiry/hashes still apply after waiting for the final fence,
             # including documents, not only the media transport branch.
@@ -515,6 +532,7 @@ class SqlTelegramReplySender:
                     draft_id=context.draft_id,
                 )
                 self._validate_context_delivery(context)
+                await self._require_no_pause(context.bot_id)
                 origin_id = context.origin_connection_id
                 if not origin_id:
                     raise ReplySendError(
@@ -569,6 +587,12 @@ class SqlTelegramReplySender:
                     business_connection_id=candidate.business_connection_id
                 )
             except TelegramApiError as exc:
+                if exc.retry_after:
+                    async with self._session.begin():
+                        self._record_pause(intent.context.bot_id, exc.retry_after)
+                    raise ReplySendError(
+                        code="telegram_rate_limited", message="Telegram requested a pause",
+                    ) from exc
                 if "BUSINESS_CONNECTION_INVALID" not in exc.description.upper():
                     validation_unavailable = True
                 continue
@@ -920,6 +944,7 @@ class SqlTelegramReplySender:
         error_code: str,
         error_detail: str,
         provider_message_id: str | None = None,
+        retry_after: int | None = None,
         media_evidence: dict[str, Any] | None = None,
     ) -> ReplySendResult:
         async with self._session.begin():
@@ -937,6 +962,8 @@ class SqlTelegramReplySender:
                     idempotent_replay=True,
                 )
 
+            if retry_after:
+                self._record_pause(reservation.context.bot_id, retry_after)
             attempt.status = status
             attempt.error_code = error_code
             attempt.error_detail = error_detail
@@ -2359,9 +2386,9 @@ def _delivery_failure(exc: Exception) -> tuple[str, str]:
         )
         if server_code is not None:
             return SendAttemptStatus.UNKNOWN.value, f"telegram_http_{server_code}"
-        if exc.error_code is not None:
+        if exc.error_code is not None and 400 <= exc.error_code < 500:
             return SendAttemptStatus.FAILED.value, f"telegram_api_{exc.error_code}"
-        return SendAttemptStatus.FAILED.value, "telegram_api_error"
+        return SendAttemptStatus.UNKNOWN.value, "telegram_unconfirmed"
     if isinstance(exc, httpx.TimeoutException):
         return SendAttemptStatus.UNKNOWN.value, "telegram_timeout"
     if isinstance(exc, httpx.TransportError):
@@ -2388,7 +2415,7 @@ def _provider_message_id(result: dict[str, Any]) -> str | None:
     if not isinstance(payload, dict):
         return None
     message_id = payload.get("message_id")
-    return str(message_id) if message_id is not None else None
+    return str(message_id) if type(message_id) is int and message_id > 0 else None
 
 
 def _validate_rich_provider_result(

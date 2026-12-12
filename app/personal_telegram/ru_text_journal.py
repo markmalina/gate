@@ -43,6 +43,9 @@ class RuTextJournal(RxOperations):
             "error": row.error_code,
             **data["receipt"],
         }
+        if data.get("provider_message_id") and row.state in {"running", "unknown"}:
+            receipt["telegram_acknowledged_ids"] = [data["provider_message_id"]]
+            receipt["transfer_state"] = "accepted"
         if receipt.get("action") == "forward":
             items = []
             for element in data["elements"]:
@@ -245,9 +248,15 @@ class RuTextJournal(RxOperations):
                 receipt.update(
                     telegram_message_ids=[telegram_id], telegram_sent_at=sent_at.isoformat(),
                 )
+            previous_deadline = _utc(row.available_at)
             row.available_at = now + _SEND_INTERVAL
+            if state == "succeeded":
+                receipt.pop("retry_at", None)
+                receipt.pop("delivery_error", None)
             if wait_seconds is not None and wait_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}:
                 row.available_at = now + timedelta(seconds=max(1, wait_seconds))
+                if row.error_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}:
+                    row.available_at = max(previous_deadline, row.available_at)
                 receipt["retry_at"] = row.available_at.isoformat()
                 if state == "unknown":
                     # A readback wait follows a possibly successful send.

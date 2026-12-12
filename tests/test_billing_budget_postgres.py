@@ -253,3 +253,85 @@ async def test_settlement_above_reservation_is_persisted_unknown() -> None:
         assert reservation.state == BudgetReservationState.UNKNOWN.value
         assert reservation.error_code == "billing_settlement_exceeds_reservation"
         assert usage_count == 0
+
+
+@pytest.mark.anyio
+async def test_project_parts_contend_and_unknown_survives_rollover(monkeypatch):
+    from app.application.telegram_voice_transcription import TranscriptionProviderError
+    from app.infrastructure import openai_project_budget as wallet
+
+    async with postgres_sessions() as sessions:
+        await seed_budget(sessions)
+        budget = wallet.ProjectBudget(sessions, "mark-personal")
+        monkeypatch.setattr(wallet, "STOP", 58_000)
+        model = "gpt-4o-mini-transcribe"
+        results = await asyncio.gather(
+            budget.reserve(model, "speech"), budget.reserve(model, "archive"),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(item, TranscriptionProviderError) for item in results) == 1
+        key = next(item for item in results if not isinstance(item, Exception))
+        await budget.finish(key, "released")
+        key = await budget.reserve(model, "speech")
+        await budget.finish(key, "unknown")
+        async with sessions() as session:
+            workspace_id = await session.scalar(select(Workspace.id))
+            totals = await wallet.budget_totals(session, workspace_id, "2099-12")
+            assert totals["pending_microusd"] == 58_000
+        with pytest.raises(TranscriptionProviderError):
+            await budget.reserve(model, "speech")
+        with pytest.raises(ValueError):
+            await budget.finish(key, "released")
+
+
+def test_archive_inventory_excludes_replays_and_unknowns():
+    from app.infrastructure.openai_report import inventory
+
+    error = "openai_transcription_quota_unavailable"
+    rows = [("rejected", error, 181, str(i)) for i in range(120)]
+    result = inventory([*rows, rows[0], ("unknown", error, 23, "ambiguous"),
+                        ("rejected", error, None, "missing"),
+                        ("rejected", "telegram_voice_no_speech", 12, "empty")])
+    assert result == {
+        "candidates": 120, "seconds": 21720, "parts": 240, "estimated_microusd": 1086000,
+        "initial_reservations_microusd": 2172000, "unknown": 1, "no_speech": 1,
+        "other": 0, "duplicates": 1, "unmeasured": 1,
+    }
+
+
+@pytest.mark.anyio
+async def test_production_meter_before_http_and_preserves_ledger(monkeypatch):
+    from app.application.telegram_voice_transcription import (
+        ProviderTranscript,
+        TranscriptionProviderError,
+    )
+    from app.infrastructure import openai_project_budget as wallet
+    from app.infrastructure.openai_report import openai_report
+
+    async with postgres_sessions() as sessions:
+        await seed_budget(sessions)
+        budget = wallet.ProjectBudget(sessions, "mark-personal")
+        monkeypatch.setattr(wallet, "_runtime", budget)
+        model = "gpt-4o-mini-transcribe"
+        calls = 0
+
+        async def send():
+            nonlocal calls
+            calls += 1
+            async with sessions() as session:
+                report = await openai_report(session, "mark-personal", "synthetic")
+                assert report["wallet"]["pending_microusd"] == 58_000
+            return ProviderTranscript(text="synthetic", provider_operation_ref=None,
+                                      billed_quantity=5, actual_microusd=15)
+
+        await wallet.metered_part(model, send, bucket="archive")
+        monkeypatch.setitem(wallet.CAPS, "archive", 58_014)
+        with pytest.raises(TranscriptionProviderError):
+            await wallet.metered_part(model, send, bucket="archive")
+        with pytest.raises(TranscriptionProviderError):
+            await wallet.metered_part("unpriced", send)
+        assert calls == 1
+        async with sessions() as session:
+            report = await openai_report(session, "mark-personal", "synthetic")
+            assert report["wallet"]["archive"] == report["wallet"]["held_microusd"] == 15
+            assert await session.scalar(select(BillingLedgerEntryModel.id)) is None

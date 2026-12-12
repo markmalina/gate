@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 
 from sqlalchemy import case, func, or_, select
@@ -21,6 +21,7 @@ from app.application.billing import (
     release_budget,
     settle_budget,
 )
+from app.infrastructure.openai_project_budget import production_guarded
 from app.models.billing import (
     BillingBudgetReservationModel,
     BillingEntitlementModel,
@@ -201,7 +202,7 @@ class SqlBillingBudgetService:
             if actual_microusd > row.reserved_microusd:
                 row.state = BudgetReservationState.UNKNOWN.value
                 row.error_code = "billing_settlement_exceeds_reservation"
-                row.updated_at = occurred_at
+                row.updated_at = datetime.now(UTC) if production_guarded() else occurred_at
                 overflow = True
             else:
                 settled = settle_budget(
@@ -212,7 +213,9 @@ class SqlBillingBudgetService:
                 row.state = settled.state.value
                 row.settled_microusd = settled.settled_microusd
                 row.error_code = None
-                row.updated_at = settled.updated_at
+                # Provider ledger time can be the source recording time. The
+                # project cutover uses the actual time this reservation changed.
+                row.updated_at = datetime.now(UTC) if production_guarded() else settled.updated_at
                 operation_digest = _operation_digest(row.reservation_key)
                 event_key = f"billing-usage:{operation_digest}"
                 session.add(
@@ -278,7 +281,7 @@ class SqlBillingBudgetService:
             row.state = unknown.state.value
             row.settled_microusd = None
             row.error_code = unknown.error_code
-            row.updated_at = unknown.updated_at
+            row.updated_at = datetime.now(UTC) if production_guarded() else unknown.updated_at
 
 
 async def _locked_reservation(

@@ -59,27 +59,40 @@ class Covered(Selection):
 
 
 class Item(Covered):
+    parent_digest: str = Field(default="", pattern=r"^([a-f0-9]{64})?$")
     file_id: str = Field(pattern=r"^id:[a-zA-Z0-9_-]+$")
     revision: str = Field(pattern=r"^[a-zA-Z0-9]+$")
 
 
 class Batch(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    restore_comment_988: int = Field(gt=0)
+    restore_comment_988: int | None = Field(gt=0)
     items: tuple[Item, ...] = Field(min_length=1, max_length=5)
 
-    def verify(self, approved: str, restored: str) -> None:
+    def verify(self, approved: str, restored: str, *, initial: bool = False) -> None:
         if len({(i.kind, i.id) for i in self.items}) != len(self.items):
             raise UnsafeOriginal("duplicate_item")
         if sum(i.size for i in self.items) > 32 * MIB:
             raise UnsafeOriginal("batch_size")
-        if (
-            digest(self.model_dump_json().encode()) != approved
-            or coverage(
-                [Covered(**i.model_dump(exclude={"file_id", "revision"})) for i in self.items]
-            )
-            != restored
-        ):
+        if digest(self.model_dump_json().encode()) != approved:
+            raise UnsafeOriginal("missing_approval_or_restore")
+        if initial:
+            # Only the interactive initial CLI can use the owner's one-time decision.
+            # Null is part of the signed-off proposal. Never accept this in the poller.
+            if (
+                self.restore_comment_988 is not None
+                or restored
+                or any(item.kind == "voice" for item in self.items)
+            ):
+                raise UnsafeOriginal("invalid_initial_batch")
+            return
+        expected = coverage(
+            [
+                Covered(**i.model_dump(exclude={"file_id", "revision", "parent_digest"}))
+                for i in self.items
+            ]
+        )
+        if self.restore_comment_988 is None or expected != restored:
             raise UnsafeOriginal("missing_approval_or_restore")
 
 
@@ -275,12 +288,15 @@ async def prepare(
         ref = source(row)
         data = row.data
         sha = row.sha256
+    pin = ""
     if ref is None:
         ref = await store.locate(data, upload=import_missing)
+    else:
+        pin = await store.bind(ref, key.size)
     # Existing Calls/Watch IDs never fall back to another revision or path.
-    await store.read(ref, key.size, sha)
-    await store.confirm(ref, key.size)
-    return Item(**key.model_dump(), file_id=ref.file_id, revision=ref.revision)
+    await store.read(ref, key.size, sha, pin)
+    await store.confirm(ref, key.size, pin)
+    return Item(**key.model_dump(), file_id=ref.file_id, revision=ref.revision, parent_digest=pin)
 
 
 async def apply_one(
@@ -290,8 +306,10 @@ async def apply_one(
     permit: Permit,
     approved: str,
     restored: str,
+    *,
+    initial: bool = False,
 ) -> int:
-    permit.batch.verify(approved, restored)
+    permit.batch.verify(approved, restored, initial=initial)
     for item in permit.batch.items:
         model: type[Archive] = (
             PhoneCallRecording
@@ -313,12 +331,12 @@ async def apply_one(
             if covered.fingerprint != item.fingerprint or covered.size != item.size:
                 raise UnsafeOriginal("changed_after_review")
             sha = row.sha256
-            ref = Original(item.file_id, item.revision)
-            if source(row) not in (None, ref):
+            ref = source(row) or Original(item.file_id, item.revision)
+            if (ref.file_id, ref.revision) != (item.file_id, item.revision):
                 raise UnsafeOriginal("different_source")
         # No network wait under a database lock.
-        await store.read(ref, item.size, sha)
-        await store.confirm(ref, item.size)
+        await store.read(ref, item.size, sha, item.parent_digest)
+        await store.confirm(ref, item.size, item.parent_digest)
         async with factory.begin() as session:
             await session.execute(text("SET LOCAL lock_timeout='500ms'"))
             await session.execute(text("SET LOCAL statement_timeout='5s'"))
@@ -330,14 +348,21 @@ async def apply_one(
             await permit.guard(session)
             row.original_receipt = {
                 "file_id": ref.file_id,
+                "parent_digest": item.parent_digest,
                 "revision": ref.revision,
                 "row": str(row.id),
                 "account": settings.dropbox_call_account_id,
                 "workspace": settings.gate_workspace_id,
                 "sha256": sha,
                 "batch": approved,
-                "coverage": restored,
-                "restore_988": str(permit.batch.restore_comment_988),
+                **(
+                    {"initial_without_backup": "989"}
+                    if initial
+                    else {
+                        "coverage": restored,
+                        "restore_988": str(permit.batch.restore_comment_988),
+                    }
+                ),
                 "verified_at": datetime.now(UTC).isoformat(),
             }
             row.data = None

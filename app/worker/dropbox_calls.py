@@ -835,6 +835,8 @@ async def _transcribe_recording(
         budget=SqlBillingBudgetService(session_factory),
         speech_to_text=OpenAITranscriptionClient(
             config=OpenAITranscriptionConfig(
+                archive_recovery=(chunk_recovery or empty_result_recovery or duration_recovery
+                                  or transcription_model == _LONG_CALL_RECOVERY_MODEL),
                 api_key=settings.openai_api_key.get_secret_value(),
                 enabled=True,
                 model=transcription_model,

@@ -513,6 +513,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 DOCUMENT_RESULT: (
                     "Read per-document Telegram delivery. Reconcile uncertain delivery from "
                     "the selected chat. Set check_bot_replies to also read recent bot responses. "
+                    "Pass next_cursor as reply_cursor to continue a truncated page. "
                     "An unlinked response does not confirm processing of any particular file."
                 ),
             },
@@ -556,6 +557,7 @@ def by_tools() -> list[dict[str, Any]]:
         BY_EXECUTE: "Send the approved RU to BY text using the exact draft and approval token.",
         BY_READ: (
             "Read an exact message or check for a reply after an ID in your BY dialog. "
+            "On partial, keep after_id and pass next_cursor or restart if restart_after_id is set. "
             "With neither ID, list or search a fixed history snapshot and use the returned "
             "cursor with the same filters for the next page."
         ),
@@ -577,6 +579,7 @@ def group_tools() -> list[dict[str, Any]]:
         ),
         GROUP_READ: (
             "Read an exact message or check for a BY reply after an ID in the private group. "
+            "On partial, keep after_id and pass next_cursor or restart if restart_after_id is set. "
             "With neither ID, list or search a fixed history snapshot and use the returned "
             "cursor with the same filters for the next page."
         ),
@@ -624,6 +627,7 @@ def rx_tools() -> list[dict[str, Any]]:
         RX_HISTORY: (
             "Read the personal RU dialog with @ErexoBot. Set message_id for an exact message, "
             "search for matches, cursor for the next page, or after_id to check for a reply. "
+            "On partial, keep after_id and pass next_cursor or restart if restart_after_id is set. "
             "To check for a changed message, set message_id and edited_after (epoch seconds)."
         ),
         RX_OPEN: "Open or download the selected original from the RU dialog with @ErexoBot.",
@@ -1586,6 +1590,8 @@ async def dialog_product_call(
         else:
             receipt_summary = f"Документы RU. Telegram подтвердил {len(delivered)} из {len(items)}."
     if pending:
+        if payload.get("transfer_state") == "accepted":
+            receipt_summary += " Telegram вернул ID. Сверка сообщения не завершена."
         receipt_summary += " Исход уточняется. Повторная отправка остановлена."
     result = tool_result(payload, receipt_summary, request_id)
     if name in {RX_OPEN, OWNER_MEDIA_OPEN}:

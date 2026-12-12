@@ -362,6 +362,7 @@ async def transcribe_claimed_note(
         budget=SqlBillingBudgetService(factory),
         speech_to_text=OpenAITranscriptionClient(
             config=OpenAITranscriptionConfig(
+                archive_recovery=recovery,
                 api_key=settings.openai_api_key.get_secret_value(),
                 enabled=True,
                 model=model,

@@ -287,14 +287,14 @@ def test_success_preserves_original_billing_audit_and_replays_once(tmp_path, mon
                 assert audit.original_reservation_id == original_id
                 assert audit.authorization_sha == claims()["sha"]
                 assert original.state == "released" and original.settled_microusd is None
-                assert new.state == "settled" and new.settled_microusd == 45
+                assert new.state == "settled" and new.settled_microusd == 80
                 from app.infrastructure.watch_voice_recovery import protected_recovery_receipt
 
                 receipt = await protected_recovery_receipt(session, note)
                 assert receipt["original_reservation_released"] is True
                 assert receipt["provider_readiness"] == "available_for_attempt"
                 assert "quota_restored_at" not in receipt
-                assert receipt["actual_microusd"] == 45
+                assert receipt["actual_microusd"] == 80
                 assert receipt["reservation_state"] == "settled"
                 assert receipt["original_attempted_at"] != receipt["claimed_at"]
                 assert receipt["finished_at"] and receipt["outcome"] == "transcribed"

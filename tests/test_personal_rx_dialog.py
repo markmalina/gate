@@ -31,6 +31,12 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from telethon.tl import functions, types
 
+from test_personal_by_dialog import journal as journal_fixture
+from test_personal_command_grants_postgres import pg_grants as pg_fixture
+
+journal = journal_fixture
+pg_grants = pg_fixture
+
 OWNER = 41
 BOT = 72
 NOW = datetime.now(UTC)
@@ -282,3 +288,215 @@ def test_independent_rx_readback_does_not_guess_on_two_identical_messages():
     older = {**incoming, "message_id": 99}
     assert RxBridge.match_rich([incoming, older], context) == [101]
     assert RxBridge.match_rich([{**incoming, "message_id": 102}, incoming], context) == []
+
+
+@pytest.mark.parametrize("kind", ["photo", "voice", "document", "album"])
+def test_media_cannot_be_identified_by_caption(kind):
+    context = {
+        "after_id": 100, "kind": kind, "text_digest": _text_digest(""),
+        "captions": [_text_digest("same")] * 2,
+    }
+    incoming = {"message_id": 101, "direction": "rx_to_ru", "kind": kind, "text": ""}
+    rows = [incoming] if kind != "album" else [
+        {**incoming, "message_id": i, "album_id": "1", "kind": "photo", "text": "same"}
+        for i in [102, 101]
+    ]
+    assert RxBridge.match_rich(rows, context) == []
+
+
+@pytest.mark.anyio
+async def test_acknowledgement_precedes_flood_and_survives_restart(monkeypatch, journal):
+    from app.personal_telegram.rx_contract import RX_PREPARE, RX_RESULT, RxExecute, RxResult
+    from telethon.errors import FloodWaitError
+
+    store = journal.store
+    tokens = RxTokens(b"k" * 32, BOT, "work")
+    client = Telegram()
+    telegram = TelegramRx(client, OWNER, BOT, tokens.encode, tokens.decode)
+    await telegram.resolve()
+    reads = []
+    original = client.get_messages
+
+    async def limited(*args, **kwargs):
+        reads.append(kwargs)
+        raise FloodWaitError(None, capture=30)
+
+    async def connected(action):
+        return await action(telegram)
+
+    def restart():
+        return RxBridge(
+            SimpleNamespace(rx_file_hosts=()), RxOperations(store, tokens, b"key", "work"),
+            connected,
+        )
+
+    query = RxSend(direction="ru_to_rx", payload=RxPayload(kind="text", text="/rx_acceptance"))
+    draft = await restart().call(RX_PREPARE, query)
+    execute = RxExecute(**query.model_dump(), approval=draft["approval"])
+    monkeypatch.setattr(client, "get_messages", limited)
+    result = await restart().call(RX_EXECUTE, execute)
+    assert result["state"] == "unknown"
+    assert result["telegram_acknowledged_ids"] == [502]
+    assert result["transfer_state"] == "accepted" and result["retry_at"]
+    check = RxResult(operation_id=result["operation_id"])
+    assert await restart().call(RX_RESULT, check) == result
+    assert await restart().call(RX_EXECUTE, execute) == result
+    assert len(reads) == 1
+    from datetime import timedelta
+
+    from app.personal_telegram import rx_bridge, rx_operations
+
+    after_pause = datetime.fromisoformat(result["retry_at"]) + timedelta(seconds=1)
+    monkeypatch.setattr(client, "get_messages", original)
+    monkeypatch.setattr(rx_bridge, "utc_now", lambda: after_pause)
+    monkeypatch.setattr(rx_operations, "utc_now", lambda: after_pause)
+    verified = await restart().call(RX_RESULT, check)
+    assert verified["state"] == "succeeded" and verified["telegram_message_ids"] == [502]
+    assert "retry_at" not in verified
+    assert await restart().call(RX_EXECUTE, execute) == verified
+    sent = [r for r in client.requests if isinstance(r, functions.messages.SendMessageRequest)]
+    assert len(sent) == 1
+
+
+def _run_process(url, schema, scope, key, execute, gate, effects, outcomes):
+    import asyncio
+
+    async def run():
+        engine = create_async_engine(url, connect_args={"server_settings": {"search_path": schema}})
+        try:
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            store = SqlCommandStore(sessions, scope=scope, payload_cipher=CommandPayloadCipher(key))
+            tokens = RxTokens(b"k" * 32, BOT, "work")
+            operations = RxOperations(store, tokens, b"key", "work")
+
+            class Observed(Telegram):
+                async def __call__(self, request):
+                    if isinstance(request, functions.messages.SendMessageRequest):
+                        with effects.get_lock():
+                            effects.value += 1
+                        await asyncio.sleep(0.1)
+                    return await super().__call__(request)
+
+            async def connected(action):
+                tg = TelegramRx(Observed(), OWNER, BOT, tokens.encode, tokens.decode)
+                await tg.resolve()
+                return await action(tg)
+
+            bridge = RxBridge(SimpleNamespace(rx_file_hosts=()), operations, connected)
+            gate.wait(timeout=30)
+            result = await bridge.call(RX_EXECUTE, execute)
+            outcomes.put(result["state"])
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.anyio
+async def test_two_processes_one_effect_and_replay_after_exit(pg_grants):
+    import asyncio
+    import multiprocessing
+    import os
+
+    from app.personal_telegram.rx_contract import RxExecute
+    from sqlalchemy import text
+
+    store = SqlCommandStore(
+        pg_grants.sessions, scope=pg_grants.scope,
+        payload_cipher=CommandPayloadCipher(pg_grants.key),
+    )
+    async with store.sessions() as db:
+        schema = await db.scalar(text("select current_schema()"))
+    tokens = RxTokens(b"k" * 32, BOT, "work")
+    operations = RxOperations(store, tokens, b"key", "work")
+    query = RxSend(direction="ru_to_rx", payload=RxPayload(kind="text", text="/rx_acceptance"))
+    draft = operations.preview(query, [], None)
+    execute = RxExecute(**query.model_dump(), approval=draft["approval"])
+    ctx = multiprocessing.get_context("spawn")
+    gate, effects, outcomes = ctx.Barrier(2), ctx.Value("i", 0), ctx.Queue()
+    args = (
+        os.environ["PERSONAL_COMMAND_TEST_DATABASE_URL"], schema, pg_grants.scope, pg_grants.key,
+        execute, gate, effects, outcomes,
+    )
+    processes = [ctx.Process(target=_run_process, args=args) for _ in range(2)]
+    try:
+        for process in processes:
+            process.start()
+        for process in processes:
+            await asyncio.to_thread(process.join, 45)
+            assert process.exitcode == 0
+        assert {outcomes.get(timeout=3) for _ in processes} <= {"running", "succeeded"}
+        assert effects.value == 1
+        bridge = RxBridge(SimpleNamespace(rx_file_hosts=()), operations, None)
+        replay = await bridge.call(RX_EXECUTE, execute)
+        assert replay["state"] == "succeeded" and replay["telegram_message_ids"] == [502]
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+        outcomes.close()
+
+
+def test_rx_media_identity_and_order_are_required_even_for_identical_captions():
+    context = {
+        "after_id": 100, "kind": "photo", "text_digest": _text_digest(""), "media_ids": [77],
+    }
+    photo = {
+        "kind": "photo", "direction": "rx_to_ru", "message_id": 101, "media_id": 77, "text": "",
+    }
+    other = {**photo, "message_id": 102, "media_id": 78}
+    assert RxBridge.match_rich([other], context) == []
+    assert RxBridge.match_rich([other, photo], context) == [101]
+    assert RxBridge.match_rich([{**photo, "direction": "ru_to_rx"}], context) == []
+    assert RxBridge.match_rich([{**photo, "forwarded": True}], context) == []
+    context.update(kind="album", kinds=["photo"] * 2, media_ids=[77, 78],
+                   captions=[_text_digest("same")] * 2)
+    album = [{**item, "text": "same", "album_id": "g"} for item in [other, photo]]
+    assert RxBridge.match_rich(album, context) == [101, 102]
+    assert RxBridge.match_rich(album[::-1], context) == []
+
+
+@pytest.mark.anyio
+async def test_rx_checks_all_outgoing_pages_and_does_not_skip_incoming():
+    client = Telegram()
+    tokens = RxTokens(b"k" * 32, BOT, "work")
+    telegram = TelegramRx(client, OWNER, BOT, tokens.encode, tokens.decode)
+    await telegram.resolve()
+    client.messages = [message(i, out=True) for i in range(650, 503, -1)] + client.messages
+    first = await telegram.history(RxHistory(after_id=502))
+    assert first["state"] == "partial" and first["next_cursor"]
+    page = await telegram.history(RxHistory(after_id=502, cursor=first["next_cursor"]))
+    assert [row["message_id"] for row in page["messages"]] == [503]
+
+
+@pytest.mark.anyio
+async def test_crash_between_ack_and_verify_cannot_become_rejection(journal):
+    from datetime import timedelta
+
+    from app.personal_telegram.command_scope import utc_now
+    from app.personal_telegram.command_store import RuntimeOperationRow
+
+    tokens = RxTokens(b"k" * 32, BOT, "work")
+    operations = RxOperations(journal.store, tokens, b"key", "work")
+    op = uuid4()
+    await operations.reserve(op, "f" * 64, "ru_to_rx", 1, "text")
+    await operations.acknowledge_ids(op, [502])
+    async with journal.store.sessions.begin() as db:
+        row = await db.get(RuntimeOperationRow, op)
+        row.available_at = utc_now() - timedelta(seconds=1)
+    restarted = RxOperations(journal.store, tokens, b"key", "work")
+    result = await restarted.get(op)
+    assert result["state"] == "unknown" and result["telegram_acknowledged_ids"] == [502]
+    denied = await restarted.finish(op, state="rejected", code="rx_dialog_blocked")
+    assert denied["state"] == "unknown" and denied["transfer_state"] == "accepted"
+    assert await restarted.reserve(op, "f" * 64, "ru_to_rx", 1, "text") == denied
+
+
+def test_conflicting_mapping_is_not_confirmation():
+    from app.personal_telegram.local_runtime import _confirmed_message_id
+
+    result = types.Updates(
+        [types.UpdateMessageID(11, 77), types.UpdateMessageID(12, 77)], [], [], NOW, 1,
+    )
+    assert _confirmed_message_id(result, 77) is None

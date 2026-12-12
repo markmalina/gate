@@ -4,20 +4,31 @@ import argparse
 import asyncio
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import httpx
 from pydantic import TypeAdapter
-from sqlalchemy import text
+from sqlalchemy import ColumnElement, func, select, text
 
 from app.core.config import Settings, get_settings
-from app.infrastructure.audio_original import Originals, digest, source
+from app.infrastructure.audio_original import Archive, Originals, UnsafeOriginal, digest, source
 from app.infrastructure.database import database_runtime_lifespan
+from app.models.domain import (
+    TELEGRAM_MARK_BY_ACCOUNT_ID,
+    TELEGRAM_MARK_RU_ACCOUNT_ID,
+    UNCLASSIFIED_PROJECT_ID,
+    PhoneCallRecording,
+    TelegramVoiceArchive,
+)
+from app.models.watch_voice import WatchVoiceNote
 from app.worker.audio_retention import (
+    MIB,
     Batch,
     Covered,
     Factory,
+    Kind,
     Selection,
     coverage,
     prepare,
@@ -52,6 +63,79 @@ async def inventory(factory: Factory) -> list[dict[str, Any]]:
         """)
         )
         return [dict(row) for row in result.mappings()]
+
+
+async def candidates(
+    factory: Factory, settings: Settings, kind: Kind, *, pilot: bool
+) -> list[Selection]:
+    """Select a bounded next set from live data, never certify backup or approval."""
+    if not settings.gate_workspace_id or not settings.dropbox_call_account_id:
+        return []
+    cap = MIB if pilot else 32 * MIB
+    model: type[Archive]
+    scope: tuple[ColumnElement[bool], ...]
+    if kind == "watch":
+        model = WatchVoiceNote
+        scope = (
+            model.workspace_key == settings.gate_workspace_id,
+            model.account_id == settings.dropbox_call_account_id,
+            model.transcription_state == "transcribed",
+            model.delivery_state == "delivered",
+        )
+    else:
+        model = PhoneCallRecording if kind == "call" else TelegramVoiceArchive
+        scope = (
+            model.project_id == UNCLASSIFIED_PROJECT_ID,
+            model.transcription_status == "transcribed",
+            model.summary_status == "summarized",
+            model.transcription_reason_code == "telegram_voice_transcribed",
+        )
+        if kind == "voice":
+            scope += (
+                TelegramVoiceArchive.account_id.in_(
+                    [TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID]
+                ),
+                TelegramVoiceArchive.text_saved_at.is_not(None),
+            )
+        else:
+            scope += (
+                PhoneCallRecording.workspace_key == settings.gate_workspace_id,
+                PhoneCallRecording.source_account_id == settings.dropbox_call_account_id,
+            )
+    saved = func.greatest(model.transcribed_at, model.text_saved_at)
+    query = (
+        select(model.id, model.size_bytes)
+        .where(
+            *scope,
+            model.transcribed_at.is_not(None),
+            saved <= datetime.now(UTC) - timedelta(hours=168),
+            model.transcription_stop_reason.is_(None),
+            model.transcription_stopped_at.is_(None),
+            model.original_receipt.is_(None),
+            model.size_bytes.between(1, cap),
+            model.size_bytes == func.octet_length(model.data),
+        )
+        .order_by(model.size_bytes if pilot else saved, model.id)
+        .limit(32)
+    )
+    result = []
+    remaining = cap
+    async with asyncio.timeout(30), factory() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        await session.execute(text("SET LOCAL statement_timeout='5s'"))
+        for raw, size in (await session.execute(query)).all():
+            if size > remaining:
+                continue
+            remaining -= size  # Bound reads even when every candidate fails verification.
+            key = Selection(kind=kind, id=UUID(str(raw)))
+            try:
+                await snapshot(session, settings, key)
+            except UnsafeOriginal:
+                continue
+            result.append(key)
+            if pilot or len(result) == 5:
+                break
+    return result
 
 
 async def preview_watch(factory: Factory, settings: Settings, store: Originals) -> dict[str, int]:
@@ -92,15 +176,22 @@ async def main() -> None:
         choices=(
             "inventory",
             "preview-watch",
+            "candidates",
             "coverage",
             "plan",
             "import-voice",
             "protect-missing",
         ),
     )
+    parser.add_argument("--source", choices=("watch", "call", "voice"))
+    parser.add_argument("--pilot", action="store_true")
     parser.add_argument("--restore-comment", type=int)
     parser.add_argument("--full-account-confirmed", action="store_true")
     args = parser.parse_args()
+    if args.mode == "candidates" and not args.source:
+        parser.error("Choose one source for local candidate selection")
+    if args.mode != "candidates" and (args.source or args.pilot):
+        parser.error("Source and pilot apply only to candidate selection")
     if args.mode in {"import-voice", "protect-missing"} and not args.full_account_confirmed:
         parser.error("Confirm private destination and full-account inventory before import")
     settings = get_settings()
@@ -108,6 +199,10 @@ async def main() -> None:
         factory = runtime.session_factory
         if args.mode == "inventory":
             print(json.dumps(await inventory(factory)))
+            return
+        if args.mode == "candidates":
+            keys = await candidates(factory, settings, args.source, pilot=args.pilot)
+            print(json.dumps([key.model_dump(mode="json") for key in keys]))
             return
         if args.mode == "preview-watch":
             async with httpx.AsyncClient(timeout=30) as http:

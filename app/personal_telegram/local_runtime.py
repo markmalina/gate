@@ -217,12 +217,15 @@ def _confirmed_message_id(response: Any, random_id: int) -> int | None:
     if type(response).__name__ == "UpdateShortSentMessage":
         identifier = getattr(response, "id", None)
         return identifier if type(identifier) is int and identifier > 0 else None
+    identifiers = set()
     for update in getattr(response, "updates", ()):
         if (
             type(update).__name__ == "UpdateMessageID"
             and getattr(update, "random_id", None) == random_id
         ):
             identifier = getattr(update, "id", None)
-            return identifier if type(identifier) is int and identifier > 0 else None
-    return None
+            if type(identifier) is not int or identifier <= 0:
+                return None
+            identifiers.add(identifier)
+    return identifiers.pop() if len(identifiers) == 1 else None
 

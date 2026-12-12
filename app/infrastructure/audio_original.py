@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from app.application.telegram_voice_transcription import MAX_SOURCE_AUDIO_BYTES
-from app.core.config import Settings
+from app.core.config import DROPBOX_CALL_INBOX_PATH, Settings
 from app.models.domain import PhoneCallRecording, TelegramVoiceArchive
 from app.models.watch_voice import WatchVoiceNote
 from app.worker.dropbox_calls import _refresh_access_token, _verify_account_id
@@ -35,6 +35,33 @@ def check_bytes(data: bytes, size: int, sha: str) -> None:
 class Original:
     file_id: str
     revision: str
+    # Only existing recordings in the two owner intake roots can bind a shared parent.
+    source_path: str = ""
+
+    def parent(self, meta: dict[str, Any]) -> str:
+        shared = meta.get("sharing_info")
+        if shared is None:
+            return ""
+        folder = shared.get("parent_shared_folder_id") if isinstance(shared, dict) else None
+        path = meta.get("path_lower")
+        if (
+            not isinstance(folder, str)
+            or not folder
+            or not self.source_path
+            or not isinstance(path, str)
+            or path.casefold() != self.source_path.casefold()
+            or any(part in {"", ".", ".."} for part in path.split("/")[1:])
+        ):
+            raise UnsafeOriginal("untrusted_parent")
+        return digest(f"{folder}\n{path}".encode())
+
+    def check(self, meta: dict[str, Any], size: int, parent_digest: str) -> None:
+        if self.parent(meta) != parent_digest:
+            raise UnsafeOriginal("changed_parent")
+        # Generic lookup and uploads still reject all shared files.
+        plain = {k: v for k, v in meta.items() if k != "sharing_info"}
+        if Original.parse(plain, size) != Original(self.file_id, self.revision):
+            raise UnsafeOriginal("revision_changed")
 
     @classmethod
     def parse(cls, meta: dict[str, Any], size: int) -> "Original":
@@ -46,7 +73,7 @@ class Original:
             or not isinstance(rev, str)
             or not rev
             or meta.get("size") != size
-            or meta.get("sharing_info")
+            or meta.get("sharing_info") is not None
             or meta.get("is_downloadable") is False
             or meta.get(".tag", "file") != "file"
         ):
@@ -56,9 +83,14 @@ class Original:
 
 def source(row: Archive) -> Original | None:
     if isinstance(row, PhoneCallRecording):
-        return Original(row.source_file_id, row.source_revision)
+        path = row.source_path
+        allowed = path.casefold().startswith(DROPBOX_CALL_INBOX_PATH.casefold() + "/")
+        return Original(row.source_file_id, row.source_revision, path if allowed else "")
     if isinstance(row, WatchVoiceNote):
-        return Original(row.file_id, row.revision)
+        path = row.source_path
+        return Original(
+            row.file_id, row.revision, path if path.casefold().startswith("/alpha/voice/") else ""
+        )
     return None
 
 
@@ -83,15 +115,20 @@ class Originals:
             raise UnsafeOriginal("invalid_response")
         return meta
 
-    async def read(self, ref: Original, size: int, sha: str) -> bytes:
+    async def bind(self, ref: Original, size: int) -> str:
+        meta = await self._rpc("get_metadata", path=ref.file_id)
+        pin = ref.parent(meta)
+        ref.check(meta, size, pin)
+        return pin
+
+    async def read(self, ref: Original, size: int, sha: str, parent_digest: str = "") -> bytes:
         if not ref.file_id.startswith("id:") or not 0 < size <= MAX_SOURCE_AUDIO_BYTES:
             raise UnsafeOriginal("invalid_source")
         headers = {**self.headers, "Dropbox-API-Arg": json.dumps({"path": ref.file_id})}
         async with self.http.stream("POST", CONTENT + "download", headers=headers) as res:
             res.raise_for_status()
             meta = json.loads(res.headers["Dropbox-API-Result"])
-            if Original.parse(meta, size) != ref:
-                raise UnsafeOriginal("revision_changed")
+            ref.check(meta, size, parent_digest)
             buf = bytearray()
             async for chunk in res.aiter_bytes():
                 if len(buf) + len(chunk) > size:
@@ -101,10 +138,9 @@ class Originals:
         check_bytes(data, size, sha)
         return data
 
-    async def confirm(self, ref: Original, size: int) -> None:
+    async def confirm(self, ref: Original, size: int, parent_digest: str = "") -> None:
         meta = await self._rpc("get_metadata", path=ref.file_id)
-        if Original.parse(meta, size) != ref:
-            raise UnsafeOriginal("revision_changed")
+        ref.check(meta, size, parent_digest)
 
     async def protect_missing(self, ref: Original, data: bytes) -> None:
         """Protect a confirmed missing source separately. Never authorize local removal."""
@@ -184,11 +220,13 @@ async def original_bytes(row: Archive, settings: Settings) -> bytes | None:
     ):
         return None
     try:
-        ref = Original(receipt["file_id"], receipt["revision"])
-        if source(row) not in (None, ref):
+        ref = source(row) or Original(receipt["file_id"], receipt["revision"])
+        if (ref.file_id, ref.revision) != (receipt["file_id"], receipt["revision"]):
             return None
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as http:
             store = await Originals.connect(settings, http)
-            return await store.read(ref, row.size_bytes, row.sha256)
+            return await store.read(
+                ref, row.size_bytes, row.sha256, receipt.get("parent_digest", "")
+            )
     except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, httpx.HTTPError):
         return None

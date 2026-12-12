@@ -30,6 +30,7 @@ from app.infrastructure.beta_space import beta_katya_space_operational_status
 from app.infrastructure.beta_wedding_binding import beta_wedding_space_operational_status
 from app.infrastructure.dropbox_call_status import dropbox_call_operational_status
 from app.infrastructure.historical_debt_diagnostics import historical_debt_diagnostics
+from app.infrastructure.openai_report import openai_report
 from app.infrastructure.owner_voice_recovery import owner_voice_archive_inventory
 from app.infrastructure.telegram_business_text_parity import telegram_business_text_parity_status
 from app.infrastructure.telegram_voice_status import telegram_voice_operational_status
@@ -61,6 +62,15 @@ async def build_status_snapshot(
         and principal.access_scope.workspace_id == "mark-personal"
         and TELEGRAM_MARK_RU_ACCOUNT_ID in principal.access_scope.account_ids
     ):
+        if (
+            getattr(settings, "gate_env", "") == "production"
+            and principal.access_scope.workspace_id == settings.gate_workspace_id
+            and UNCLASSIFIED_PROJECT_ID in principal.access_scope.project_ids
+            and settings.dropbox_call_account_id
+        ):
+            snapshot["openai_report"] = await openai_report(
+                session, settings.gate_workspace_id, settings.dropbox_call_account_id
+            )
         configured = product_available(settings)
         snapshot["personal_telegram_ru_bridge"] = {
             "catalog_enabled": configured and settings.gate_personal_dialog_catalog_enabled,

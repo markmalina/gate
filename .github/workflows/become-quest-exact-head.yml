@@ -298,7 +298,6 @@ jobs:
           fi
           ffmpeg -version
           ffprobe -version
-
       - name: Full PostgreSQL test suite on the synthetic merge
         run: |
           # A stalled test must leave its node ID and thread stacks, rather

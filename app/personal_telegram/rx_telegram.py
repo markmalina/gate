@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import mimetypes
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import PurePosixPath
@@ -12,6 +12,7 @@ from typing import Any
 
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.local_runtime import _confirmed_message_id
+from app.personal_telegram.reply_window import replies
 from app.personal_telegram.rx_contract import (
     MAX_MEDIA,
     RX,
@@ -225,6 +226,7 @@ def _project(message: Any, encode: Encode) -> dict[str, Any]:
             "status": "protected" if protected else "available",
         }
         if not protected:
+            details["media_id"] = attach[2].id
             details["attachment"]["attachment_ref"] = encode(
                 {
                     "message_id": message.id,
@@ -291,6 +293,7 @@ def _project(message: Any, encode: Encode) -> dict[str, Any]:
         ],
         "reply_to": getattr(getattr(message, "reply_to", None), "reply_to_msg_id", None),
         "link_preview": media_type == "MessageMediaWebPage",
+        "forwarded": getattr(message, "fwd_from", None) is not None,
         "album_id": str(message.grouped_id) if getattr(message, "grouped_id", None) else None,
         "protected": protected,
         "buttons": _buttons(message),
@@ -356,9 +359,13 @@ class TelegramRx:
                 if edited is None or edited.timestamp() <= query.edited_after:
                     return {"state": "awaiting_reply", "messages": []}
             return {"state": "ok", "messages": [_project(msg, self.encode)], "next_cursor": None}
+        if query.after_id is not None:
+            return await replies(
+                self, peer_id=self.bot_id, after=query.after_id, limit=query.limit,
+                cursor=query.cursor, encode=self.encode, decode=self.decode,
+                project=lambda m: _project(m, self.encode), search=query.search,
+            )
         cursor = self.decode(query.cursor) if query.cursor else {}
-        if query.after_id and not cursor:
-            await self.get(query.after_id)
         if cursor and (
             cursor.get("purpose") != "history"
             or cursor.get("search") != query.search
@@ -381,7 +388,7 @@ class TelegramRx:
         visible = [
             m
             for m in messages[: query.limit]
-            if self.verify(m) and (query.after_id is None or not m.out)
+            if self.verify(m)
         ]
         next_cursor = None
         if len(messages) > query.limit:
@@ -395,7 +402,7 @@ class TelegramRx:
                 }
             )
         return {
-            "state": "awaiting_reply" if query.after_id and not visible else "ok",
+            "state": "ok",
             "messages": [_project(m, self.encode) for m in visible],
             "next_cursor": next_cursor,
         }
@@ -490,6 +497,7 @@ class TelegramRx:
         files: list[Upload],
         random_ids: list[int],
         expected_button: dict[str, str] | None,
+        acknowledge: Callable[[list[int]], Awaitable[None]] | None = None,
     ) -> tuple[list[int], dict[str, Any]]:
         from telethon.tl import functions, types
 
@@ -577,7 +585,9 @@ class TelegramRx:
             )
         result = await self.client(request)
         ids = [_confirmed_message_id(result, i) for i in random_ids]
-        confirmed = [i for i in ids if i is not None]
+        confirmed = [i for i in ids if i is not None and ids.count(i) == 1]
+        if confirmed and acknowledge is not None:
+            await acknowledge(confirmed)
         if len(confirmed) != len(ids):
             raise MediaDeliveryUnknown(confirmed)
         try:

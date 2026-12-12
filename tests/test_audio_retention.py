@@ -33,6 +33,7 @@ from app.models.watch_voice import (
     WatchVoiceRecoveryClaim,
     WatchWorkText,
 )
+from app.worker.audio_inventory import candidates
 from app.worker.audio_retention import (
     Batch,
     Permit,
@@ -239,8 +240,15 @@ async def factory():
 
 
 @pytest.mark.anyio
-async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypatch):
+@pytest.mark.parametrize("shared", [False, True])
+async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypatch, shared):
     row = call()
+    meta = META.copy()
+    if shared:
+        row.source_path = "/Alpha/Calls/synthetic.ogg"
+        meta.update(
+            path_lower=row.source_path.lower(), sharing_info={"parent_shared_folder_id": "42"}
+        )
     async with factory.begin() as session:
         session.add(row)
     async with factory() as session:
@@ -251,14 +259,18 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
     def respond(req):
         if req.url.path.endswith("/download"):
             return httpx.Response(
-                200, headers={"Dropbox-API-Result": json.dumps(META)}, content=DATA
+                200, headers={"Dropbox-API-Result": json.dumps(meta)}, content=DATA
             )
         assert req.url.path.endswith("/get_metadata")
-        return httpx.Response(200, json={**META, "rev": "new"} if changed else META)
+        return httpx.Response(200, json={**meta, "rev": "new"} if changed else meta)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         store = Originals(http, "test")
         item = await prepare(factory, SETTINGS, store, covered)
+        if shared:
+            assert item.parent_digest == digest(b"42\n/alpha/calls/synthetic.ogg")
+        else:
+            assert item.parent_digest == ""
         batch = Batch(items=(item,), restore_comment_988=1)
         approved = digest(batch.model_dump_json().encode())
         restored = coverage([covered])
@@ -299,6 +311,15 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
             with pytest.raises(UnsafeOriginal, match="wal_stop"):
                 await pilot.model_copy(update={"lsn": "0/0"}).guard(s)
         permit = pilot
+        if shared:
+            meta["sharing_info"]["parent_shared_folder_id"] = "43"
+            with pytest.raises(UnsafeOriginal, match="changed_parent"):
+                await run()
+            meta["sharing_info"]["parent_shared_folder_id"] = "42"
+            meta["path_lower"] = "/alpha/calls/moved.ogg"
+            with pytest.raises(UnsafeOriginal, match="untrusted_parent"):
+                await run()
+            meta["path_lower"] = row.source_path.lower()
         changed = True
         with pytest.raises(UnsafeOriginal, match="revision"):
             await run()
@@ -319,6 +340,7 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
         async with factory() as session:
             retained = await session.get(PhoneCallRecording, row.id)
             assert retained.data is None and retained.original_receipt["batch"] == approved
+            assert retained.original_receipt["parent_digest"] == item.parent_digest
             assert retained.text_saved_at == OLD and retained.sha256 == digest(DATA)
             assert retained.transcript_text == row.transcript_text
 
@@ -347,6 +369,9 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
         assert (await read("file", False))["isError"]
         result = await read("file")
         assert base64.b64decode(json.loads(result["content"][0]["text"])["data_base64"]) == DATA
+        if shared:
+            meta.pop("sharing_info")
+            assert (await read("file"))["isError"]
         assert result["structuredContent"]["original_ref"] == f"call:file:{row.id}"
         assert (await read("transcript"))["content"][0]["text"] == row.transcript_text
 
@@ -449,6 +474,8 @@ async def test_live_dependencies_and_each_scoped_read_path(factory, monkeypatch)
         await s.flush()
         s.add_all([event, watch, voice])
     keys = [Selection(id=voice.id, kind="voice"), Selection(id=watch.id, kind="watch")]
+    assert await candidates(factory, SETTINGS, "voice", pilot=False) == []
+    assert await candidates(factory, SETTINGS, "watch", pilot=True) == [keys[1]]
     async with factory() as s:
         with pytest.raises(UnsafeOriginal, match="telegram_incomplete"):
             await snapshot(s, SETTINGS, keys[0])
@@ -456,6 +483,7 @@ async def test_live_dependencies_and_each_scoped_read_path(factory, monkeypatch)
         out = await s.get(TelegramOutboxEvent, event.id)
         out.status = "delivered"
         out.delivered_at = OLD
+    assert await candidates(factory, SETTINGS, "voice", pilot=False) == [keys[0]]
     async with factory() as s:
         rows = [(await snapshot(s, SETTINGS, k))[1] for k in keys]
         lsn = await s.scalar(text("select pg_current_wal_insert_lsn()::text"))
@@ -506,6 +534,8 @@ async def test_live_dependencies_and_each_scoped_read_path(factory, monkeypatch)
         await process_approved_batch(settings, factory)
         assert sum(r["records"] for r in await inventory(factory) if r["external"]) == 2
         assert (await preview_watch(factory, SETTINGS, store))["verified"] == 0
+        assert await candidates(factory, SETTINGS, "watch", pilot=True) == []
+        assert await candidates(factory, SETTINGS, "voice", pilot=False) == []
 
         async def read(selector, account=voice.account_id):
             scope = AccessScope(
@@ -565,3 +595,115 @@ async def test_protect_missing_only_on_confirmed_absence(reason):
             with pytest.raises((UnsafeOriginal, httpx.HTTPError)):
                 await store.protect_missing(Original("id:old", "old"), DATA)
             assert len(paths) == 1
+
+
+def test_watch_shared_source_cannot_authorize_import_or_moved_object():
+    from app.infrastructure.audio_original import source
+
+    note = WatchVoiceNote(
+        file_id=META["id"], revision=META["rev"], source_path="/Alpha/Voice/a.ogg"
+    )
+    ref = source(note)
+    meta = {
+        **META,
+        "path_lower": "/alpha/voice/a.ogg",
+        "sharing_info": {"parent_shared_folder_id": "22"},
+    }
+    pin = ref.parent(meta)
+    ref.check(meta, len(DATA), pin)
+    with pytest.raises(UnsafeOriginal):
+        Original.parse(meta, len(DATA))
+    with pytest.raises(UnsafeOriginal):
+        Original(ref.file_id, ref.revision).check(meta, len(DATA), pin)
+    for bad in ("/Alpha/Voice2/a.ogg", "/Alpha/Calls/a.ogg", "/Alpha/Voice/../a.ogg"):
+        note.source_path = bad
+        with pytest.raises(UnsafeOriginal):
+            source(note).parent({**meta, "path_lower": bad.lower()})
+
+
+@pytest.mark.anyio
+async def test_local_batch_selection_is_bounded_and_skips_incomplete_records(factory):
+    rows = [call() for _ in range(10)]
+    for i, row in enumerate(rows):
+        row.source_file_id = f"id:row{i}"
+        row.data = DATA + bytes(i)
+        row.size_bytes = len(row.data)
+        row.sha256 = digest(row.data)
+    rows[0].sha256 = "0" * 64
+    rows[1].text_saved_at = NOW
+    rows[2].summary_status = "pending"
+    rows[3].source_account_id = "other"
+    async with factory.begin() as s:
+        s.add_all(rows)
+    assert await candidates(factory, SETTINGS, "call", pilot=True) == [
+        Selection(kind="call", id=rows[4].id)
+    ]
+    chosen = await candidates(factory, SETTINGS, "call", pilot=False)
+    assert len(chosen) == 5
+    assert {key.id for key in chosen} <= {r.id for r in rows[4:]}
+
+
+@pytest.mark.anyio
+async def test_initial_cleanup_requires_exact_scope_and_never_fabricates_restore(factory):
+    from app.worker.audio_initial import InitialApproval, initial_plan
+
+    row = call()
+    async with factory.begin() as s:
+        s.add(row)
+        lsn = await s.scalar(text("select pg_current_wal_insert_lsn()::text"))
+    downloads = []
+
+    def respond(req):
+        if req.url.path.endswith("/download"):
+            downloads.append(1)
+            return httpx.Response(
+                200, headers={"Dropbox-API-Result": json.dumps(META)}, content=DATA
+            )
+        assert req.url.path.endswith("/get_metadata")
+        return httpx.Response(200, json=META)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        store = Originals(http, "test")
+        batch = await initial_plan(factory, SETTINGS, store, "call", pilot=True)
+        async with factory() as s:
+            saved, covered = await snapshot(s, SETTINGS, batch.items[0])
+            assert saved.data == DATA and saved.original_receipt is None
+        approved = digest(batch.model_dump_json().encode())
+        proof = coverage([covered])
+        grant = InitialApproval(
+            approved=approved,
+            records=1,
+            total_bytes=len(DATA),
+            measured_at=datetime.now(UTC),
+            free_bytes=160_000_000,
+            lsn=lsn,
+            without_backup="989-before-988",
+        )
+        with pytest.raises(UnsafeOriginal):
+            batch.verify(approved, proof)
+        with pytest.raises(UnsafeOriginal):
+            batch.verify(approved, proof, initial=True)
+        for override in ({"approved": "0" * 64}, {"records": 2}, {"total_bytes": len(DATA) + 1}):
+            with pytest.raises(UnsafeOriginal):
+                grant.model_copy(update=override).permit(batch)
+        with pytest.raises(UnsafeOriginal):
+            grant.permit(batch.model_copy(update={"restore_comment_988": 1}))
+        with pytest.raises(UnsafeOriginal):
+            await initial_plan(factory, SETTINGS, store, "voice", pilot=True)
+        permit = grant.permit(batch)
+        with pytest.raises(UnsafeOriginal):
+            await apply_one(factory, SETTINGS, store, permit, approved, "")
+        for expected in [len(DATA), 0]:
+            assert (
+                await apply_one(factory, SETTINGS, store, permit, approved, "", initial=True)
+                == expected
+            )
+        assert len(downloads) == 2
+        with pytest.raises(UnsafeOriginal, match="no_candidates"):
+            await initial_plan(factory, SETTINGS, store, "call", pilot=True)
+        async with factory() as s:
+            current = await s.get(PhoneCallRecording, row.id)
+            assert current.data is None and current.transcript_text == row.transcript_text
+            assert current.original_receipt["initial_without_backup"] == "989"
+            assert "restore_988" not in current.original_receipt
+            assert "coverage" not in current.original_receipt

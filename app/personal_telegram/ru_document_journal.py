@@ -25,6 +25,7 @@ class RuDocumentJournal(RuTextJournal):
                     item.get("message_id") if item["status"] == "delivered" else None
                 ),
                 "telegram_sent_at": item.get("sent_at"),
+                "acknowledged_message_id": item.get("message_id"),
             }
             for index, item in enumerate(data["documents"])
         ]
@@ -136,6 +137,19 @@ class RuDocumentJournal(RuTextJournal):
             row.error_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}
             and _utc(row.available_at) > utc_now()
         )
+
+    async def pause_readback(self, operation: UUID, code: str, seconds: int) -> None:
+        async with self.edit(operation) as (row, data):
+            until = utc_now() + timedelta(seconds=max(1, seconds))
+            if row.state == "unknown":
+                if self.waiting(row):
+                    until = max(until, _utc(row.available_at))
+                row.available_at, row.error_code = until, code
+            elif row.state == "succeeded":
+                previous = data["receipt"].get("bot_reply_retry_at")
+                if previous:
+                    until = max(until, datetime.fromisoformat(previous))
+                data["receipt"]["bot_reply_retry_at"] = until.isoformat()
 
     async def stopped(
         self, operation: UUID, claim: UUID, index: int, error: str,
