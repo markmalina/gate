@@ -108,6 +108,9 @@ class Permit(BaseModel):
     # Live WAL insert position at the same time as the filesystem measurement.
     lsn: str = Field(pattern=r"^[0-9A-F]{1,8}/[0-9A-F]{1,8}$")
 
+    async def after_write(self, session: AsyncSession) -> None:
+        await self.guard(session)
+
     async def guard(self, session: AsyncSession) -> None:
         age = datetime.now(UTC) - self.measured_at
         # Keep a 128 MiB floor and headroom for the next 16 MiB WAL segment.
@@ -265,12 +268,19 @@ async def snapshot(
         raise UnsafeOriginal("ineligible")
     await dependencies(session, row, lock)
     check_bytes(row.data, row.size_bytes, row.sha256)
-    # Cover every field, including the full text, original source, history and scope.
+    return row, Covered(
+        kind=key.kind, id=key.id, size=row.size_bytes, fingerprint=fingerprint(row, settings)
+    )
+
+
+def fingerprint(row: Archive, settings: Settings) -> str:
+    # The receipt is absent at selection. Normalize it to compare the same fields after commit.
     values = {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name != "data"}
+    values["original_receipt"] = None
     values["workspace"] = settings.gate_workspace_id
     values["dropbox"] = settings.dropbox_call_account_id
     raw = json.dumps(values, sort_keys=True, default=str).encode()
-    return row, Covered(kind=key.kind, id=key.id, size=row.size_bytes, fingerprint=digest(raw))
+    return digest(raw)
 
 
 async def prepare(
@@ -367,7 +377,7 @@ async def apply_one(
             }
             row.data = None
             await session.flush()
-            await permit.guard(session)
+            await permit.after_write(session)
         return item.size
     return 0
 
