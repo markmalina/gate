@@ -255,8 +255,11 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
         _, covered = await snapshot(session, SETTINGS, Selection(kind="call", id=row.id))
         lsn = await session.scalar(text("select pg_current_wal_insert_lsn()::text"))
     changed = False
+    directory_parent = "42"
+    requests = []
 
     def respond(req):
+        requests.append(req.url.path.rsplit("/", 1)[-1])
         if req.url.path.endswith("/download"):
             return httpx.Response(
                 200, headers={"Dropbox-API-Result": json.dumps(meta)}, content=DATA
@@ -268,7 +271,7 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
                 json={
                     ".tag": "folder",
                     "path_lower": "/alpha/calls",
-                    "sharing_info": {"parent_shared_folder_id": "42"},
+                    "sharing_info": {"parent_shared_folder_id": directory_parent},
                 },
             )
         return httpx.Response(200, json={**meta, "rev": "new"} if changed else meta)
@@ -276,6 +279,8 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         store = Originals(http, "test")
         item = await prepare(factory, SETTINGS, store, covered)
+        assert requests.count("download") == 1
+        assert requests.count("get_metadata") == (4 if shared else 2)
         if shared:
             assert item.parent_digest == digest(b"42\n/alpha/calls/synthetic.ogg")
         else:
@@ -321,6 +326,10 @@ async def test_real_postgres_race_restore_readback_and_restart(factory, monkeypa
                 await pilot.model_copy(update={"lsn": "0/0"}).guard(s)
         permit = pilot
         if shared:
+            directory_parent = "43"
+            with pytest.raises(UnsafeOriginal, match="directory_mismatch"):
+                await run()
+            directory_parent = "42"
             meta["sharing_info"]["parent_shared_folder_id"] = "43"
             with pytest.raises(UnsafeOriginal, match="changed_parent"):
                 await run()
