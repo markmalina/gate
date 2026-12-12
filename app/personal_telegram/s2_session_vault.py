@@ -39,7 +39,7 @@ def require_s2_mount(environment: Mapping[str, str]) -> None:
 
 
 def read_s2_session(vault: Path, cipher: Fernet, *, api_id: int) -> StoredCloudSession:
-    return _read_session(vault / ENVELOPE, cipher, api_id=api_id, session_ref=SESSION_REF)
+    return read_session_envelope(vault / ENVELOPE, cipher, api_id=api_id, session_ref=SESSION_REF)
 
 
 def recovery_session_ref(binding_id: UUID, expected_generation: int) -> str:
@@ -50,10 +50,10 @@ def read_recovery_session(
     vault: Path, cipher: Fernet, *, api_id: int, binding_id: UUID, expected_generation: int,
 ) -> StoredCloudSession:
     ref = recovery_session_ref(binding_id, expected_generation)
-    return _read_session(vault / f"{ref}.bin", cipher, api_id=api_id, session_ref=ref)
+    return read_session_envelope(vault / f"{ref}.bin", cipher, api_id=api_id, session_ref=ref)
 
 
-def _read_session(
+def read_session_envelope(
     path: Path, cipher: Fernet, *, api_id: int, session_ref: str,
 ) -> StoredCloudSession:
     try:

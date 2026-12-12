@@ -10,18 +10,20 @@ import os
 import re
 import secrets
 import sys
+from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import import_module
+from math import ceil
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
 from urllib.parse import parse_qs
 
 from cryptography.fernet import Fernet
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy.exc import SQLAlchemyError
 from telethon import TelegramClient  # type: ignore[import-untyped]
@@ -59,10 +61,14 @@ from app.personal_telegram.s2_session_vault import (
     SESSION_REF,
     VAULT,
     read_s2_session,
+    read_session_envelope,
     require_s2_mount,
 )
 
 COOKIE = "__Host-gate-s2"
+BY_PHONE = re.compile(r"\+375[0-9]{9}")
+BY_ATTEMPT_WINDOW_SECONDS = 600
+MAX_ENROLLMENT_ATTEMPTS = 4
 RECOVERY_CHECK_INTERVAL = 5
 LOG = logging.getLogger("uvicorn.error")
 HEADERS = {
@@ -90,6 +96,12 @@ START = (
     '<form method="post" action="/start-code"><button>Войти по коду</button></form>'
     '<form method="post" action="/start"><button>Показать QR</button></form>'
 )
+BY_START_WITH_PHONE = (
+    '<form method="post" action="/start-code"><label>Номер Telegram BY'
+    '<br><input name="phone" type="tel" autocomplete="tel" placeholder="+375…" '
+    'required maxlength="13"></label><br><button>Войти по коду</button></form>'
+    '<form method="post" action="/start"><button>Показать QR</button></form>'
+)
 CODE = (
     '<form method="post" action="/code"><label>Код входа'
     '<br><input name="code" type="password" inputmode="numeric" '
@@ -113,10 +125,20 @@ class Config:
     vault: Path
     status_token: str = ""
     recovery: SessionRecovery | None = None
+    account: Literal["RU", "BY"] = "RU"
+    expected_owner_id: int | None = None
+
+    @property
+    def session_ref(self) -> str:
+        if self.account == "BY":
+            return "session_gate_by"
+        return self.recovery.session_ref if self.recovery else SESSION_REF
 
     @property
     def envelope_path(self) -> Path:
-        return self.vault / (f"{self.recovery.session_ref}.bin" if self.recovery else ENVELOPE)
+        if self.account == "BY":
+            return self.vault / "by-session.bin"
+        return self.vault / (f"{self.session_ref}.bin" if self.recovery else ENVELOPE)
 
     @classmethod
     def read(cls) -> Config | None:
@@ -150,27 +172,38 @@ class Config:
         )
 
 
-def page(message: str, form: str = "", *, status: int = 200, refresh: bool = False) -> HTMLResponse:
+def page(
+    message: str, form: str = "", *, status: int = 200, refresh: bool = False,
+    account: Literal["RU", "BY"] = "RU",
+) -> HTMLResponse:
     refresh_tag = '<meta http-equiv="refresh" content="2;url=/">' if refresh else ""
     return HTMLResponse(
         '<!doctype html><html lang="ru"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"{refresh_tag}<title>Gate · Telegram RU</title><style>{STYLE}</style>"
-        f"<main><h1>Gate · Telegram RU</h1><p>{message}</p>{form}</main></html>",
+        f"{refresh_tag}<title>Gate · Telegram {account}</title><style>{STYLE}</style>"
+        f"<main><h1>Gate · Telegram {account}</h1><p>{message}</p>{form}</main></html>",
         status_code=status,
         headers=HEADERS,
     )
 
 
-def verify_owner(user: Any, expected_phone: str) -> int:
+def verify_owner(
+    user: Any, expected_phone: str, *, expected_by_id: int | None = None,
+) -> int:
+    phone = getattr(user, "phone", None)
     if (
         user is None
         or getattr(user, "bot", True)
         or not getattr(user, "is_self", False)
         or type(getattr(user, "id", None)) is not int
         or user.id <= 0
-        or not isinstance(getattr(user, "phone", None), str)
-        or not secrets.compare_digest(user.phone, expected_phone)
+        or not isinstance(phone, str)
+        or (
+            expected_by_id is not None
+            and (user.id != expected_by_id or not BY_PHONE.fullmatch(f"+{phone}"))
+        )
+        or (expected_by_id is None and not expected_phone)
+        or (expected_phone and not secrets.compare_digest(phone, expected_phone))
     ):
         raise ValueError("owner_mismatch")
     return int(user.id)
@@ -183,10 +216,11 @@ def save_envelope(config: Config, *, owner_id: int, session: str) -> None:
         "schema": SCHEMA,
         "api_id": config.application.api_id,
         "owner_user_id": owner_id,
-        "session_ref": config.recovery.session_ref if config.recovery else SESSION_REF,
+        "session_ref": config.session_ref,
         "session": session,
     }
     temporary = config.vault / f".enrollment-{secrets.token_hex(8)}"
+    directory = os.open(config.vault, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "wb") as handle:
@@ -194,23 +228,37 @@ def save_envelope(config: Config, *, owner_id: int, session: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.link(temporary, config.envelope_path)
-        fd = os.open(config.vault, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            os.fsync(directory)
+        except OSError:
+            config.envelope_path.unlink()
+            raise
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            temporary.unlink(missing_ok=True)
+        finally:
+            os.close(directory)
 
 
 async def verify_saved_session(config: Config, run_id: str) -> None:
     """Read the persisted envelope once per explicitly selected verification run."""
+    event = f"s2_{config.account.lower()}_saved_session"
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", run_id):
-        LOG.warning("s2_ru_saved_session_probe_invalid_run")
+        LOG.warning("%s_probe_invalid_run", event)
         return
 
     try:
-        snapshot = read_s2_session(config.vault, config.cipher, api_id=config.application.api_id)
+        if config.account == "BY":
+            snapshot = read_session_envelope(
+                config.envelope_path, config.cipher,
+                api_id=config.application.api_id, session_ref=config.session_ref,
+            )
+            if snapshot.owner_user_id != config.expected_owner_id:
+                raise PersonalTelegramTransportError("by_vault_identity_mismatch")
+        else:
+            snapshot = read_s2_session(
+                config.vault, config.cipher, api_id=config.application.api_id,
+            )
         with (config.vault / f".verify-{run_id}").open("xb") as claim:
             os.fsync(claim.fileno())
         descriptor = os.open(config.vault, os.O_RDONLY | os.O_DIRECTORY)
@@ -221,7 +269,7 @@ async def verify_saved_session(config: Config, run_id: str) -> None:
     except FileExistsError:
         return
     except (OSError, PersonalTelegramTransportError):
-        LOG.warning("s2_ru_saved_session_probe_unavailable")
+        LOG.warning("%s_probe_unavailable", event)
         return
 
     client = None
@@ -238,29 +286,33 @@ async def verify_saved_session(config: Config, run_id: str) -> None:
             connection_retries=0,
             flood_sleep_threshold=0,
             timeout=5,
-            device_model="Gate RU S2",
+            device_model=f"Gate {config.account} S2",
             app_version="S2 saved session check",
         )
         owner_id = snapshot.owner_user_id
         del snapshot
         async with asyncio.timeout(20):
             await client.connect()
-            verified = verify_owner(await client.get_me(), config.phone) == owner_id
+            verified = verify_owner(
+                await client.get_me(), config.phone, expected_by_id=config.expected_owner_id,
+            ) == owner_id
     except Exception:
-        LOG.warning("s2_ru_saved_session_probe_failed")
+        LOG.warning("%s_probe_failed", event)
         return
     finally:
         if client is not None:
             try:
                 await asyncio.wait_for(client.disconnect(), timeout=7)
+                if config.account == "BY" and client.is_connected():
+                    raise CommandRuntimeError("session_disconnect_unconfirmed")
             except Exception:
-                LOG.warning("s2_ru_saved_session_probe_disconnect_failed")
+                LOG.warning("%s_probe_disconnect_failed", event)
                 verified = False
 
     if verified:
-        LOG.info("s2_ru_saved_session_verified_and_disconnected")
+        LOG.info("%s_verified_and_disconnected", event)
     else:
-        LOG.warning("s2_ru_saved_session_probe_owner_mismatch")
+        LOG.warning("%s_probe_owner_mismatch", event)
 
 
 class Enrollment:
@@ -272,6 +324,7 @@ class Enrollment:
         self.unlock_after = 0.0
         self.next_code_after = 0.0
         self.attempts = 0
+        self.by_attempt_starts: deque[float] = deque()
         self.state = "ready"
         self.image: bytes | None = None
         self.code_length = 0
@@ -291,15 +344,24 @@ class Enrollment:
     def enrolled(self) -> bool:
         return self.config.envelope_path.is_file()
 
-    async def sign_in_by_code(self, client: Any) -> None:
-        phone = f"+{self.config.phone}"
+    def by_attempt_retry_after(self, now: float) -> int:
+        cutoff = now - BY_ATTEMPT_WINDOW_SECONDS
+        while self.by_attempt_starts and self.by_attempt_starts[0] <= cutoff:
+            self.by_attempt_starts.popleft()
+        if len(self.by_attempt_starts) < MAX_ENROLLMENT_ATTEMPTS:
+            return 0
+        return ceil(self.by_attempt_starts[0] - cutoff)
+
+    async def sign_in_by_code(self, client: Any, phone_number: str) -> None:
+        phone = f"+{phone_number}"
         sent = await client.send_code_request(phone)
         if not isinstance(sent, SentCode) or not 4 <= getattr(sent.type, "length", 0) <= 12:
             raise ValueError("unsupported_code_delivery")
+        country = "белорусский" if self.config.account == "BY" else "российский"
         if isinstance(sent.type, SentCodeTypeApp):
-            self.code_hint = "Telegram отправил код в приложение. Открой российский аккаунт."
+            self.code_hint = f"Telegram отправил код в приложение. Открой {country} аккаунт."
         elif isinstance(sent.type, SentCodeTypeSms):
-            self.code_hint = "Telegram отправил код по SMS на российский номер."
+            self.code_hint = f"Telegram отправил код по SMS на {country} номер."
         elif isinstance(sent.type, SentCodeTypeEmailCode):
             self.code_hint = "Telegram отправил код на почту, привязанную к аккаунту."
         else:
@@ -326,6 +388,8 @@ class Enrollment:
             import_module("qrcode").make(token.url).save(image, format="PNG")
             self.image = image.getvalue()
             self.state = "qr"
+            if self.config.account == "BY":
+                LOG.info("s2_by_enrollment_qr_ready")
             await waiter
         finally:
             if not waiter.done():
@@ -334,7 +398,9 @@ class Enrollment:
                     await waiter
             self.image = None
 
-    async def run(self, method: Literal["qr", "code"] = "qr") -> None:
+    async def run(self, method: Literal["qr", "code"] = "qr", *, phone: str = "") -> None:
+        account = self.config.account
+        expected_phone = self.config.phone or phone
         client = TelegramClient(
             StringSession(),
             self.config.application.api_id,
@@ -346,7 +412,7 @@ class Enrollment:
             connection_retries=1,
             flood_sleep_threshold=0,
             timeout=5,
-            device_model="Gate RU S2",
+            device_model=f"Gate {account} S2",
             app_version="S2 enrollment",
         )
         stored = False
@@ -361,7 +427,7 @@ class Enrollment:
                 stage = "confirm_code" if method == "code" else "confirm_qr"
                 try:
                     if method == "code":
-                        await self.sign_in_by_code(client)
+                        await self.sign_in_by_code(client, expected_phone)
                     else:
                         await self.sign_in_by_qr(client)
                     acted = True
@@ -383,12 +449,16 @@ class Enrollment:
                         raise ValueError("password_attempts")
                 authorized = True
                 stage = "verify_owner"
-                owner = verify_owner(await client.get_me(), self.config.phone)
+                owner = verify_owner(
+                    await client.get_me(), expected_phone,
+                    expected_by_id=self.config.expected_owner_id,
+                )
                 stage = "export_session"
                 session_value = client.session.save()
                 if self.config.recovery is not None:
                     stage = "verify_binding_owner"
                     self.config.recovery.require_owner(owner)
+                if account == "BY" or self.config.recovery is not None:
                     stage = "disconnect_client"
                     await asyncio.wait_for(client.disconnect(), timeout=7)
                     if client.is_connected():
@@ -400,7 +470,7 @@ class Enrollment:
                 self.state = "bound"
                 LOG.info(
                     "s2_ru_recovery_candidate_ready" if self.config.recovery is not None
-                    else "s2_ru_mtproto_owner_verified"
+                    else f"s2_{account.lower()}_mtproto_owner_verified"
                 )
         except (TimeoutError, PhoneCodeExpiredError) as exc:
             self.state = "expired"
@@ -428,12 +498,24 @@ class Enrollment:
             failure_type = type(exc).__name__
         finally:
             if failure_type is not None and self.state in {"failed", "expired"}:
-                LOG.warning("s2_ru_enrollment_failed stage=%s error_type=%s", stage, failure_type)
+                LOG.warning(
+                    "s2_%s_enrollment_failed stage=%s error_type=%s",
+                    account.lower(), stage, failure_type,
+                )
                 if authorized:
                     self.state = "authorized_but_unsaved"
             if acted and not stored:
-                with suppress(Exception):
-                    await asyncio.wait_for(client.log_out(), timeout=7)
+                try:
+                    async with asyncio.timeout(7):
+                        if account == "BY" and disconnected:
+                            disconnected = False
+                            await client.connect()
+                        revoked = await client.log_out()
+                        if account == "BY" and not revoked:
+                            LOG.warning("s2_by_unused_session_revocation_unconfirmed")
+                except Exception:
+                    if account == "BY":
+                        LOG.warning("s2_by_unused_session_revocation_unconfirmed")
             if not disconnected:
                 with suppress(Exception):
                     await asyncio.wait_for(client.disconnect(), timeout=7)
@@ -652,6 +734,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(product_router)
+enrollment_router = APIRouter()
 
 
 def enrollment(request: Request) -> Enrollment | None:
@@ -713,44 +796,67 @@ async def work_status(request: Request) -> Response:
     return JSONResponse(status, headers=HEADERS)
 
 
-@app.get("/")
+def enrollment_page(
+    request: Request, message: str, form: str = "", *, status: int = 200, refresh: bool = False,
+) -> HTMLResponse:
+    account: Literal["RU", "BY"] = (
+        "BY" if getattr(request.app.state, "enrollment_account", None) == "BY" else "RU"
+    )
+    return page(message, form, status=status, refresh=refresh, account=account)
+
+
+@enrollment_router.get("/")
 async def index(request: Request) -> Response:
     current = enrollment(request)
     if current is None:
         if getattr(request.app.state, "personal_product", None) is not None:
-            return page("Gate работает в рабочем режиме.")
-        return page("Стенд запущен. Ожидает защищённые настройки Railway.")
+            return enrollment_page(request, "Gate работает в рабочем режиме.")
+        return enrollment_page(request, "Стенд запущен. Ожидает защищённые настройки Railway.")
     if active(request) is None:
-        return page("Доступ владельца. Для входа по коду достаточно одного телефона.", ACCESS)
+        return enrollment_page(
+            request, "Доступ владельца. Для входа по коду достаточно одного телефона.", ACCESS,
+        )
+    by = current.config.account == "BY"
     if current.enrolled:
         if current.config.recovery is not None:
-            return page(
+            return enrollment_page(
+                request,
                 "Вход подтверждён. Новая сессия сохранена и ожидает активации Gate.",
                 refresh=True,
             )
-        return page("Российский аккаунт подтверждён Telegram. Сессия сохранена зашифрованной.")
+        country = "Белорусский" if by else "Российский"
+        return enrollment_page(
+            request, f"{country} аккаунт подтверждён Telegram. Сессия сохранена зашифрованной.",
+        )
     if current.state == "qr":
-        return page(
-            "В российском Telegram открой «Настройки → Устройства → Подключить устройство».",
+        country = "белорусском" if by else "российском"
+        return enrollment_page(
+            request,
+            f"В {country} Telegram открой «Настройки → Устройства → Подключить устройство».",
             '<img src="/qr" alt="QR подключения"><p><a href="/">Проверить результат</a></p>',
             refresh=True,
         )
     if current.state == "password":
-        return page("Telegram запросил пароль двухэтапной проверки.", PASSWORD)
+        return enrollment_page(request, "Telegram запросил пароль двухэтапной проверки.", PASSWORD)
     if current.state in {"code", "code_retry"}:
         message = (
             "Код не подошёл. Сверь его с сообщением Telegram."
             if (current.state == "code_retry")
             else current.code_hint
         )
-        return page(message, CODE)
+        return enrollment_page(request, message, CODE)
     if current.task and not current.task.done():
-        return page("Telegram обрабатывает запрос.", refresh=True)
+        return enrollment_page(request, "Telegram обрабатывает запрос.", refresh=True)
     if current.state == "authorized_but_unsaved":
-        return page("Telegram подтвердил вход, но Gate не сохранил сессию. Сообщи оператору Gate.")
-    return page(
+        return enrollment_page(
+            request, "Telegram подтвердил вход, но Gate не сохранил сессию. Сообщи оператору Gate.",
+        )
+    return enrollment_page(
+        request,
         {
-            "ready": "Подключение российского аккаунта.",
+            "ready": (
+                "Подключение белорусского аккаунта." if by else "Подключение российского аккаунта."
+            ),
             "expired": "Время подтверждения истекло. Запусти вход заново.",
             "mismatch": "Telegram подтвердил другой аккаунт. Проверь активный аккаунт на телефоне.",
             "failed": "Gate не завершил вход. Можно повторить.",
@@ -758,28 +864,30 @@ async def index(request: Request) -> Response:
             "code_throttled": "Telegram ограничил запросы кода. Подожди перед повтором.",
             "code_failed": "Три введённых кода не подошли. Запроси новый код.",
         }.get(current.state, "Подключение недоступно."),
-        START,
+        BY_START_WITH_PHONE if by and not current.config.phone else START,
     )
 
 
-@app.post("/unlock")
+@enrollment_router.post("/unlock")
 async def unlock(request: Request) -> Response:
     current = enrollment(request)
     if current is None:
-        return page("Настройки отсутствуют.", status=503)
+        return enrollment_page(request, "Настройки отсутствуют.", status=503)
     if request.headers.get("origin") != current.config.origin:
-        return page("Обнови страницу Gate в браузере и повтори вход.", ACCESS, status=403)
+        return enrollment_page(
+            request, "Обнови страницу Gate в браузере и повтори вход.", ACCESS, status=403,
+        )
     value = (await form_value(request, current, "access")).strip()
     if not value:
-        return page("Ключ не принят.", ACCESS, status=403)
+        return enrollment_page(request, "Ключ не принят.", ACCESS, status=403)
     async with current.lock:
         if enrollment(request) is not current:
             return RedirectResponse("/", status_code=303, headers=HEADERS)
         if monotonic() < current.unlock_after:
-            return page("Повтори через несколько секунд.", status=429)
+            return enrollment_page(request, "Повтори через несколько секунд.", status=429)
         current.unlock_after = monotonic() + 3
         if not secrets.compare_digest(current.config.access.encode(), value.encode()):
-            return page("Ключ не принят.", ACCESS, status=403)
+            return enrollment_page(request, "Ключ не принят.", ACCESS, status=403)
         response = RedirectResponse("/", status_code=303, headers=HEADERS)
         current.cookie = secrets.token_urlsafe(32)
         current.deadline = monotonic() + 600
@@ -789,37 +897,63 @@ async def unlock(request: Request) -> Response:
         return response
 
 
-@app.post("/start")
-@app.post("/start-code")
+@enrollment_router.post("/start")
+@enrollment_router.post("/start-code")
 async def start(request: Request) -> Response:
     current = active(request)
     if current is None or request.headers.get("origin") != current.config.origin:
-        return page("Открой стенд и введи ключ доступа.", status=403)
+        return enrollment_page(request, "Открой стенд и введи ключ доступа.", status=403)
     method: Literal["qr", "code"] = "code" if request.url.path == "/start-code" else "qr"
+    phone = ""
+    if method == "code" and not current.config.phone:
+        entered_phone = (await form_value(request, current, "phone")).strip()
+        if current.config.account != "BY" or not BY_PHONE.fullmatch(entered_phone):
+            return enrollment_page(
+                request, "Введи номер Telegram BY в формате +375XXXXXXXXX.",
+                BY_START_WITH_PHONE, status=400,
+            )
+        phone = entered_phone[1:]
     async with current.lock:
         if enrollment(request) is not current or current.enrolled:
             return RedirectResponse("/", status_code=303, headers=HEADERS)
         if current.task and not current.task.done():
             return RedirectResponse("/", status_code=303, headers=HEADERS)
-        if current.attempts >= 4 or current.deadline - monotonic() < 180:
-            return page("Окно проверки закрыто.", status=409)
+        now = monotonic()
+        if current.deadline - now < 180:
+            return enrollment_page(request, "Окно проверки закрыто.", status=409)
+        by = current.config.account == "BY"
+        if by:
+            retry_after = current.by_attempt_retry_after(now)
+            if retry_after:
+                response = enrollment_page(
+                    request, f"Лимит попыток. Повтори вход через {retry_after} сек.",
+                    '<p><a href="/">Вернуться к входу</a></p>', status=429,
+                )
+                response.headers["Retry-After"] = str(retry_after)
+                return response
+        elif current.attempts >= MAX_ENROLLMENT_ATTEMPTS:
+            return enrollment_page(request, "Окно проверки закрыто.", status=409)
         if current.config.recovery is not None:
             try:
                 await current.config.recovery.preflight()
             except (CommandRuntimeError, OSError, SQLAlchemyError, TimeoutError, ValueError):
-                return page("Gate пока не готов к замене сессии.", status=409)
+                return enrollment_page(request, "Gate пока не готов к замене сессии.", status=409)
         if method == "code":
-            now = monotonic()
             if now < current.next_code_after:
-                return page("Подожди перед следующим запросом кода.", status=429)
+                return enrollment_page(
+                    request, "Подожди перед следующим запросом кода.", status=429,
+                )
             current.next_code_after = now + 60
-        current.attempts += 1
+        if by:
+            current.by_attempt_starts.append(now)
+        else:
+            current.attempts += 1
         current.state = "starting"
-        current.task = asyncio.create_task(current.run(method))
+        current.task = asyncio.create_task(current.run(method, phone=phone))
     return RedirectResponse("/", status_code=303, headers=HEADERS)
 
 
-@app.get("/qr")
+@enrollment_router.get("/qr")
 async def qr(request: Request) -> Response:
     current = active(request)
     if current is None or current.image is None or current.state != "qr":
@@ -827,31 +961,34 @@ async def qr(request: Request) -> Response:
     return Response(current.image, media_type="image/png", headers=HEADERS)
 
 
-@app.post("/code")
+@enrollment_router.post("/code")
 async def confirm_code(request: Request) -> Response:
     current = active(request)
     if current is None:
-        return page("Сеанс истёк.", status=403)
+        return enrollment_page(request, "Сеанс истёк.", status=403)
     value = await form_value(request, current, "code")
     async with current.lock:
         if current.state not in {"code", "code_retry"} or current.code.full():
-            return page("Подтверждение пока недоступно.", status=409)
+            return enrollment_page(request, "Подтверждение пока недоступно.", status=409)
         if not re.fullmatch(rf"[0-9]{{{current.code_length}}}", value):
-            return page("Проверь число цифр в коде.", CODE, status=400)
+            return enrollment_page(request, "Проверь число цифр в коде.", CODE, status=400)
         current.state = "verifying"
         current.code.put_nowait(value)
     return RedirectResponse("/", status_code=303, headers=HEADERS)
 
 
-@app.post("/confirm")
+@enrollment_router.post("/confirm")
 async def confirm(request: Request) -> Response:
     current = active(request)
     if current is None:
-        return page("Сеанс истёк.", status=403)
+        return enrollment_page(request, "Сеанс истёк.", status=403)
     value = await form_value(request, current, "password")
     async with current.lock:
         if not value or current.state != "password" or current.password.full():
-            return page("Подтверждение пока недоступно.", status=409)
+            return enrollment_page(request, "Подтверждение пока недоступно.", status=409)
         current.state = "verifying"
         current.password.put_nowait(value)
     return RedirectResponse("/", status_code=303, headers=HEADERS)
+
+
+app.include_router(enrollment_router)
