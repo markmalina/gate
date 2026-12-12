@@ -184,7 +184,7 @@ async def continue_note(
                 or previous is None
                 or original.id != prior.original_reservation_id
                 or len(entitlements) != 1
-                or entitlements[0].hard_limit_microusd != 3_000_000
+                or entitlements[0].hard_limit_microusd != 8_000_000
             ):
                 raise WatchVoiceError("watch_voice_post_payment_released_reservations_required")
             session.add(

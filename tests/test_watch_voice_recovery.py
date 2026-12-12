@@ -39,7 +39,7 @@ from test_watch_voice import database
 from test_watch_voice_actions import ActionsWorld, action_settings, claims
 
 
-async def seed(factory, world, *, hard_limit=3_000_000):
+async def seed(factory, world, *, hard_limit=8_000_000):
     now = datetime.now(UTC)
     received = now - timedelta(seconds=120)
     note_id = str(uuid4())
@@ -476,7 +476,7 @@ def test_budget_denial_before_provider_permanently_consumes_cap(tmp_path, monkey
                         scope_kind="telegram_connector",
                         scope_ref="telegram_business",
                         period_key=original.period_key,
-                        reserved_microusd=3_000_000,
+                        reserved_microusd=8_000_000,
                         settled_microusd=None,
                         state="reserved",
                         error_code=None,

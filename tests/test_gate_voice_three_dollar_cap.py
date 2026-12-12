@@ -11,14 +11,19 @@ MIGRATION = (
 
 
 def test_migration_targets_only_owner_gate_voice_scope_and_is_reversible():
-    spec = importlib.util.spec_from_file_location("gate_voice_cap", MIGRATION)
+    _check_scope(MIGRATION, 1000000, 3000000)
+    _check_scope(MIGRATION.with_name("0131_gate_voice_cap.py"), 3000000, 8000000)
+
+
+def _check_scope(path, before, after):
+    spec = importlib.util.spec_from_file_location("gate_voice_cap", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     statements = []
     module.op = SimpleNamespace(get_bind=lambda: SimpleNamespace(
-        execute=lambda statement: statements.append(str(statement))
-    ))
+        execute=lambda statement: statements.append(str(statement)), scalar=lambda _: 0
+    ), create_table=lambda *a: None, drop_table=lambda *a: None)
     module.upgrade()
     module.downgrade()
     assert len(statements) == 2
@@ -31,7 +36,7 @@ def test_migration_targets_only_owner_gate_voice_scope_and_is_reversible():
         assert "state = 'active'" in sql
         assert "valid_until IS NULL" in sql
         assert "billing_budget_reservations" not in sql
-    assert "SET hard_limit_microusd = 3000000" in statements[0]
-    assert "hard_limit_microusd = 1000000" in statements[0]
-    assert "SET hard_limit_microusd = 1000000" in statements[1]
-    assert "hard_limit_microusd = 3000000" in statements[1]
+    assert f"SET hard_limit_microusd = {after}" in statements[0]
+    assert f"hard_limit_microusd = {before}" in statements[0]
+    assert f"SET hard_limit_microusd = {before}" in statements[1]
+    assert f"hard_limit_microusd = {after}" in statements[1]

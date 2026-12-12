@@ -1547,5 +1547,5 @@ GATE_STATUS_OUTPUT_SCHEMA["properties"]["openai_report"] = _object({
     "period_utc": {"type": "string"},
     "pricing": {"type": "string"},
     **{key: {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
-       for key in ("wallet", "calls", "telegram", "watch")},
+       for key in ("wallet", "calls", "telegram", "watch", "daily", "outcomes")},
 })

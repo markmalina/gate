@@ -540,6 +540,7 @@ class Settings(BaseSettings):
         le=120,
         validation_alias="GATE_UNIVERSAL_MAYAK_TIMEOUT_SECONDS",
     )
+    gate_archive_990_grant: str = Field(default="", validation_alias="GATE_ARCHIVE_990_GRANT")
     gate_telegram_voice_archive_enabled: bool = Field(
         default=True,
         validation_alias="GATE_TELEGRAM_VOICE_ARCHIVE_ENABLED",

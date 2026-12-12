@@ -17,6 +17,7 @@ from app.application.telegram_voice_transcription import (
     ProviderTranscript,
     TranscriptionProviderError,
 )
+from app.infrastructure.openai_alarm import exhausted
 from app.infrastructure.openai_project_budget import metered_part
 from app.infrastructure.openai_transcription_wif import (
     API_BASE_URL,
@@ -191,7 +192,7 @@ class OpenAITranscriptionClient:
             _log_provider_error(response, model=self._config.model)
             raise TranscriptionProviderError(
                 _provider_error_code(response),
-                outcome_unknown=response.status_code >= 500,
+                outcome_unknown=response.status_code >= 500, exhausted_credit=exhausted(response),
             )
         if self._config.watch_canary and not response.is_success:
             raise TranscriptionProviderError(

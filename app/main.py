@@ -56,6 +56,7 @@ from app.services.telegram_become_webhook import (
 from app.services.telegram_webhook import reconcile_telegram_webhook_with_retries
 from app.worker.alpha_transcriptions import run_alpha_transcription_worker_loop
 from app.worker.beta_space import run_beta_space_worker_loop
+from app.worker.openai_recovery import run_batch
 from app.worker.reply_sequences import run_reply_sequence_worker_loop
 from app.worker.reply_documents import run_reply_document_cleanup_loop
 from app.worker.dropbox_calls import run_dropbox_call_worker_loop
@@ -198,6 +199,7 @@ def _start_audio_workers(
 async def _stop_workers(tasks: dict[str, asyncio.Task[None]]) -> None:
     # Stop consumers before releasing the shared HTTP client and database.
     for name in (
+        "archive990",
         "beta_space",
         "alpha_transcription",
         "watch_wake",
@@ -269,10 +271,6 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     async with database_runtime_lifespan(settings.database_url) as database_runtime:
         _app.state.database_runtime = database_runtime
         production_budget = getattr(settings, "gate_env", "") == "production"
-        if production_budget:
-            bind_project_budget(
-                ProjectBudget(database_runtime.session_factory, settings.gate_workspace_id)
-            )
         try:
             if getattr(settings, "gate_become_connector_enabled", False):
                 await reconcile_become_connector_binding(
@@ -304,6 +302,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         api_base_url=api_base_url,
                         http_client=http_client,
                     )
+                    if production_budget:
+                        bind_project_budget(ProjectBudget(
+                            database_runtime.session_factory, settings.gate_workspace_id,
+                            _app.state.telegram_client if (
+                                settings.gate_send_enabled and settings.gate_account_ru_send_enabled
+                                and api_base_url == "https://api.telegram.org"
+                            ) else None,
+                        ))
                     if getattr(settings, "gate_beta_connector_enabled", False):
                         _app.state.beta_telegram_client = TelegramClient(
                             credential=settings.telegram_beta_bot_token.get_secret_value(),
@@ -357,6 +363,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         dropbox_call_worker_enabled=dropbox_call_worker_enabled,
                         dropbox_call_wake_event=_app.state.dropbox_call_wake_event,
                     )
+                    if production_budget and getattr(settings, "gate_archive_990_grant", ""):
+                        tasks["archive990"] = asyncio.create_task(
+                            run_batch(settings, database_runtime.session_factory, http_client)
+                        )
                     yield
                 finally:
                     try:

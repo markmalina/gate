@@ -1,6 +1,6 @@
 # Gate transcription model-access policy
 
-Version: `gate-transcription-model-access-v3`
+Version: `gate-transcription-model-access-v4`
 
 Feature: bounded server-side voice and Dropbox phone-call transcription  
 Status: owner-approved implementation and exact-call Production processing policy
@@ -66,9 +66,9 @@ reservation includes a 5,000 micro-USD minimum per provider part for fixed
 request overhead; this is a temporary reservation, not a minimum charge.
 Only provider-reported actual usage is settled, and the monthly ceiling is
 checked before provider I/O even when that minimum applies. The existing
-`telegram_connector / telegram_business` entitlement is the hard USD 3.00
-monthly ceiling (`3,000,000` micro-USD), authorized by Mark for Gate #704 on
-2026-09-24. A reservation is settled from
+`telegram_connector / telegram_business` entitlement is the hard USD 8.00
+monthly ceiling (`8,000,000` micro-USD), authorized for Gate #990 on
+2026-12-12. This replaces the original #704 ceiling in all recovery paths. A reservation is settled from
 provider-reported token usage, released only after a definite rejection, and
 marked unknown after uncertain provider work. Duplicate reservation keys fail
 closed.
@@ -107,7 +107,7 @@ Mark explicitly requested Galaxy Watch /Alpha/Voice → Gate transcription →
 full transcript GitHub issue in private markmalina/mark, and confirmed continued
 implementation at 19:42 MSK on 2026-10-05. This owner-private transport addition
 reuses all v2 provider, model, timeout, part, budget and retention limits above.
-It does not select a new provider/model or expand the USD 3 shared monthly ceiling.
+It does not select a new provider/model or expand the USD 8 shared monthly ceiling.
 
 The isolated feature is default-off (GATE_WATCH_VOICE_ENABLED=false) and requires
 GATE_WATCH_VOICE_DATA_GATE_APPROVED, an exact configured owner workspace and
@@ -138,7 +138,7 @@ No initial personal data/backfill is processed in the repository test stage.
 The owner requested completion of Gate #731/resources #4 and delegated this
 bounded successor. This alternative to a persistent Mark token is default-off
 through `GATE_WATCH_VOICE_MARK_OIDC_ENABLED=false`. It preserves every v2 model,
-endpoint, media, duration, part, timeout, retention and shared USD 3 budget bound.
+endpoint, media, duration, part, timeout, retention and shared USD 8 budget bound.
 
 One authenticated private `markmalina/mark` main workflow provides its automatic
 job token in a request header. Gate verifies exact GitHub OIDC issuer/audience,
@@ -196,7 +196,7 @@ an unverified restoration time.
 The isolated attempt uses only already-pinned `gpt-4o-transcribe`, the same
 endpoint/server credential, one normalized part, one 60-second request, 25 MB
 upload, 100,000-character output and zero automatic retries. A new suffixed
-reservation uses the same hard shared USD3 current-month entitlement and actual
+reservation uses the same hard shared USD8 current-month entitlement and actual
 usage settlement. Unknown work stays quarantined. Readiness is derived solely
 from this attempt: success, typed quota rejection, rate limitation, unknown or
 not established; success is not a global account/budget guarantee.
@@ -244,7 +244,7 @@ committed before I/O. Original bytes, initial audit, recovery1 journal and both
 prior reservations remain intact. Old bindings become a no-op once this claim
 exists; new SHA/run/config changes never replenish either cap.
 
-The fixed `:postpayment1` reservation uses the same shared USD3 entitlement,
+The fixed `:postpayment1` reservation uses the same shared USD8 entitlement,
 isolated `gpt-4o-transcribe`, one normalized part, 25 MB upload, 60 seconds,
 100,000-character output and zero automatic retries. Definite refusal releases
 its reservation; uncertain work remains quarantined and consumes the grant.
@@ -271,7 +271,7 @@ Gate archive, and an explicit server-side admission. It has no GitHub check or
 publication authority. The earlier rules for private Mark delivery continue
 to govern the separate paths that deliver there.
 
-The audio scope, endpoint, approved model, retention, shared USD 3 budget,
+The audio scope, endpoint, approved model, retention, shared USD 8 budget,
 part/timeout bounds and durable at-most-once claim remain those in this
 policy and `model-access.lock`. The initial admission is the first new
 owner-created short test recording after the configured UTC cutoff. It
@@ -302,7 +302,7 @@ retention and data restrictions apply. Roll back by removing the canary grant
 after reviewing its terminal result. Do not reset or
 replay a claimed record or change the credential or provider configuration.
 
-The canary uses the existing monthly hard ceiling of USD 3 and single-part
+The canary uses the existing monthly hard ceiling of USD 8 and single-part
 reservation floor of 5,000 micro-USD. Settle by provider-reported
 `usage.type=duration` with positive finite `seconds` at most 31 (one second of
 provider rounding margin), at USD 0.0045/minute. Round the micro-USD total and
@@ -322,7 +322,7 @@ derived from the public-domain 1908 phonograph recording by Leo Tolstoy.
 The locked SHA-256 in `watch_model_quality_benchmark` is the only input for
 which the source duration limit is 165 seconds and the reported-duration
 limit is 166 seconds. Activate only through the exact owner-approved canary
-grant. The destination, existing shared USD 3 budget, charge rate,
+grant. The destination, existing shared USD 8 budget, charge rate,
 response bounds, one-part, one-call and zero-retry rules are the same as the
 short canary. The OpenAI adapter rejects any additional parts before provider
 I/O. A normally admitted mini run on the same bytes is the comparison base.
@@ -360,3 +360,29 @@ The owner status inventory counts unresolved candidates within the configured
 accounts and intake project, grouped by source and deduplicated within each.
 It reads metadata only. Duration estimates and initial reservations are
 planning inputs. They confer no permission to transmit or replay an archive.
+
+## December reconciliation and bounded incident recovery (#990, v4)
+
+The shared connector cap is USD 8 per month including recoveries. The separate
+project archive bucket remains USD 2 including outstanding holds. Project STOP
+and HARD stay unchanged. Daily UTC totals count settled project parts by
+dispatch date once. The cutover day (2026-12-12 UTC) is partial. Reconcile
+complete days against the matching project in the provider's Spend dashboard.
+No organization admin credential is installed in Gate.
+
+A typed credit_balance_exhausted 429 permits one fixed private bot alert to
+the verified owner chat of the active RU installation. The durable claim
+precedes sending. A later successful project settlement rearms this alarm.
+Neither rate limits nor a project spending cap trigger this notification.
+
+The incident runner is off by default. Only a separate owner-approved server
+grant for the December 12 snapshot may select the 4 Watch notes alone or the
+entire measured 127-item set (217 planned parts). Reject changed counts,
+duration totals, duplicate digests, unknown outcomes and later records. Verify
+the stored bytes, scope and missing transcript again before processing.
+Only mini using the existing certificate identity is eligible. Claim each
+item durably before dispatch. Stop on failure or uncertainty, with no retry,
+publication, outbox restart or automatic renewal. The batch cannot start after
+December 14 UTC. Use the private aggregate outcomes to check progress. Retain
+the claim history on rollback. Reverting code alone does not lower a migrated
+entitlement; restore the prior ceiling separately if a rollback is required.

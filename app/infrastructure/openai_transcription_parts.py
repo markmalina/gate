@@ -14,6 +14,7 @@ from app.application.telegram_voice_transcription import (
     ProviderTranscript,
     TranscriptionProviderError,
 )
+from app.infrastructure.openai_alarm import exhausted
 from app.infrastructure.openai_project_budget import metered_part
 from app.infrastructure.openai_transcription import _quota_unavailable
 from app.infrastructure.openai_transcription_wif import transcription_workload_identity
@@ -104,7 +105,7 @@ class OpenAITranscriptionPartClient:
             _log_error(response, model=self._config.model)
             raise TranscriptionProviderError(
                 _error_code(response),
-                outcome_unknown=response.status_code >= 500,
+                outcome_unknown=response.status_code >= 500, exhausted_credit=exhausted(response),
             )
         try:
             payload: Any = response.json()
