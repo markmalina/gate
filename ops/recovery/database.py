@@ -1,0 +1,346 @@
+"""Read-only exported snapshot. Restore only into a new loopback-only cluster."""
+
+import hashlib
+import os
+import secrets
+import socket
+import subprocess as sp
+from contextlib import contextmanager
+
+import psycopg
+from psycopg import sql
+from storage import require
+
+BINDING = "personal_command_bindings"
+STATE = {
+    "main": {
+        "phone_call_recordings": "transcription_status",
+        "watch_voice_notes": "delivery_state",
+        "telegram_voice_archives": "transcription_status",
+        "billing_budget_reservations": "state",
+        "telegram_outbox_events": "status",
+        "send_attempts": "status",
+    },
+    "ru": {"personal_command_attempts": "state", "personal_command_operations": "state"},
+}
+AUDIO = {
+    "phone_call_recordings": "transcript_text",
+    "watch_voice_notes": "transcript",
+    "telegram_voice_archives": "transcript_text",
+}
+BASE = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ}
+BASE.update(LC_ALL="C", PGTZ="UTC", PGCONNECT_TIMEOUT="10")
+OPT = "-c default_transaction_read_only=on -c lock_timeout=3s"
+HIDE = dict(stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+
+
+def role_config(dsn):
+    fields = psycopg.conninfo.conninfo_to_dict(dsn.replace("postgresql+asyncpg:", "postgresql:"))
+    allowed = {"host", "port", "dbname", "user", "password", "sslmode", "sslrootcert"}
+    require(fields.keys() <= allowed, "unexpected DSN options")
+    require(all(fields.get(k) for k in ("user", "host", "dbname")), "missing connection")
+    return fields
+
+
+def evidence(conn, scope):
+    # No server sort of the payload. Reduce each bytea to its actual digest first.
+    conn.execute("SET LOCAL search_path = pg_catalog, public")
+    conn.execute("SET LOCAL TIME ZONE 'UTC'")
+    conn.execute("SET LOCAL datestyle = 'ISO, YMD'")
+    tables = conn.execute("""
+        SELECT n.nspname,c.relname,c.relkind FROM pg_class c
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE c.relkind IN ('r','p','f','m') AND n.nspname !~ '^pg_'
+          AND n.nspname <> 'information_schema' ORDER BY 1,2
+    """).fetchall()
+    require(
+        all(ns == "public" and kind == "r" for ns, _, kind in tables), "unsupported table layout"
+    )
+    names = {name for _, name, _ in tables}
+    require(STATE[scope].keys() <= names, "source mismatch")
+    require(
+        scope == "main" or (BINDING in names and "watch_voice_notes" not in names),
+        "session boundary",
+    )
+    result = {"tables": {}, "states": {}, "audio": {}, "coverage": {}}
+    result["extensions"] = [
+        list(r) for r in conn.execute("SELECT extname, extversion FROM pg_extension ORDER BY 1")
+    ]
+    # CHECK expressions can change equivalent cast syntax on dump/reparse.
+    # Require validated named checks, exact FK/PK/unique definitions, and valid indexes.
+    result["constraints"] = sorted(
+        [
+            list(r)
+            for r in conn.execute("""
+        SELECT conrelid::regclass::text,conname,
+            CASE WHEN contype='c' THEN 'CHECK' ELSE pg_get_constraintdef(oid) END,convalidated
+        FROM pg_constraint WHERE connamespace='public'::regnamespace ORDER BY 1,2,3
+    """)
+        ]
+    )
+    result["indexes"] = sorted(
+        [
+            list(r)
+            for r in conn.execute("""
+        SELECT c.relname,i.indisunique,i.indisvalid,i.indisready
+        FROM pg_index i JOIN pg_class c ON i.indexrelid=c.oid
+        WHERE c.relnamespace='public'::regnamespace
+    """)
+        ]
+    )
+    require(all(row[-1] and row[-2] for row in result["indexes"]), "index")
+    require(all(row[-1] for row in result["constraints"]), "unvalidated constraint")
+    if scope == "main":
+        result["migration"] = [
+            r[0] for r in conn.execute("SELECT version_num FROM public.alembic_version ORDER BY 1")
+        ]
+        require(result["migration"], "no migration")
+    for name in sorted(names):
+        table = sql.Identifier("public", name)
+        cols = conn.execute(
+            """SELECT attname,format_type(atttypid,atttypmod),attnotnull
+            FROM pg_attribute WHERE attrelid=%s::regclass AND attnum>0 AND NOT attisdropped
+            ORDER BY attnum""",
+            (table.as_string(conn),),
+        ).fetchall()
+        expressions = []
+        for col, typ, _ in cols:
+            if name == BINDING and col in (
+                "ciphertext",
+                "custody_state",
+                "lease_owner",
+                "lease_generation",
+                "lease_expires_at",
+                "health_state",
+                "last_verified_at",
+                "last_verified_generation",
+            ):
+                continue
+            field = sql.Identifier(col)
+            expressions.append(sql.SQL("sha256({})").format(field) if typ == "bytea" else field)
+        query = sql.SQL("SELECT sha256(convert_to(row_to_json(ROW({}))::text,'UTF8')) FROM {}")
+        with conn.cursor(name="gate_digests") as cur:
+            cur.execute(query.format(sql.SQL(",").join(expressions), table))
+            hashes = sorted(row[0] for row in cur)
+        result["tables"][name] = dict(
+            rows=len(hashes),
+            columns=[list(c) for c in cols],
+            sha256=hashlib.sha256(b"".join(hashes)).hexdigest(),
+        )
+        if name in STATE[scope]:
+            query = sql.SQL("SELECT {}::text,count(*) FROM {} GROUP BY 1 ORDER BY 1")
+            result["states"][name] = sorted(
+                [
+                    list(r)
+                    for r in conn.execute(query.format(sql.Identifier(STATE[scope][name]), table))
+                ],
+                key=lambda row: (row[0] is None, row[0]),
+            )
+        if name in AUDIO:
+            query = sql.SQL("""SELECT count(*) FILTER(WHERE length({})>0),
+                 count(*) FILTER(WHERE data IS NULL),
+                 count(*) FILTER(WHERE data IS NOT NULL AND
+                  (octet_length(data) IS DISTINCT FROM size_bytes OR
+                   encode(sha256(data),'hex') IS DISTINCT FROM sha256)) FROM {}""")
+            counts = conn.execute(query.format(sql.Identifier(AUDIO[name]), table)).fetchone()
+            require(not counts[2], "audio hash mismatch")
+            result["audio"][name] = list(counts)
+            # Private membership evidence for #989. A changed row needs a fresh snapshot.
+            result["coverage"][name] = [h.hex() for h in hashes]
+    return result
+
+
+@contextmanager
+def snapshot(scope, dsn):
+    fields = role_config(dsn)
+    require(
+        fields["host"] in ("127.0.0.1", "localhost")
+        or fields["host"].endswith(".railway.internal")
+        or fields.get("sslmode") == "verify-full",
+        "unsafe remote database",
+    )
+    with psycopg.connect(**fields, options=OPT, connect_timeout=10) as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        snap, cut = conn.execute("SELECT pg_export_snapshot(), transaction_timestamp()").fetchone()
+        major = conn.info.server_version // 10000
+        version = sp.check_output(["pg_dump", "--version"], env=BASE).decode().split()[2]
+        require(int(version.split(".")[0]) == major, "client major")
+        require(conn.execute("SELECT pg_try_advisory_lock(988, 1)").fetchone()[0], "busy")
+        meta = dict(
+            scope=scope,
+            cut=cut.isoformat(),
+            major=major,
+            database_bytes=conn.execute("SELECT pg_database_size(current_database())").fetchone()[
+                0
+            ],
+            version=conn.info.server_version,
+            proof=evidence(conn, scope),
+        )
+        meta["owners"] = [
+            r[0]
+            for r in conn.execute("""
+            SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname='public' ORDER BY 1""")
+        ]
+        args = [
+            "pg_dump",
+            "-Fc",
+            "-Z1",
+            "--no-password",
+            "--no-acl",
+            "--no-publications",
+            "--no-subscriptions",
+            "--lock-wait-timeout=3s",
+            "--snapshot",
+            snap,
+        ]
+        if BINDING in meta["proof"]["tables"]:
+            args.append("--exclude-table-data=public." + BINDING)
+            meta["bindings"] = [
+                row[0]
+                for row in conn.execute("""
+                SELECT row_to_json(b)::text FROM (SELECT id,workspace,account_id,owner_subject,
+                 session_generation,revision,key_version FROM public.personal_command_bindings) b
+            """)
+            ]
+        env = dict(BASE, PGOPTIONS=OPT)
+        env.update(
+            {("PGDATABASE" if k == "dbname" else "PG" + k.upper()): v for k, v in fields.items()}
+        )
+        with sp.Popen(args, stdout=sp.PIPE, stderr=sp.DEVNULL, env=env) as proc:
+            try:
+                yield meta, proc.stdout
+                require(proc.wait(timeout=20) == 0, "pg_dump")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
+@contextmanager
+def fresh_cluster(root, access=None):
+    # Never accept a destination URL. Local SCRAM, one-use roles, no public listeners.
+    root.mkdir(mode=0o700, exist_ok=False)
+    data = root / "pg"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    pw = root / "bootstrap"
+    pw.write_text(secrets.token_hex(32))
+    env = dict(
+        BASE,
+        PGHOST="127.0.0.1",
+        PGPORT=str(port),
+        PGDATABASE="postgres",
+        PGUSER="bootstrap",
+        PGPASSWORD=pw.read_text(),
+        PGSSLMODE="disable",
+    )
+    try:
+        sp.run(
+            [
+                "initdb",
+                "-D",
+                data,
+                "-U",
+                "bootstrap",
+                "--auth-local=reject",
+                "--auth-host=scram-sha-256",
+                "--pwfile",
+                pw,
+                "--no-locale",
+                "-E",
+                "UTF8",
+            ],
+            check=True,
+            env=BASE,
+            **HIDE,
+        )
+    finally:
+        pw.unlink()
+    with (data / "postgresql.conf").open("a") as out:
+        out.write(
+            f"\nlisten_addresses='127.0.0.1'\nport={port}\nunix_socket_directories=''\n"
+            "max_logical_replication_workers=0\nlog_min_error_statement=panic\n"
+        )
+    ctl = ["pg_ctl", "-D", data, "-w"]
+    sp.run([*ctl, "start", "-l", root / "private.log"], env=env, check=True, **HIDE)
+    try:
+        with psycopg.connect(
+            host=env["PGHOST"],
+            port=port,
+            password=env["PGPASSWORD"],
+            user="bootstrap",
+            dbname="postgres",
+            autocommit=True,
+            sslmode="disable",
+        ) as db:
+            password = secrets.token_hex(32)
+            db.execute(
+                sql.SQL(
+                    "CREATE ROLE recovery LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}"
+                ).format(sql.Literal(password))
+            )
+            db.execute("CREATE DATABASE recovered OWNER recovery TEMPLATE template0")
+        if access is not None:
+            require(access.parent.stat().st_mode & 0o077 == 0, "private access directory")
+            with os.fdopen(
+                os.open(access, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
+            ) as file:
+                file.write(f"127.0.0.1:{port}:recovered:bootstrap:{env['PGPASSWORD']}\n")
+        yield dict(env, PGUSER="recovery", PGDATABASE="recovered", PGPASSWORD=password)
+    finally:
+        sp.run([*ctl, "stop", "-m", "fast"], env=env, check=True, **HIDE)
+
+
+def inspect_target(env):
+    return psycopg.connect(
+        host=env["PGHOST"],
+        port=env["PGPORT"],
+        password=env["PGPASSWORD"],
+        user="recovery",
+        dbname="recovered",
+        sslmode="disable",
+    )
+
+
+def restore(dump, meta, root, access=None):
+    with fresh_cluster(root, access) as env:
+        with inspect_target(env) as db:
+            require(db.info.server_version // 10000 == meta["major"], "server major")
+        args = [
+            "pg_restore",
+            "--no-password",
+            "--exit-on-error",
+            "--no-owner",
+            "--no-acl",
+            "--no-subscriptions",
+            "--no-publications",
+            "--dbname=recovered",
+        ]
+        if "bindings" in meta:
+            sp.run([*args, "--section=pre-data"], env=env, stdin=dump, check=True, **HIDE)
+            with inspect_target(env) as db:
+                for binding in meta["bindings"]:
+                    db.execute(
+                        """
+                        INSERT INTO public.personal_command_bindings
+                        (id,workspace,account_id,owner_subject,session_generation,revision,
+                         key_version,ciphertext,custody_state,lease_generation,health_state)
+                        SELECT id,workspace,account_id,owner_subject,session_generation,revision,
+                         key_version,''::bytea,'revoked',0,'disconnected'
+                        FROM json_populate_record(NULL::public.personal_command_bindings,%s)
+                    """,
+                        (binding,),
+                    )
+            dump.seek(0)
+            args += ["--section=data", "--section=post-data"]
+        sp.run(args, env=env, stdin=dump, check=True, **HIDE)
+        with inspect_target(env) as db:
+            if "bindings" in meta:
+                require(
+                    not db.execute("""SELECT count(*) FROM personal_command_bindings
+                    WHERE ciphertext <> ''::bytea OR custody_state <> 'revoked'
+                       OR lease_owner IS NOT NULL
+                       OR health_state <> 'disconnected'""").fetchone()[0],
+                    "session restored",
+                )
+            require(evidence(db, meta["scope"]) == meta["proof"], "different restoration")

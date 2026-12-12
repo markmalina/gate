@@ -1,0 +1,8 @@
+# Separate job in gate-backend only. Never apply this to Gate or Postgres.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "ops/recovery/Dockerfile"
+
+[deploy]
+cronSchedule = "15 0 * * *"
+restartPolicyType = "NEVER"

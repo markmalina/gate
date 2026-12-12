@@ -1,0 +1,9 @@
+# Separate job in the RU project only. Build with PG_MAJOR=17.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "ops/recovery/Dockerfile"
+
+[deploy]
+startCommand = "env -u PGDATA /opt/recovery/bin/python /job/run.py backup ru"
+cronSchedule = "45 1 * * *"
+restartPolicyType = "NEVER"
