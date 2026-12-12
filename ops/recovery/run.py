@@ -57,7 +57,14 @@ def recover(store, pin, identity, target, scratch, access=None):
         store.read(key + ".dump.age", meta["dump"], encrypted)
         pyrage.decrypt_io(encrypted, dump, [identity])
         dump.seek(0)
-        restore(dump, meta, target, access)
+        refs = restore(dump, meta, target, access)
+    # No Dropbox access from the restored database. It is already stopped.
+    for account, workspace, file_id, revision, size, digest in sorted(set(refs)):
+        require(
+            store.workspace and workspace == store.workspace and account == store.account,
+            "original scope",
+        )
+        store.verify_original(file_id, revision, size, digest)
     proof = meta["proof"]
     return dict(
         **pin,
@@ -71,6 +78,7 @@ def recover(store, pin, identity, target, scratch, access=None):
             (datetime.now(UTC) - datetime.fromisoformat(meta["cut"])).total_seconds(), 3
         ),
         external_only=sum(v[1] for v in proof["audio"].values()),
+        checked_originals=len(set(refs)),
         mode="database_only_offline",
         verified_at=datetime.now(UTC).isoformat(),
     )
@@ -97,7 +105,6 @@ def backup(store, scope, dsn, owner, scratch):
     print(json.dumps({"pending": pin}), flush=True)
     with tempfile.TemporaryDirectory(dir=scratch) as root:
         report = recover(store, pin, verifier, Path(root) / "isolated", scratch)
-    require(not report["external_only"], "external originals need separate validation")
     report["total_seconds"] = round(time.monotonic() - start, 3)
     receipt = seal(store, key + ".verified.age", report, recipients)
     require(report == read_small(store, key + ".verified.age", receipt, verifier), "receipt")

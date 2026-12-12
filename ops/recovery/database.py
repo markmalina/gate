@@ -89,7 +89,13 @@ def evidence(conn, scope):
         ]
     )
     require(all(row[-1] and row[-2] for row in result["indexes"]), "index")
-    require(all(row[-1] for row in result["constraints"]), "unvalidated constraint")
+    # Migration 0130 deliberately installs these checks NOT VALID to avoid a
+    # production scan. Validate on the isolated restore only, inside a rollback.
+    for table, name, kind, validated in result["constraints"]:
+        require(
+            validated or (table in AUDIO and kind == "CHECK" and name == f"ck_{table}_original"),
+            "unvalidated constraint",
+        )
     if scope == "main":
         result["migration"] = [
             r[0] for r in conn.execute("SELECT version_num FROM public.alembic_version ORDER BY 1")
@@ -302,6 +308,60 @@ def inspect_target(env):
     )
 
 
+def external_refs(db, proof):
+    refs = []
+    for table, (_, missing, _) in proof["audio"].items():
+        if not missing:
+            continue
+        extra = {
+            "phone_call_recordings": (
+                "source_file_id,source_revision,source_account_id,workspace_key"
+            ),
+            "watch_voice_notes": "file_id,revision,account_id,workspace_key",
+            "telegram_voice_archives": "NULL,NULL,NULL,NULL",
+        }[table]
+        query = sql.SQL(
+            "SELECT id::text, original_receipt, size_bytes, sha256,"
+            " length(trim({}))>0, {} FROM {} WHERE data IS NULL"
+        )
+        rows = db.execute(
+            query.format(
+                sql.Identifier(AUDIO[table]), sql.SQL(extra), sql.Identifier("public", table)
+            )
+        ).fetchall()
+        require(len(rows) == missing, "missing references")
+        for row, receipt, size, digest, text_ok, fid, rev, acct, ws in rows:
+            require(
+                text_ok
+                and isinstance(receipt, dict)
+                and receipt["row"] == row
+                and receipt["sha256"] == digest,
+                "invalid receipt",
+            )
+            if table != "telegram_voice_archives":
+                require(
+                    (fid, rev, acct, ws)
+                    == (
+                        receipt["file_id"],
+                        receipt["revision"],
+                        receipt["account"],
+                        receipt["workspace"],
+                    ),
+                    "wrong audio source",
+                )
+            refs.append(
+                (
+                    receipt["account"],
+                    receipt["workspace"],
+                    receipt["file_id"],
+                    receipt["revision"],
+                    size,
+                    digest,
+                )
+            )
+    return refs
+
+
 def restore(dump, meta, root, access=None):
     with fresh_cluster(root, access) as env:
         with inspect_target(env) as db:
@@ -344,3 +404,13 @@ def restore(dump, meta, root, access=None):
                     "session restored",
                 )
             require(evidence(db, meta["scope"]) == meta["proof"], "different restoration")
+            refs = external_refs(db, meta["proof"])
+            for table, name, _, valid in meta["proof"]["constraints"]:
+                if not valid:
+                    db.execute(
+                        sql.SQL("ALTER TABLE {} VALIDATE CONSTRAINT {}").format(
+                            sql.Identifier("public", table), sql.Identifier(name)
+                        )
+                    )
+            db.rollback()
+            return refs

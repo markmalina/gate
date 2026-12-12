@@ -84,7 +84,9 @@ class Dropbox:
             grant = json.load(reply)
         self.auth = "Bearer " + grant["access_token"]
         account = self.rpc("users/get_current_account", None)
-        require(account["account_id"] == os.environ["DBX_ACCOUNT"], "Dropbox account")
+        self.account = os.environ["DBX_ACCOUNT"]
+        self.workspace = os.environ.get("SOURCE_WORKSPACE")
+        require(account["account_id"] == self.account, "Dropbox account")
         meta = self.rpc("files/get_metadata", {"path": self.root})
         require(
             meta[".tag"] == "folder"
@@ -145,6 +147,32 @@ class Dropbox:
             )
             verify_stream(reply, meta, output)
 
+    def verify_original(self, file_id, revision, size, sha):
+        # Read current bytes by immutable ID. A changed revision is a broken Gate link,
+        # even if an old revision remains downloadable. No uploads or shared links.
+        require(
+            isinstance(file_id, str)
+            and file_id.startswith("id:")
+            and len(file_id) > 3
+            and isinstance(revision, str)
+            and revision
+            and 0 < size <= 100 * 1024**2
+            and re.fullmatch("[a-f0-9]{64}", sha),
+            "invalid reference",
+        )
+        with self.request("download", {"path": file_id}) as reply:
+            meta = json.loads(reply.headers["Dropbox-API-Result"])
+            require(
+                meta["id"] == file_id
+                and meta["rev"] == revision
+                and meta["size"] == size
+                and meta.get("is_downloadable") is not False
+                and not meta.get("sharing_info")
+                and meta.get(".tag", "file") == "file",
+                "original metadata",
+            )
+            verify_stream(reply, dict(size=size, sha256=sha), None)
+
     def inventory(self):
         items = {}
         page = self.rpc("files/list_folder", dict(path=self.root, recursive=False))
@@ -165,9 +193,11 @@ def verify_stream(reader, meta, output):
         size += len(data)
         require(size <= meta["size"], "oversize")
         digest.update(data)
-        output.write(data)
+        if output is not None:
+            output.write(data)
     require(size == meta["size"] and meta["sha256"] == digest.hexdigest(), "bad download")
-    output.seek(0)
+    if output is not None:
+        output.seek(0)
 
 
 def rotation_plan(inventory, now):
@@ -177,19 +207,18 @@ def rotation_plan(inventory, now):
         for k, entries in inventory.items()
         if set(entries) == {"dump", "manifest", "verified"}
     }
-    days, weeks, months, keep = set(), set(), set(), set()
+    weeks, months, keep = set(), set(), set()
     for k in sorted(complete, reverse=True):
         dt = complete[k]
         require(dt <= now, "future object")
         for slots, slot, count in (
-            (days, dt.date(), 7),
             (weeks, dt.isocalendar()[:2], 4),
             (months, (dt.year, dt.month), 3),
         ):
             if len(slots) < count and slot not in slots:
                 slots.add(slot)
                 keep.add(k)
-    return sorted(k for k in complete if k not in keep and now - complete[k] > timedelta(days=7))
+    return sorted(k for k in complete if k not in keep and now - complete[k] > timedelta(weeks=4))
 
 
 def freshness(inventory, now):
@@ -199,5 +228,5 @@ def freshness(inventory, now):
         for k, entries in inventory.items()
         if set(entries) == {"dump", "manifest", "verified"}
     ]
-    require(stamps and timedelta(0) <= now - max(stamps) <= timedelta(hours=26), "stale")
+    require(stamps and timedelta(0) <= now - max(stamps) <= timedelta(days=7, hours=2), "stale")
     return int((now - max(stamps)).total_seconds())

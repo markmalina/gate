@@ -2,9 +2,11 @@
 
 import hashlib
 import io
+import json
 import os
 import subprocess
 import tempfile
+import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import TestCase, main, skipUnless
@@ -12,10 +14,18 @@ from unittest import TestCase, main, skipUnless
 import pyrage
 from database import AUDIO, BASE, STATE, fresh_cluster, inspect_target, snapshot
 from run import backup, read_small, recover
-from storage import BLOCK, CHUNK, Upload, freshness, rotation_plan, verify_stream
+from storage import BLOCK, CHUNK, Dropbox, Upload, freshness, rotation_plan, verify_stream
 
 
 class Memory:
+    workspace = "test-workspace"
+    account = "test-account"
+    body = b"synthetic-original"
+
+    def verify_original(self, file_id, revision, size, digest):
+        assert file_id == "id:original" and revision == "test-revision"
+        assert len(self.body) == size and hashlib.sha256(self.body).hexdigest() == digest
+
     def __init__(self):
         self.items = {}
         self.parts = 0
@@ -96,7 +106,37 @@ class Drill(TestCase):
                     check=True,
                     capture_output=True,
                 )
+                with inspect_target(env) as db:
+                    external = db.execute("""SELECT EXISTS (SELECT FROM information_schema.columns
+                        WHERE table_name='watch_voice_notes'
+                        AND column_name='original_receipt')""").fetchone()[0]
+                    if external:
+                        sha = hashlib.sha256(store.body).hexdigest()
+                        receipt = dict(
+                            row="1",
+                            account=store.account,
+                            workspace=store.workspace,
+                            sha256=sha,
+                            file_id="id:original",
+                            revision="test-revision",
+                        )
+                        db.execute(
+                            """INSERT INTO watch_voice_notes
+                        (id,workspace_key,account_id,file_id,revision,source_path,filename,
+                         media_type,size_bytes,sha256,data,dropbox_modified_at,received_at,
+                         transcription_state,transcript,delivery_state,next_part,original_receipt)
+                        VALUES ('1',%s,%s,'id:original','test-revision','test','test','audio/mpeg',
+                        %s,%s,NULL,now(),now(),'transcribed','Тест','delivered',1,%s::jsonb)""",
+                            (
+                                store.workspace,
+                                store.account,
+                                len(store.body),
+                                sha,
+                                json.dumps(receipt),
+                            ),
+                        )
                 report = backup(store, "main", dsn, owner.to_public(), root)
+                self.assertEqual(report["checked_originals"], int(external))
             pin = {k: report[k] for k in ("key", "manifest", "scope")}
             access = root / "restore.pgpass"
             again = recover(store, pin, owner, root / "owner", root, access)
@@ -213,6 +253,35 @@ class Drill(TestCase):
         with self.assertRaisesRegex(ValueError, "size cap"):
             Upload(store, "too-big", 4).write(b"oversized")
 
+    def test_original(self):
+        class Response(io.BytesIO):
+            def __init__(self, body, rev):
+                super().__init__(body)
+                self.headers = {
+                    "Dropbox-API-Result": json.dumps({"id": "id:abc", "rev": rev, "size": 4})
+                }
+
+        class Fake:
+            def __init__(self, data, revision):
+                self.reply = Response(data, revision)
+
+            def request(self, method, args):
+                assert method == "download" and args == {"path": "id:abc"}
+                return self.reply
+
+        digest = hashlib.sha256(b"test").hexdigest()
+        data, revision = b"test", "a"
+        Dropbox.verify_original(Fake(data, revision), "id:abc", "a", 4, digest)
+        for data, revision in ((b"test", "b"), (b"fail", "a"), (b"x", "a"), (b"12345", "a")):
+            with self.assertRaises(ValueError):
+                Dropbox.verify_original(Fake(data, revision), "id:abc", "a", 4, digest)
+
+    def test_sunday(self):
+        for name, scheduled in (("railway.toml", "15 0 * * 0"), ("railway-ru.toml", "45 1 * * 0")):
+            job = tomllib.loads(Path(__file__).with_name(name).read_text())["deploy"]
+            self.assertEqual(job["cronSchedule"], scheduled)
+            self.assertEqual(job["restartPolicyType"], "NEVER")
+
     def test_rotation(self):
         now = datetime.now(UTC)
         ids = [(now - timedelta(days=i)).strftime("%Y%m%dT%H%M%SZ-") + "0" * 32 for i in range(100)]
@@ -222,6 +291,11 @@ class Drill(TestCase):
         for missing in ({}, {ids[-1]: inventory[ids[-1]]}, {ids[-2]: inventory[ids[-2]]}):
             with self.assertRaisesRegex(ValueError, "stale"):
                 freshness(missing, now)
+        self.assertGreater(freshness({ids[7]: inventory[ids[7]]}, now), 600000)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            freshness({ids[8]: inventory[ids[8]]}, now)
+        weekly = {key: inventory[key] for key in ids[::7]}
+        self.assertFalse(set(ids[:28:7]) & set(rotation_plan(weekly, now)))
         plan = rotation_plan(inventory, now)
         self.assertTrue(plan)
         self.assertFalse(set(ids[:7] + ids[-1:]) & set(plan))

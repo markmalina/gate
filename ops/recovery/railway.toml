@@ -4,5 +4,5 @@ builder = "DOCKERFILE"
 dockerfilePath = "ops/recovery/Dockerfile"
 
 [deploy]
-cronSchedule = "15 0 * * *"
+cronSchedule = "15 0 * * 0"
 restartPolicyType = "NEVER"
