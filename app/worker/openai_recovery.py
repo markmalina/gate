@@ -54,7 +54,12 @@ _SOURCES: dict[str, Any] = {
     "calls": PhoneCallRecording,
 }
 _EXPECTED = {"calls": (96, 18711, 167), "telegram": (27, 2301, 32), "watch": (4, 3126, 18)}
-GRANTS = {"dec12-watch-4": ("watch",), "dec12-all-127": tuple(_SOURCES)}
+_REMAINING = "dec12-remaining-123"
+GRANTS = {
+    "dec12-watch-4": ("watch",),
+    "dec12-all-127": tuple(_SOURCES),
+    _REMAINING: ("telegram", "calls"),
+}
 _RUN = "archive990"
 _FACTORY = async_sessionmaker[AsyncSession]
 
@@ -119,6 +124,43 @@ async def inventory(session: AsyncSession, account: str, grant: str) -> list[Ite
             seen.add(item.digest)
             batch.append(item)
     return batch
+
+
+async def _start_remaining(session: AsyncSession, wid: Any, account: str) -> bool:
+    # Continue the original receipt exactly once, never reset or delete a claim.
+    batch = await session.get(OpenAIAction, (wid, _RUN), with_for_update=True)
+    if batch is None or batch.state != "claimed":
+        return False
+    actions = (
+        await session.execute(
+            select(OpenAIAction.action, OpenAIAction.state).where(
+                OpenAIAction.workspace_id == wid, OpenAIAction.action.startswith(_RUN + ":")
+            )
+        )
+    ).all()
+    if len(actions) != 4 or any(state != "transcribed" for _, state in actions):
+        return False
+    digests = {key.removeprefix(_RUN + ":") for key, _ in actions}
+    t = WatchVoiceNote
+    rows = (
+        await session.execute(
+            select(t.sha256, t.duration_seconds).where(
+                *_scope("watch", account),
+                t.received_at <= _CUT,
+                t.sha256.in_(digests),
+                t.transcription_state == "transcribed",
+                t.transcript.is_not(None),
+                t.duration_seconds.between(1, 3600),
+            )
+        )
+    ).all()
+    if {digest for digest, _ in rows} != digests:
+        return False
+    signature = len(rows), sum(n for _, n in rows), sum((n + 179) // 180 for _, n in rows)
+    if signature != _EXPECTED["watch"]:
+        return False
+    batch.state = "continuing"
+    return True
 
 
 class Original:
@@ -215,7 +257,9 @@ async def _one(
             row.transcription_state = "processing"
             row.attempted_at = now
         else:
-            row.transcription_status = "processing"
+            # 0041 excludes "processing". The journal owns the in-flight claim.
+            # Do not expose a stale processing state to the ordinary call worker.
+            row.transcription_reason_code = "archive990_claimed"
         row.recognition_started_at = now
         audio = DownloadedVoice(
             row.data, "audio" + PurePosixPath(row.filename).suffix, row.media_type, item.seconds
@@ -281,14 +325,19 @@ def _store(row: Any, result: TelegramVoiceTranscriptionResult) -> None:
         row.transcription_state = result.outcome.value
         row.transcript, row.model, row.last_error = text, _MODEL, error
     else:
-        if row.transcription_status != "processing" or row.transcript_text is not None:
+        if (
+            row.transcription_status != "rejected"
+            or row.transcription_reason_code != "archive990_claimed"
+            or row.transcript_text is not None
+        ):
             raise ValueError("archive_audio_changed")
         row.transcription_status = result.outcome.value
         row.transcript_text, row.transcription_model = text, _MODEL
-        row.transcription_language, row.transcription_reason_code = "ru", error
+        row.transcript_language, row.transcription_reason_code = "ru", result.reason_code
         if text:
             row.summary_status, row.summary_model = "summarized", AUDIO_SUMMARY_MODEL
             row.summary_text, row.summarized_at = build_audio_summary(text), now
+            row.summary_reason_code = "audio_summary_generated"
         elif error == "telegram_voice_no_speech":
             store_no_speech_summary(row)
     row.transcribed_at = now
@@ -320,7 +369,12 @@ async def run_batch(settings: Settings, sessions: _FACTORY, http: httpx.AsyncCli
                     Workspace.key == "mark-personal", Workspace.is_active.is_(True)
                 )
             )
-            if wid is None or not await claim(s, wid, _RUN):
+            if wid is None:
+                return
+            if grant == _REMAINING:
+                if not await _start_remaining(s, wid, settings.dropbox_call_account_id):
+                    return
+            elif not await claim(s, wid, _RUN):
                 return
             items = await inventory(s, settings.dropbox_call_account_id, grant)
         state = "complete"
@@ -334,5 +388,5 @@ async def run_batch(settings: Settings, sessions: _FACTORY, http: httpx.AsyncCli
             receipt = await s.get(OpenAIAction, (wid, _RUN))
             if receipt:
                 receipt.state = state
-    except Exception:
-        _LOG.error("archive990_stopped_without_retry")
+    except Exception as exc:
+        _LOG.error("archive990_stopped_without_retry class=%s", type(exc).__name__)
