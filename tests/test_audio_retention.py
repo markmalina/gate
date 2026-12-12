@@ -879,8 +879,20 @@ async def test_metered_initial_real_pg_rollback_and_readback(factory, monkeypatc
         assert r.data is None and r.original_receipt["initial_without_backup"] == "989"
         return row.data
 
+    async def limited(needed):
+        return (await sample(needed)).model_copy(update={"free_bytes": wal.DISK_MIN})
+
+    async def expired(needed):
+        return (await limited(needed)).model_copy(
+            update={"measured_at": datetime.now(UTC) - timedelta(seconds=21)}
+        )
+
     with pytest.raises(ValidationError):
-        wal.VolumeSample(free_bytes=144 * wal.MIB - 1, measured_at=NOW, lsn="0/0")
+        wal.VolumeSample(free_bytes=wal.DISK_MIN - 1, measured_at=NOW, lsn="0/0")
+    with pytest.raises(UnsafeOriginal, match="reserve_unconfirmed"):
+        wal.extra_wal(wal.DISK_MIN - 1)
+    assert wal.extra_wal(144 * wal.MIB - 1) == 8 * wal.MIB
+    assert wal.extra_wal(144 * wal.MIB) == 0
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         store = Originals(http, "test")
         item = await prepare(factory, SETTINGS, store, covered)
@@ -902,6 +914,21 @@ async def test_metered_initial_real_pg_rollback_and_readback(factory, monkeypatc
                 await standard.guard(s)
         with pytest.raises(UnsafeOriginal, match="reserve_unconfirmed"):
             await run(stale)
+        with pytest.raises(UnsafeOriginal, match="reserve_unconfirmed"):
+            await run(expired)
+        guarded = wal._MeteredPermit(
+            batch=batch, **(await limited(wal.required_wal(item.size))).model_dump()
+        )
+        async with factory() as s:
+            await s.execute(text("SELECT count(*) FROM pg_stat_activity"))
+            async with factory.begin() as writer:
+                await writer.execute(text("SELECT pg_current_xact_id()"))
+                with pytest.raises(UnsafeOriginal, match="reserve_unconfirmed"):
+                    await guarded.after_write(s)
+        async with factory.begin() as writer:
+            await writer.execute(text("SELECT pg_current_xact_id()"))
+            with pytest.raises(UnsafeOriginal, match="reserve_unconfirmed"):
+                await run(limited)
 
         # A newly created CI cluster may only have one segment. Control available
         # capacity while retaining real LSN, SQL, database locks and flushes.
@@ -913,7 +940,16 @@ async def test_metered_initial_real_pg_rollback_and_readback(factory, monkeypatc
             async with factory() as s:
                 current = await s.get(PhoneCallRecording, row.id)
                 assert current.data == row.data and current.original_receipt is None
-        monkeypatch.setattr(wal, "contiguous_bytes", lambda *args: 64 * wal.MIB)
+        start = wal.required_wal(item.size) + 8 * wal.MIB
+        tail = wal.TAIL + 8 * wal.MIB
+        capacity = iter((start - 1, start, start, tail - 1, start, start, tail))
+        for _ in range(2):
+            with pytest.raises(UnsafeOriginal, match="wal_capacity"):
+                await run(limited)
+            async with factory() as s:
+                current = await s.get(PhoneCallRecording, row.id)
+                assert current.data == row.data and current.original_receipt is None
         monkeypatch.setattr(wal, "original_bytes", external)
-        assert await run() == row.size_bytes
+        assert await run(limited) == row.size_bytes
+        monkeypatch.setattr(wal, "contiguous_bytes", lambda *args: 64 * wal.MIB)
         assert await run() == 0

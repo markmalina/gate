@@ -32,6 +32,8 @@ from app.worker.audio_retention import (
 
 SEGMENT = 16 * MIB
 TAIL = 12 * MIB
+DISK_MIN = 136 * MIB
+DISK_NORMAL = 144 * MIB
 
 
 def contiguous_bytes(current: str, offset: int, files: Iterable[tuple[str, int]]) -> int:
@@ -58,10 +60,17 @@ def required_wal(size: int) -> int:
     return TAIL + 4 * MIB + (3 * size + 1) // 2
 
 
+def extra_wal(free_bytes: int) -> int:
+    # Keep a separate WAL cushion at both checks. Never add WAL bytes to df.
+    if free_bytes < DISK_MIN:
+        raise UnsafeOriginal("reserve_unconfirmed")
+    return 8 * MIB if free_bytes < DISK_NORMAL else 0
+
+
 class VolumeSample(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     measured_at: AwareDatetime
-    free_bytes: int = Field(ge=144 * MIB)
+    free_bytes: int = Field(ge=DISK_MIN)
     lsn: str = Field(pattern=r"^[0-9A-F]{1,8}/[0-9A-F]{1,8}$")
 
 
@@ -75,13 +84,15 @@ class _MeteredPermit(Permit):
         await self._check(session, written=True)
 
     async def _check(self, session: AsyncSession, *, written: bool) -> None:
+        extra = extra_wal(self.free_bytes)
         if (
             self.batch.restore_comment_988 is not None
             or len(self.batch.items) != 1
             or self.batch.items[0].kind not in ("call", "watch")
-            or self.free_bytes < 144 * MIB
         ):
             raise UnsafeOriginal("reserve_unconfirmed")
+        # pg_stat_activity is cached within a transaction. Recheck after flush.
+        await session.execute(text("SELECT pg_stat_clear_snapshot()"))
         row = (
             await session.execute(
                 text("""
@@ -92,25 +103,29 @@ class _MeteredPermit(Permit):
                    EXISTS (SELECT FROM pg_stat_progress_basebackup)
                    OR EXISTS (SELECT FROM pg_stat_progress_vacuum)
                    OR EXISTS (SELECT FROM pg_stat_progress_cluster)
-                   OR EXISTS (SELECT FROM pg_stat_progress_create_index)
+                   OR EXISTS (SELECT FROM pg_stat_progress_create_index),
+                   EXISTS (SELECT FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+                           AND backend_xid IS NOT NULL)
             FROM pos, LATERAL pg_walfile_name_offset(pos.lsn) AS w
         """),
                 {"start": self.lsn},
             )
         ).one()
-        segment, delta, name, offset, now, busy = row
+        segment, delta, name, offset, now, busy, writer = row
         if (
             segment != SEGMENT
             or busy
-            or not timedelta() <= now - self.measured_at <= timedelta(seconds=45)
+            or (extra and writer)
+            or not timedelta() <= now - self.measured_at <= timedelta(seconds=20 if extra else 45)
         ):
             raise UnsafeOriginal("reserve_unconfirmed")
         needed = required_wal(self.batch.items[0].size)
-        if delta is None or not 0 <= delta < (needed - TAIL if written else 4 * MIB):
+        limit = needed - TAIL if written else (2 if extra else 4) * MIB
+        if delta is None or not 0 <= delta < limit:
             raise UnsafeOriginal("wal_stop")
         files = await session.execute(text("SELECT name, size FROM pg_ls_waldir()"))
         capacity = contiguous_bytes(name, offset, ((r.name, r.size) for r in files))
-        if capacity < (TAIL if written else needed):
+        if capacity < (TAIL if written else needed) + extra:
             raise UnsafeOriginal("wal_capacity")
 
 
