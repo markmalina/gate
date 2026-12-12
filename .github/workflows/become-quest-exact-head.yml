@@ -240,6 +240,65 @@ jobs:
           timeout --signal=ABRT --kill-after=10s 2m
           python -u -X faulthandler -m mypy app
 
+      - name: Ensure real audio regression tools
+        # Allow three bounded index/download attempts and one local install.
+        timeout-minutes: 14
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            . /etc/os-release
+            test "${ID:-}" = ubuntu
+            [[ "${VERSION_CODENAME:-}" =~ ^[a-z]+$ ]]
+            test -r /usr/share/keyrings/ubuntu-archive-keyring.gpg
+            gate_audio_apt_dir="$(mktemp -d "${RUNNER_TEMP}/gate-audio-apt.XXXXXX")"
+            chmod 755 "$gate_audio_apt_dir"
+            mkdir -p "$gate_audio_apt_dir/lists/partial" "$gate_audio_apt_dir/sources.list.d" \
+              "$gate_audio_apt_dir/archives/partial"
+            gate_audio_sources() {
+              local mirror="$1"
+              printf '%s\n' \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME} main universe" \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME}-updates main universe" \
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] ${mirror} ${VERSION_CODENAME}-security main universe" \
+                > "$gate_audio_apt_dir/sources.list"
+            }
+            gate_audio_apt_options=(
+              -o "Dir::Etc::sourcelist=$gate_audio_apt_dir/sources.list"
+              -o "Dir::Etc::sourceparts=$gate_audio_apt_dir/sources.list.d"
+              -o "Dir::State::lists=$gate_audio_apt_dir/lists"
+              -o "Dir::Cache::archives=$gate_audio_apt_dir/archives"
+              -o 'Acquire::http::Timeout=15'
+              -o 'Acquire::https::Timeout=15'
+              -o 'Acquire::Retries=1'
+              -o 'Acquire::Languages=none'
+            )
+            # Retry a mirror before installation, so a failed download never leaves a partial dpkg transaction.
+            gate_audio_download_ready=false
+            gate_audio_index_timeout=90s
+            for mirror in \
+              https://mirrors.mit.edu/ubuntu \
+              https://archive.ubuntu.com/ubuntu \
+              https://us.archive.ubuntu.com/ubuntu; do
+              gate_audio_sources "$mirror"
+              printf 'Updating signed Ubuntu indexes from %s\n' "$mirror"
+              if sudo timeout --kill-after=5s "$gate_audio_index_timeout" \
+                apt-get "${gate_audio_apt_options[@]}" update --error-on=any -q &&
+                sudo timeout --kill-after=5s 165s \
+                  apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends --download-only ffmpeg; then
+                gate_audio_download_ready=true
+                break
+              fi
+              gate_audio_index_timeout=50s
+            done
+            if [[ "$gate_audio_download_ready" != true ]]; then
+              printf '%s\n' 'No Ubuntu archive supplied signed indexes and the complete FFmpeg packages.' >&2
+              exit 1
+            fi
+            sudo timeout --kill-after=5s 90s \
+              apt-get "${gate_audio_apt_options[@]}" install -y --no-install-recommends --no-download ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
+
       - name: Full PostgreSQL test suite on the synthetic merge
         run: |
           # A stalled test must leave its node ID and thread stacks, rather
