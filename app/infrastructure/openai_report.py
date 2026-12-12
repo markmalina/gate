@@ -1,12 +1,14 @@
 """Owner-only aggregate inventory. No audio, transcript bodies, or provider activity."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.openai_project_budget import budget_totals
+from app.models.billing import BillingBudgetReservationModel as Hold
+from app.models.billing import OpenAIAction
 from app.models.canonical import Workspace
 from app.models.domain import (
     TELEGRAM_MARK_RU_ACCOUNT_ID,
@@ -66,12 +68,36 @@ def inventory(rows: Any) -> dict[str, int]:
 
 
 async def openai_report(session: AsyncSession, workspace: str, account: str) -> dict[str, Any]:
-    period = datetime.now(UTC).strftime("%Y-%m")
+    now = datetime.now(UTC)
+    period = now.strftime("%Y-%m")
     workspace_id = await session.scalar(
         select(Workspace.id).where(Workspace.key == workspace, Workspace.is_active.is_(True))
     )
     if workspace_id is None:
         raise ValueError("openai_inactive_workspace")
+    # Calendar days by provider dispatch, including the previous month.
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=7)
+    daily = {(start + timedelta(days=i)).date().isoformat(): 0 for i in range(8)}
+    day = func.date(func.timezone("UTC", Hold.created_at))
+    rows = await session.execute(
+        select(day, func.sum(Hold.settled_microusd)).where(
+            Hold.workspace_id == workspace_id, Hold.scope_kind == "openai_project",
+            Hold.product == "gate", Hold.state == "settled",
+            Hold.created_at >= start, Hold.created_at <= now,
+        ).group_by(day)
+    )
+    for date, amount in rows:
+        daily[str(date)] = int(amount)
+    actions = await session.execute(
+        select(OpenAIAction.action, OpenAIAction.state)
+        .where(OpenAIAction.workspace_id == workspace_id)
+    )
+    outcomes: dict[str, int] = {}
+    for operation, status in actions:
+        group = operation.partition(":")[0] if operation != "archive990" else "batch"
+        if group in ("credit", "archive990", "batch"):
+            key = f"{group}_{status}"
+            outcomes[key] = outcomes.get(key, 0) + 1
     call, voice, watch = PhoneCallRecording, TelegramVoiceArchive, WatchVoiceNote
     calls = await session.execute(
         select(
@@ -113,6 +139,8 @@ async def openai_report(session: AsyncSession, workspace: str, account: str) -> 
     )
     return {
         "period_utc": period,
+        "daily": daily,
+        "outcomes": outcomes,
         "pricing": "audio_text_output_v2",
         "wallet": await budget_totals(session, workspace_id, period),
         "calls": inventory(calls),

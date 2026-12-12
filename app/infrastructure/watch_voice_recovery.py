@@ -195,7 +195,7 @@ async def recover_note(
             if (
                 reservation is None
                 or len(entitlements) != 1
-                or entitlements[0].hard_limit_microusd != 3_000_000
+                or entitlements[0].hard_limit_microusd != 8_000_000
             ):
                 raise WatchVoiceError("watch_voice_recovery_released_reservation_required")
             session.add(

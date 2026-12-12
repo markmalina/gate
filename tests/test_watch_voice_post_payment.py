@@ -375,7 +375,7 @@ def test_prior_recovery_reservation_must_be_exact_and_definitely_released(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("hard_limit", [1_000_000, 3_000_001])
+@pytest.mark.parametrize("hard_limit", [1_000_000, 3_000_000, 8_000_001])
 def test_changed_shared_entitlement_ceiling_never_enters_provider(
     tmp_path, monkeypatch, hard_limit
 ):
@@ -417,7 +417,7 @@ def test_shared_budget_denial_is_permanent_even_if_budget_later_becomes_availabl
                     scope_kind="telegram_connector",
                     scope_ref="telegram_business",
                     period_key=context.original["period_key"],
-                    reserved_microusd=3_000_000,
+                    reserved_microusd=8_000_000,
                     settled_microusd=None,
                     state="reserved",
                     error_code=None,

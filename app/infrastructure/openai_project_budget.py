@@ -14,9 +14,11 @@ from app.application.telegram_voice_transcription import (
     ProviderTranscript,
     TranscriptionProviderError,
 )
+from app.infrastructure.openai_alarm import notify
 from app.infrastructure.transcription_pricing import token_cost_microusd
 from app.models.billing import BillingBudgetReservationModel as Hold
 from app.models.canonical import Workspace
+from app.services.telegram import TelegramClient
 
 _LOG = logging.getLogger(__name__)
 _SCOPE = "openai_project"
@@ -29,6 +31,7 @@ CAPS = {"speech": 8_000_000, "archive": 2_000_000, "other": 8_000_000}
 class ProjectBudget:
     sessions: async_sessionmaker[AsyncSession]
     workspace: str
+    alarm_bot: TelegramClient | None = None
 
     async def reserve(self, model: str, bucket: str) -> UUID:
         # Charge a full 16k audio input AND 2k output before each upload.
@@ -195,6 +198,11 @@ async def metered_part(
             _LOG.error("openai_project_hold_unresolved")
         if exc.code == "openai_transcription_quota_unavailable":
             _LOG.warning("openai_project_quota_unavailable")
+            if exc.exhausted_credit and budget.alarm_bot is not None:
+                try:
+                    await notify(budget.sessions, budget.workspace, key, budget.alarm_bot)
+                except Exception:
+                    _LOG.warning("openai_owner_alert_unconfirmed")
         raise
     try:
         await budget.finish(key, "settled", result.actual_microusd)
