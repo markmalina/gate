@@ -22,7 +22,12 @@ class Memory:
     account = "test-account"
     body = b"synthetic-original"
 
-    def verify_original(self, file_id, revision, size, digest):
+    def verify_original(self, file_id, revision, size, digest, binding):
+        assert binding == (
+            "watch_voice_notes",
+            "/Alpha/Voice/One",
+            hashlib.sha256(b"demo\n/alpha/voice/one").hexdigest(),
+        )
         assert file_id == "id:original" and revision == "test-revision"
         assert len(self.body) == size and hashlib.sha256(self.body).hexdigest() == digest
 
@@ -119,13 +124,15 @@ class Drill(TestCase):
                             sha256=sha,
                             file_id="id:original",
                             revision="test-revision",
+                            parent_digest=hashlib.sha256(b"demo\n/alpha/voice/one").hexdigest(),
                         )
                         db.execute(
                             """INSERT INTO watch_voice_notes
                         (id,workspace_key,account_id,file_id,revision,source_path,filename,
                          media_type,size_bytes,sha256,data,dropbox_modified_at,received_at,
                          transcription_state,transcript,delivery_state,next_part,original_receipt)
-                        VALUES ('1',%s,%s,'id:original','test-revision','test','test','audio/mpeg',
+                        VALUES ('1',%s,%s,'id:original','test-revision','/Alpha/Voice/One',
+                        'test','audio/mpeg',
                         %s,%s,NULL,now(),now(),'transcribed','Тест','delivered',1,%s::jsonb)""",
                             (
                                 store.workspace,
@@ -275,6 +282,41 @@ class Drill(TestCase):
         for data, revision in ((b"test", "b"), (b"fail", "a"), (b"x", "a"), (b"12345", "a")):
             with self.assertRaises(ValueError):
                 Dropbox.verify_original(Fake(data, revision), "id:abc", "a", 4, digest)
+
+    def test_parent(self):
+        class Fake:
+            def __init__(self, path, parent):
+                self.meta = {"id": "id:abc", "rev": "a", "size": 4, "path_lower": path}
+                if parent is not None:
+                    self.meta["sharing_info"] = {"parent_shared_folder_id": parent}
+
+            def request(self, method, args):
+                reply = io.BytesIO(b"test")
+                reply.headers = {"Dropbox-API-Result": json.dumps(self.meta)}
+                return reply
+
+        args = ("id:abc", "a", 4, hashlib.sha256(b"test").hexdigest())
+        for table, folder in (("watch_voice_notes", "Voice"), ("phone_call_recordings", "Calls")):
+            path = f"/Alpha/{folder}/2026/тест.mp3"
+            lower = path.casefold()
+            sha = hashlib.sha256(("demo\n" + lower).encode()).hexdigest()
+            binding = (table, path, sha)
+            Dropbox.verify_original(Fake(lower, "demo"), *args, binding)
+            for meta, receipt in (
+                (Fake(lower, "demo"), ()),
+                (Fake(lower, None), binding),
+                (Fake(lower, "other"), binding),
+                (Fake(lower + "x", "demo"), binding),
+                (Fake(lower, "demo"), (table, path + "x", sha)),
+                (Fake(lower, "demo"), ("telegram_voice_archives", path, sha)),
+                (Fake(lower, "demo"), (table, path, "0" * 64)),
+                (
+                    Fake("/other/one", "demo"),
+                    (table, "/other/one", hashlib.sha256(b"demo\n/other/one").hexdigest()),
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    Dropbox.verify_original(meta, *args, receipt)
 
     def test_sunday(self):
         for name, scheduled in (("railway.toml", "15 0 * * 0"), ("railway-ru.toml", "45 1 * * 0")):

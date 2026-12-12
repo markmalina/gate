@@ -315,10 +315,10 @@ def external_refs(db, proof):
             continue
         extra = {
             "phone_call_recordings": (
-                "source_file_id,source_revision,source_account_id,workspace_key"
+                "source_file_id,source_revision,source_account_id,workspace_key,source_path"
             ),
-            "watch_voice_notes": "file_id,revision,account_id,workspace_key",
-            "telegram_voice_archives": "NULL,NULL,NULL,NULL",
+            "watch_voice_notes": "file_id,revision,account_id,workspace_key,source_path",
+            "telegram_voice_archives": "NULL,NULL,NULL,NULL,NULL",
         }[table]
         query = sql.SQL(
             "SELECT id::text, original_receipt, size_bytes, sha256,"
@@ -330,7 +330,7 @@ def external_refs(db, proof):
             )
         ).fetchall()
         require(len(rows) == missing, "missing references")
-        for row, receipt, size, digest, text_ok, fid, rev, acct, ws in rows:
+        for row, receipt, size, digest, text_ok, fid, rev, acct, ws, path in rows:
             require(
                 text_ok
                 and isinstance(receipt, dict)
@@ -349,6 +349,12 @@ def external_refs(db, proof):
                     ),
                     "wrong audio source",
                 )
+            parent = receipt.get("parent_digest", "")
+            require(
+                isinstance(parent, str)
+                and (not parent or (table != "telegram_voice_archives" and isinstance(path, str))),
+                "parent scope",
+            )
             refs.append(
                 (
                     receipt["account"],
@@ -357,6 +363,7 @@ def external_refs(db, proof):
                     receipt["revision"],
                     size,
                     digest,
+                    (table, path, parent) if parent else (),
                 )
             )
     return refs

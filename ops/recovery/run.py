@@ -59,12 +59,12 @@ def recover(store, pin, identity, target, scratch, access=None):
         dump.seek(0)
         refs = restore(dump, meta, target, access)
     # No Dropbox access from the restored database. It is already stopped.
-    for account, workspace, file_id, revision, size, digest in sorted(set(refs)):
+    for account, workspace, file_id, revision, size, digest, binding in sorted(set(refs)):
         require(
             store.workspace and workspace == store.workspace and account == store.account,
             "original scope",
         )
-        store.verify_original(file_id, revision, size, digest)
+        store.verify_original(file_id, revision, size, digest, binding)
     proof = meta["proof"]
     return dict(
         **pin,

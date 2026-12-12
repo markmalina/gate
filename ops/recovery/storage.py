@@ -147,7 +147,7 @@ class Dropbox:
             )
             verify_stream(reply, meta, output)
 
-    def verify_original(self, file_id, revision, size, sha):
+    def verify_original(self, file_id, revision, size, sha, binding=()):
         # Read current bytes by immutable ID. A changed revision is a broken Gate link,
         # even if an old revision remains downloadable. No uploads or shared links.
         require(
@@ -167,10 +167,10 @@ class Dropbox:
                 and meta["rev"] == revision
                 and meta["size"] == size
                 and meta.get("is_downloadable") is not False
-                and not meta.get("sharing_info")
                 and meta.get(".tag", "file") == "file",
                 "original metadata",
             )
+            verify_parent(meta, binding)
             verify_stream(reply, dict(size=size, sha256=sha), None)
 
     def inventory(self):
@@ -184,6 +184,34 @@ class Dropbox:
             if not page["has_more"]:
                 return items
             page = self.rpc("files/list_folder/continue", {"cursor": page["cursor"]})
+
+
+def verify_parent(meta, binding):
+    """For existing sources only. Archive directories always have to be private."""
+    info = meta.get("sharing_info")
+    if not binding:
+        require(info is None and not meta.get("parent_shared_folder_id"), "unexpected share")
+        return
+    table, source_path, expected = binding
+    root = {"phone_call_recordings": "/alpha/calls/", "watch_voice_notes": "/alpha/voice/"}.get(
+        table
+    )
+    parent = info.get("parent_shared_folder_id") if isinstance(info, dict) else None
+    path = meta.get("path_lower")
+    require(
+        root
+        and isinstance(parent, str)
+        and parent
+        and "\n" not in parent
+        and isinstance(path, str)
+        and path.casefold().startswith(root)
+        and isinstance(source_path, str)
+        and source_path.casefold() == path.casefold()
+        and not {"", ".", ".."}.intersection(path.split("/")[1:])
+        and isinstance(expected, str)
+        and hashlib.sha256((parent + "\n" + path).encode("utf-8")).hexdigest() == expected,
+        "original folder mismatch",
+    )
 
 
 def verify_stream(reader, meta, output):
