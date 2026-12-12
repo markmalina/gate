@@ -1,0 +1,348 @@
+"""Non-network drill with real PostgreSQL, age and an in-memory object store."""
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import tomllib
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest import TestCase, main, skipUnless
+
+import pyrage
+from database import AUDIO, BASE, STATE, fresh_cluster, inspect_target, snapshot
+from run import backup, read_small, recover
+from storage import BLOCK, CHUNK, Dropbox, Upload, freshness, rotation_plan, verify_stream
+
+
+class Memory:
+    workspace = "test-workspace"
+    account = "test-account"
+    body = b"synthetic-original"
+
+    def verify_original(self, file_id, revision, size, digest, binding):
+        assert binding == (
+            "watch_voice_notes",
+            "/Alpha/Voice/One",
+            hashlib.sha256(b"demo\n/alpha/voice/one").hexdigest(),
+        )
+        assert file_id == "id:original" and revision == "test-revision"
+        assert len(self.body) == size and hashlib.sha256(self.body).hexdigest() == digest
+
+    def __init__(self):
+        self.items = {}
+        self.parts = 0
+
+    def start(self):
+        return bytearray()
+
+    def send(self, session, offset, data, name):
+        assert len(session) == offset
+        session.extend(data)
+        self.parts += 1
+        if name:
+            assert name not in self.items
+            self.items[name] = bytes(session)
+            digest = hashlib.sha256()
+            for i in range(0, len(session), BLOCK):
+                digest.update(hashlib.sha256(session[i : i + BLOCK]).digest())
+            return dict(size=len(session), name=name, content_hash=digest.hexdigest(), rev="1")
+
+    def read(self, name, pin, output):
+        verify_stream(io.BytesIO(self.items[name]), pin, output)
+
+
+def seed(db, scope):
+    if scope == "main":
+        db.execute("CREATE TABLE alembic_version(version_num text primary key)")
+        db.execute("INSERT INTO alembic_version VALUES ('synthetic')")
+        for table, field in STATE[scope].items():
+            db.execute(f"CREATE TABLE {table}(id int PRIMARY KEY, {field} text, k text unique)")
+            db.execute(f"INSERT INTO {table} VALUES (1,'unknown','idempotent')")
+            if table in AUDIO:
+                db.execute(f"""ALTER TABLE {table} ADD COLUMN {AUDIO[table]} text,
+                     ADD COLUMN size_bytes int, ADD COLUMN data bytea, ADD COLUMN sha256 text""")
+                payload = os.urandom(CHUNK + 512 if table == "watch_voice_notes" else 99)
+                db.execute(
+                    f"""UPDATE {table} SET data=%s, size_bytes=%s,
+                           sha256=%s,{AUDIO[table]}='Проверка'""",
+                    (payload, len(payload), hashlib.sha256(payload).hexdigest()),
+                )
+    else:
+        db.execute("""
+        CREATE TABLE personal_command_bindings(id int PRIMARY KEY, workspace text,
+          account_id text, owner_subject text, session_generation int, revision int,
+          key_version text, ciphertext bytea not null, custody_state text,
+          lease_owner text, lease_generation int, health_state text);
+        INSERT INTO personal_command_bindings VALUES
+          (1,'ws','test','owner',1,1,'v1','synthetic-session','prepared','worker',2,'ready');
+        CREATE TABLE personal_command_operations(id int primary key,
+          binding_id int REFERENCES personal_command_bindings, state text, k text unique);
+        INSERT INTO personal_command_operations VALUES (3,1,'unknown','once');
+        CREATE TABLE personal_command_attempts(operation_id int unique
+          REFERENCES personal_command_operations, state text);
+        INSERT INTO personal_command_attempts VALUES (3,'unknown');
+        """)
+
+
+class Drill(TestCase):
+    @skipUnless(os.getenv("GATE_TEST_ALEMBIC"), "optional full Gate migrations")
+    def test_migrations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = pyrage.x25519.Identity.generate()
+            store = Memory()
+            with fresh_cluster(root / "source") as env:
+                dsn = (
+                    f"postgresql+asyncpg://recovery:{env['PGPASSWORD']}@"
+                    f"127.0.0.1:{env['PGPORT']}/recovered"
+                )
+                subprocess.run(
+                    [os.environ["GATE_TEST_ALEMBIC"], "upgrade", "head"],
+                    env={
+                        "DATABASE_URL": dsn,
+                        "GATE_ENV": "ci",
+                        "TELEGRAM_BOT_USERNAME": "gate_m_bot",
+                        "PYTHONPATH": ".",
+                        "PATH": os.environ["PATH"],
+                    },
+                    check=True,
+                    capture_output=True,
+                )
+                with inspect_target(env) as db:
+                    external = db.execute("""SELECT EXISTS (SELECT FROM information_schema.columns
+                        WHERE table_name='watch_voice_notes'
+                        AND column_name='original_receipt')""").fetchone()[0]
+                    if external:
+                        sha = hashlib.sha256(store.body).hexdigest()
+                        receipt = dict(
+                            row="1",
+                            account=store.account,
+                            workspace=store.workspace,
+                            sha256=sha,
+                            file_id="id:original",
+                            revision="test-revision",
+                            parent_digest=hashlib.sha256(b"demo\n/alpha/voice/one").hexdigest(),
+                        )
+                        db.execute(
+                            """INSERT INTO watch_voice_notes
+                        (id,workspace_key,account_id,file_id,revision,source_path,filename,
+                         media_type,size_bytes,sha256,data,dropbox_modified_at,received_at,
+                         transcription_state,transcript,delivery_state,next_part,original_receipt)
+                        VALUES ('1',%s,%s,'id:original','test-revision','/Alpha/Voice/One',
+                        'test','audio/mpeg',
+                        %s,%s,NULL,now(),now(),'transcribed','Тест','delivered',1,%s::jsonb)""",
+                            (
+                                store.workspace,
+                                store.account,
+                                len(store.body),
+                                sha,
+                                json.dumps(receipt),
+                            ),
+                        )
+                report = backup(store, "main", dsn, owner.to_public(), root)
+                self.assertEqual(report["checked_originals"], int(external))
+            pin = {k: report[k] for k in ("key", "manifest", "scope")}
+            access = root / "restore.pgpass"
+            again = recover(store, pin, owner, root / "owner", root, access)
+            target = root / "owner"
+            port = access.read_text().split(":")[1]
+            env = dict(
+                BASE,
+                PGHOST="127.0.0.1",
+                PGPORT=port,
+                PGPASSFILE=str(access),
+                PGUSER="bootstrap",
+                PGDATABASE="recovered",
+                PGSSLMODE="disable",
+            )
+            ctl = ["pg_ctl", "-D", target / "pg", "-w"]
+            subprocess.run(
+                [*ctl, "start", "-l", target / "private.log"],
+                check=True,
+                env=BASE,
+                capture_output=True,
+            )
+            try:
+                query = "SELECT count(*) FROM alembic_version"
+                rows = subprocess.check_output(["psql", "-XAtw", "-c", query], env=env)
+                self.assertEqual(rows.strip(), b"1")
+            finally:
+                subprocess.run(
+                    [*ctl, "stop", "-m", "fast"], env=BASE, check=True, capture_output=True
+                )
+            self.assertGreater(again["tables"], 100)
+            print(
+                "GATE",
+                again["tables"],
+                again["rows"],
+                report["bytes"],
+                report["restore_seconds"],
+                again["restore_seconds"],
+            )
+
+    def test_roundtrip(self):
+        for scope in ("main", "ru"):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                owner = pyrage.x25519.Identity.generate()
+                store = Memory()
+                with fresh_cluster(root / "source") as env:
+                    with inspect_target(env) as db:
+                        seed(db, scope)
+                        dsn = (
+                            f"host=127.0.0.1 port={env['PGPORT']} user=recovery "
+                            f"password={env['PGPASSWORD']} dbname=recovered sslmode=disable"
+                        )
+                    with snapshot(scope, dsn) as (_, reader):
+                        with self.assertRaisesRegex(ValueError, "busy"), snapshot(scope, dsn):
+                            pass
+                        while reader.read(BLOCK):
+                            pass
+                    if scope == "ru":
+
+                        class Truncate(Memory):
+                            def read(self, name, pin, output):
+                                if name.endswith(".dump.age"):
+                                    self.items[name] = self.items[name][:-1]
+                                super().read(name, pin, output)
+
+                        bad = Truncate()
+                        with self.assertRaisesRegex(ValueError, "bad download"):
+                            backup(bad, scope, dsn, owner.to_public(), root)
+                        self.assertFalse(any(k.endswith(".verified.age") for k in bad.items))
+                    report = backup(store, scope, dsn, owner.to_public(), root)
+                    self.assertEqual(len(store.items), 3)
+                    if scope == "main":
+                        self.assertGreater(store.parts, 3)
+                        self.assertEqual(report["transcripts"], 3)
+                # Source is now stopped. No verifier identity available.
+                pin = {k: report[k] for k in ("key", "manifest", "scope")}
+                again = recover(store, pin, owner, root / "owner", root)
+                self.assertEqual(again["rows"], report["rows"])
+                print(
+                    "OFFLINE",
+                    scope,
+                    again["rows"],
+                    report["bytes"],
+                    report["restore_seconds"],
+                    again["restore_seconds"],
+                )
+                with self.assertRaises(FileExistsError):
+                    recover(store, pin, owner, root / "owner", root)
+                with self.assertRaises(pyrage.DecryptError):
+                    read_small(
+                        store,
+                        pin["key"] + ".manifest.age",
+                        pin["manifest"],
+                        pyrage.x25519.Identity.generate(),
+                    )
+                name = pin["key"] + ".dump.age"
+                store.items[name] = store.items[name][:-1]
+                with self.assertRaisesRegex(ValueError, "bad download"):
+                    recover(store, pin, owner, root / "broken", root)
+                self.assertFalse((root / "broken").exists())
+
+    def test_failed_commit(self):
+        class Corrupt(Memory):
+            def send(self, *args):
+                result = super().send(*args)
+                result["content_hash"] = "wrong"
+                return result
+
+        store = Corrupt()
+        upload = Upload(store, "sample", 20)
+        upload.write(b"small")
+        with self.assertRaisesRegex(ValueError, "remote mismatch"):
+            upload.finish()
+        with self.assertRaisesRegex(ValueError, "size cap"):
+            Upload(store, "too-big", 4).write(b"oversized")
+
+    def test_original(self):
+        class Response(io.BytesIO):
+            def __init__(self, body, rev):
+                super().__init__(body)
+                self.headers = {
+                    "Dropbox-API-Result": json.dumps({"id": "id:abc", "rev": rev, "size": 4})
+                }
+
+        class Fake:
+            def __init__(self, data, revision):
+                self.reply = Response(data, revision)
+
+            def request(self, method, args):
+                assert method == "download" and args == {"path": "id:abc"}
+                return self.reply
+
+        digest = hashlib.sha256(b"test").hexdigest()
+        data, revision = b"test", "a"
+        Dropbox.verify_original(Fake(data, revision), "id:abc", "a", 4, digest)
+        for data, revision in ((b"test", "b"), (b"fail", "a"), (b"x", "a"), (b"12345", "a")):
+            with self.assertRaises(ValueError):
+                Dropbox.verify_original(Fake(data, revision), "id:abc", "a", 4, digest)
+
+    def test_parent(self):
+        class Fake:
+            def __init__(self, path, parent):
+                self.meta = {"id": "id:abc", "rev": "a", "size": 4, "path_lower": path}
+                if parent is not None:
+                    self.meta["sharing_info"] = {"parent_shared_folder_id": parent}
+
+            def request(self, method, args):
+                reply = io.BytesIO(b"test")
+                reply.headers = {"Dropbox-API-Result": json.dumps(self.meta)}
+                return reply
+
+        args = ("id:abc", "a", 4, hashlib.sha256(b"test").hexdigest())
+        for table, folder in (("watch_voice_notes", "Voice"), ("phone_call_recordings", "Calls")):
+            path = f"/Alpha/{folder}/2026/тест.mp3"
+            lower = path.casefold()
+            sha = hashlib.sha256(("demo\n" + lower).encode()).hexdigest()
+            binding = (table, path, sha)
+            Dropbox.verify_original(Fake(lower, "demo"), *args, binding)
+            for meta, receipt in (
+                (Fake(lower, "demo"), ()),
+                (Fake(lower, None), binding),
+                (Fake(lower, "other"), binding),
+                (Fake(lower + "x", "demo"), binding),
+                (Fake(lower, "demo"), (table, path + "x", sha)),
+                (Fake(lower, "demo"), ("telegram_voice_archives", path, sha)),
+                (Fake(lower, "demo"), (table, path, "0" * 64)),
+                (
+                    Fake("/other/one", "demo"),
+                    (table, "/other/one", hashlib.sha256(b"demo\n/other/one").hexdigest()),
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    Dropbox.verify_original(meta, *args, receipt)
+
+    def test_sunday(self):
+        for name, scheduled in (("railway.toml", "15 0 * * 0"), ("railway-ru.toml", "45 1 * * 0")):
+            job = tomllib.loads(Path(__file__).with_name(name).read_text())["deploy"]
+            self.assertEqual(job["cronSchedule"], scheduled)
+            self.assertEqual(job["restartPolicyType"], "NEVER")
+
+    def test_rotation(self):
+        now = datetime.now(UTC)
+        ids = [(now - timedelta(days=i)).strftime("%Y%m%dT%H%M%SZ-") + "0" * 32 for i in range(100)]
+        inventory = {key: dict(dump="1", manifest="1", verified="1") for key in ids}
+        del inventory[ids[-1]]["verified"]
+        self.assertLess(freshness(inventory, now), 2)
+        for missing in ({}, {ids[-1]: inventory[ids[-1]]}, {ids[-2]: inventory[ids[-2]]}):
+            with self.assertRaisesRegex(ValueError, "stale"):
+                freshness(missing, now)
+        self.assertGreater(freshness({ids[7]: inventory[ids[7]]}, now), 600000)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            freshness({ids[8]: inventory[ids[8]]}, now)
+        weekly = {key: inventory[key] for key in ids[::7]}
+        self.assertFalse(set(ids[:28:7]) & set(rotation_plan(weekly, now)))
+        plan = rotation_plan(inventory, now)
+        self.assertTrue(plan)
+        self.assertFalse(set(ids[:7] + ids[-1:]) & set(plan))
+        self.assertEqual(rotation_plan({ids[-2]: inventory[ids[-2]]}, now), [])
+
+
+if __name__ == "__main__":
+    main()
