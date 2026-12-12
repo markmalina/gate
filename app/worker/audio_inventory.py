@@ -1,0 +1,141 @@
+"""Private operator CLI. No mode issues DELETE/UPDATE. Default is metadata only."""
+
+import argparse
+import asyncio
+import json
+import sys
+from typing import Any
+
+import httpx
+from pydantic import TypeAdapter
+from sqlalchemy import text
+
+from app.core.config import get_settings
+from app.infrastructure.audio_original import Originals, digest, source
+from app.infrastructure.database import database_runtime_lifespan
+from app.worker.audio_retention import (
+    Batch,
+    Covered,
+    Factory,
+    Selection,
+    coverage,
+    prepare,
+    snapshot,
+)
+
+
+async def inventory(factory: Factory) -> list[dict[str, Any]]:
+    async with factory() as session:
+        await session.execute(text("SET TRANSACTION READ ONLY"))
+        await session.execute(text("SET LOCAL statement_timeout='5s'"))
+        result = await session.execute(
+            text("""
+        WITH audio AS (
+            SELECT 'call' AS src,transcription_status AS state, summary_status AS dependency,
+                   greatest(transcribed_at,text_saved_at) AS saved, data IS NULL AS external,
+                   octet_length(data) AS n, sha256 FROM phone_call_recordings
+            UNION ALL
+            SELECT 'watch',transcription_state,delivery_state,
+                   greatest(transcribed_at,text_saved_at),data IS NULL,octet_length(data),sha256
+            FROM watch_voice_notes
+            UNION ALL
+            SELECT 'voice',transcription_status,summary_status,text_saved_at,
+                   data IS NULL,octet_length(data),sha256 FROM telegram_voice_archives
+        )
+        SELECT src,state,dependency,external,
+               CASE WHEN state IS DISTINCT FROM 'transcribed' OR saved IS NULL THEN 'unknown'
+                    WHEN saved <= now()-interval '168 hours' THEN '7+' ELSE 'young' END AS age,
+               count(*) AS records, coalesce(sum(n),0) AS local_bytes,
+               count(*)-count(distinct (sha256,n)) AS repeated_in_group
+        FROM audio GROUP BY 1,2,3,4,5 ORDER BY 1,2,3,4,5
+        """)
+        )
+        return [dict(row) for row in result.mappings()]
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "mode",
+        nargs="?",
+        default="inventory",
+        choices=("inventory", "coverage", "plan", "import-voice", "protect-missing"),
+    )
+    parser.add_argument("--restore-comment", type=int)
+    parser.add_argument("--full-account-confirmed", action="store_true")
+    args = parser.parse_args()
+    if args.mode in {"import-voice", "protect-missing"} and not args.full_account_confirmed:
+        parser.error("Confirm private destination and full-account inventory before import")
+    settings = get_settings()
+    async with database_runtime_lifespan(settings.database_url) as runtime:
+        factory = runtime.session_factory
+        if args.mode == "inventory":
+            print(json.dumps(await inventory(factory)))
+            return
+        if args.mode == "coverage":
+            keys = TypeAdapter(list[Selection]).validate_json(sys.stdin.read())
+            if not 1 <= len(keys) <= 5:
+                raise ValueError
+            async with factory() as session:
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+                rows = [(await snapshot(session, settings, key))[1] for key in keys]
+            print(
+                json.dumps(
+                    {
+                        "restored_digest": coverage(rows),
+                        "rows": [r.model_dump(mode="json") for r in rows],
+                    }
+                )
+            )
+            return
+        rows = TypeAdapter(list[Covered]).validate_json(sys.stdin.read())
+        if (
+            not args.restore_comment
+            or args.restore_comment < 1
+            or len(set(rows)) != len(rows)
+            or not 1 <= len(rows) <= 5
+            or coverage(rows) != settings.gate_audio_restored_digest
+            or sum(r.size for r in rows) > 32 * 1024 * 1024
+        ):
+            raise ValueError
+        async with httpx.AsyncClient(timeout=30) as http:
+            store = await Originals.connect(settings, http)
+            if args.mode == "protect-missing":
+                if len(rows) != 1 or rows[0].kind == "voice":
+                    raise ValueError
+                async with factory() as session:
+                    row, actual = await snapshot(session, settings, rows[0])
+                    ref = source(row)
+                    if actual != rows[0] or not row.data or not ref:
+                        raise ValueError
+                    data = row.data
+                await store.protect_missing(ref, data)
+                print(json.dumps({"protected": 1, "eligible_for_removal": 0}))
+                return
+            items = [
+                await prepare(
+                    factory, settings, store, r, import_missing=args.mode == "import-voice"
+                )
+                for r in rows
+            ]
+        batch = Batch(restore_comment_988=args.restore_comment, items=tuple(items))
+        proposal = digest(batch.model_dump_json().encode())
+        batch.verify(proposal, settings.gate_audio_restored_digest)
+        print(
+            json.dumps(
+                {
+                    "proposal": proposal,
+                    "bytes": sum(r.size for r in rows),
+                    "batch": batch.model_dump(mode="json"),
+                }
+            )
+        )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        sys.exit(f"audio inventory stopped: {type(exc).__name__}")

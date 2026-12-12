@@ -552,7 +552,7 @@ async def _recover_duration_unknown_recordings(
             .order_by(PhoneCallRecording.received_at.asc()).limit(10)
         )).all())
     for candidate in candidates:
-        data = candidate.data
+        data = candidate.data or b""
         valid = (
             0 < candidate.size_bytes <= DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES
             and len(data) == candidate.size_bytes
@@ -791,7 +791,7 @@ async def _transcribe_recording(
 
     duration_seconds = recording.duration_seconds
     if duration_seconds is None:
-        duration_seconds = await _probe_duration_seconds(recording.data)
+        duration_seconds = await _probe_duration_seconds(recording.data or b"")
         reason = None
         if duration_seconds is None:
             reason = "dropbox_call_duration_unknown"
