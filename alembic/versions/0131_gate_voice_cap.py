@@ -1,7 +1,7 @@
 """Raise only Mark's existing Gate voice entitlement to USD 8 monthly.
 
 Revision ID: 0131_gate_voice_cap
-Revises: 0129_watch_voice_source_limit
+Revises: 0130_audio_original
 """
 
 from collections.abc import Sequence
@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0131_gate_voice_cap"
-down_revision: str | None = "0129_watch_voice_source_limit"
+down_revision: str | None = "0130_audio_original"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -28,6 +28,7 @@ from app.api.mcp_results import (
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.core.watch_diary import diary_issue_number, diary_issue_url
+from app.infrastructure.audio_original import original_bytes
 from app.infrastructure.watch_voice_early_cards import watch_event_id
 from app.infrastructure.watch_voice_post_payment import protected_post_payment_receipt
 from app.infrastructure.watch_voice_recovery import protected_recovery_receipt
@@ -133,8 +134,13 @@ async def _watch_voice_tool_result(
         )
     context = _watch_context(row.id, "watch_voice_" + row.transcription_state,
                              watch_processing_history(row))
+    if getattr(row, "original_receipt", None):
+        context["original_ref"] = f"watch-voice-file:{row.id}"
     if prefix == "watch-voice-file":
-        if hashlib.sha256(row.data).hexdigest() != row.sha256 or len(row.data) != row.size_bytes:
+        data = await original_bytes(row, settings)
+        if not data or len(data) != row.size_bytes or (
+            hashlib.sha256(data).hexdigest() != row.sha256
+        ):
             return _tool_error_result(
                 request_id=request_id,
                 code="watch_voice_integrity_failed",
@@ -144,7 +150,7 @@ async def _watch_voice_tool_result(
             request_id=request_id,
             context=context,
             archive_id=row.id,
-            data=row.data,
+            data=data,
             media_type=row.media_type,
             filename_prefix="watch-voice",
         )
@@ -324,9 +330,11 @@ async def _latest_phone_call_tool_result(
     session: AsyncSession,
     settings: Settings,
     payload_kind: str,
+    exact_id: UUID | None = None,
 ) -> JsonObject:
     recording = await session.scalar(
         select(PhoneCallRecording)
+        .where(PhoneCallRecording.id == exact_id if exact_id else true())
         .where(
             PhoneCallRecording.workspace_key == settings.gate_workspace_id,
             PhoneCallRecording.project_id.in_(principal.access_scope.project_ids),
@@ -377,6 +385,8 @@ async def _latest_phone_call_tool_result(
         recording.media_type,
         recording.filename,
     )
+    if getattr(recording, "original_receipt", None):
+        context["original_ref"] = f"call:file:{recording_id}"
     if payload_kind == "transcript":
         if (
             recording.transcription_status != "transcribed"
@@ -399,19 +409,25 @@ async def _latest_phone_call_tool_result(
                 "isError": False,
             },
         )
+    data = await original_bytes(recording, settings)
+    if not data:
+        return _tool_error_result(
+            request_id=request_id, code="original_unavailable",
+            message="Verified private original unavailable",
+        )
     if payload_kind == "file":
         return _voice_file_tool_result(
             request_id=request_id,
             context=context,
             archive_id=recording_id,
-            data=recording.data,
+            data=data,
             media_type=effective_media_type,
             filename_prefix="phone-call",
         )
     return _voice_audio_tool_result(
         request_id=request_id,
         context=context,
-        data=recording.data,
+        data=data,
         media_type=effective_media_type,
     )
 

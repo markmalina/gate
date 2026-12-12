@@ -74,6 +74,7 @@ async def recover_note(
                 note is None
                 or note.sha256 != binding["expected_audio_sha256"]
                 or not 0 < note.size_bytes <= worker.RECOVERY_SOURCE_LIMIT
+                or note.data is None
                 or len(note.data) != note.size_bytes
                 or hashlib.sha256(note.data).hexdigest() != note.sha256
                 or not note.source_path.casefold().startswith(worker.PATH.casefold() + "/")

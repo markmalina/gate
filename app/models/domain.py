@@ -893,7 +893,7 @@ class TelegramVoiceArchive(AudioProcessingMilestones, Base):
     media_type: Mapped[str] = mapped_column(String(128), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    data: Mapped[bytes | None] = mapped_column(LargeBinary)
     transcription_status: Mapped[str | None] = mapped_column(
         String(16),
         nullable=True,
@@ -1039,7 +1039,7 @@ class PhoneCallRecording(AudioProcessingMilestones, Base):
     media_type: Mapped[str] = mapped_column(String(128), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    data: Mapped[bytes | None] = mapped_column(LargeBinary)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     transcription_status: Mapped[str] = mapped_column(
         String(16),
