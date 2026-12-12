@@ -1541,3 +1541,11 @@ GATE_STATUS_OUTPUT_SCHEMA["properties"]["watch_voice_actions"] = _object({
     "recovery_counts": {"type": "object", "additionalProperties": {"type": "integer"}},
     "private_content_exposed": {"type": "boolean", "enum": [False]},
 })
+
+
+GATE_STATUS_OUTPUT_SCHEMA["properties"]["openai_report"] = _object({
+    "period_utc": {"type": "string"},
+    "pricing": {"type": "string"},
+    **{key: {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+       for key in ("wallet", "calls", "telegram", "watch")},
+})

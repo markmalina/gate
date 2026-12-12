@@ -328,3 +328,35 @@ short canary. The OpenAI adapter rejects any additional parts before provider
 I/O. A normally admitted mini run on the same bytes is the comparison base.
 
 Source: https://commons.wikimedia.org/wiki/File:Tolstoy_Vremya_prishlo.ogg
+
+## Additional Production controls for Gate #990
+
+The project ceiling is USD 20 per UTC calendar month. Provider enforcement can
+lag. Before each paid upload the Production runtime locks the installation
+workspace, counts outstanding project holds including earlier months, and
+reserves the maximum for one part. The admission stop is USD 18. The speech,
+archive and other allocations are USD 8, 2 and 8 respectively. Existing lower
+entitlements still apply. The other allocation is inactive. Unmetered provider
+paths are closed in Production. The separate canary remains unavailable.
+The project guard cannot authorize any recording, retry, delivery or model.
+
+Project holds use the isolated openai_project scope. They must never be added
+to connector costs. Only the original connector writes usage and ledger entries.
+The first project hold sets the cutover. For admission only, pre-cutover
+settlements and unknown outcomes for this month carry a conservative 12/5
+buffer (largest audio to text input rate ratio). This is not a historical
+expense adjustment. Reconcile invoices using the provider's Costs export.
+
+The audio, input text and output text rates in USD per million tokens are
+3 / 1.25 / 5 for mini and 6 / 2.50 / 10 for full, from the project Costs
+line items reviewed on 2026-12-12. Round up once per response to micro-USD.
+Missing optional input details use the audio upper bound. Inconsistent splits
+keep the hold. Unknown outcomes and orphaned holds require reconciliation.
+A price overflow blocks further admission. Model context and output bounds
+are 16,000 and 2,000 tokens respectively. See the [mini](https://developers.openai.com/api/docs/models/gpt-4o-mini-transcribe)
+and [full](https://developers.openai.com/api/docs/models/gpt-4o-transcribe) references.
+
+The owner status inventory counts unresolved candidates within the configured
+accounts and intake project, grouped by source and deduplicated within each.
+It reads metadata only. Duration estimates and initial reservations are
+planning inputs. They confer no permission to transmit or replay an archive.

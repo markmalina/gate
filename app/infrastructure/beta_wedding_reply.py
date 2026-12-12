@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import httpx
+from app.infrastructure.openai_project_budget import production_guarded
 from app.application.beta_wedding_reply import (
     BetaWeddingContextMessage,
     BetaWeddingReplyReservation,
@@ -513,6 +514,8 @@ class OpenAIResponsesBetaWeddingModel:
             },
         }
         try:
+            if production_guarded():
+                raise BetaWeddingModelError("openai_unmetered_route_disabled")
             response = await self._http_client.post(
                 f"{self._api_base_url}/responses",
                 headers={

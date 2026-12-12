@@ -25,6 +25,7 @@ from app.application.become_program_draft import (
     program_delivery_request_digest,
     program_digest,
 )
+from app.infrastructure.openai_project_budget import production_guarded
 
 _PROGRAM_RETENTION = timedelta(days=PROGRAM_PLAINTEXT_TTL_DAYS)
 _MAX_PROVIDER_BODY_BYTES = 1_000_000
@@ -96,6 +97,8 @@ class OpenAIProgramDraftProvider:
             },
         }
         try:
+            if production_guarded():
+                raise BecomeControlledIntakeError("openai_unmetered_route_disabled")
             response = await self._http.post(
                 f"{self._base_url}/responses",
                 headers={

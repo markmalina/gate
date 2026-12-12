@@ -64,6 +64,8 @@ _SAFE_ERRORS = frozenset(
         "dropbox_call_download_invalid",
         "openai_transcription_workload_identity_unavailable",
         "openai_transcription_quota_unavailable",
+        "openai_project_budget_denied",
+        "openai_project_settlement_unknown",
         "openai_transcription_rate_limited",
         "openai_transcription_response_unknown",
         "openai_transcription_transport_unknown",

@@ -14,15 +14,13 @@ from app.application.telegram_voice_transcription import (
     ProviderTranscript,
     TranscriptionProviderError,
 )
+from app.infrastructure.openai_project_budget import metered_part
 from app.infrastructure.openai_transcription import _quota_unavailable
 from app.infrastructure.openai_transcription_wif import transcription_workload_identity
+from app.infrastructure.transcription_pricing import TOKEN_RATES, token_cost_microusd
 
 logger = logging.getLogger(__name__)
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
-_RATES_HUNDREDTHS_MICROUSD = {
-    "gpt-4o-mini-transcribe": (125, 500),
-    "gpt-4o-transcribe": (250, 1000),
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +33,7 @@ class OpenAITranscriptionPartConfig:
     def __post_init__(self) -> None:
         if not self.api_key:
             raise ValueError("alpha_transcription_openai_key_required")
-        if self.model not in _RATES_HUNDREDTHS_MICROUSD:
+        if self.model not in TOKEN_RATES:
             raise ValueError("alpha_transcription_openai_model_invalid")
         if not self.base_url.startswith("https://"):
             raise ValueError("alpha_transcription_openai_url_invalid")
@@ -54,6 +52,20 @@ class OpenAITranscriptionPartClient:
         self._http = http
 
     async def transcribe_part(
+        self,
+        *,
+        data: bytes,
+        filename: str,
+        language: str,
+        continuity_prompt: str | None,
+    ) -> ProviderTranscript:
+        return await metered_part(
+            self._config.model,
+            lambda: self._request_part(data=data, filename=filename, language=language,
+                                       continuity_prompt=continuity_prompt),
+        )
+
+    async def _request_part(
         self,
         *,
         data: bytes,
@@ -134,10 +146,11 @@ class OpenAITranscriptionPartClient:
             provider_operation_ref=response.headers.get("x-request-id"),
             billed_quantity=total_tokens,
             billed_unit=UsageUnit.TOKENS,
-            actual_microusd=_cost(
+            actual_microusd=token_cost_microusd(
                 self._config.model,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                details=usage.get("input_token_details"),
             ),
         )
 
@@ -146,11 +159,6 @@ def _count(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
-
-
-def _cost(model: str, *, input_tokens: int, output_tokens: int) -> int:
-    input_rate, output_rate = _RATES_HUNDREDTHS_MICROUSD[model]
-    return (input_tokens * input_rate + output_tokens * output_rate + 99) // 100
 
 
 def _safe(value: Any) -> str:
