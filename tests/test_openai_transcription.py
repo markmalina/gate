@@ -169,7 +169,7 @@ async def test_adapter_posts_multipart_audio_and_returns_normalized_text() -> No
     assert result.text == "распознанный текст"
     assert result.provider_operation_ref == "provider-request-1"
     assert result.billed_quantity == 820
-    assert result.actual_microusd == 1_100
+    assert result.actual_microusd == 2_500
     assert requests[0].url.path == "/v1/audio/transcriptions"
     body = requests[0].content
     assert b'gpt-4o-mini-transcribe' in body
@@ -392,7 +392,7 @@ async def test_adapter_transcribes_ordered_parts_with_previous_context() -> None
 
     assert result.text == "часть 1\nчасть 2"
     assert result.billed_quantity == 220
-    assert result.actual_microusd == 350
+    assert result.actual_microusd == 700
     assert result.provider_operation_ref == (
         "provider-request-1;provider-request-2"
     )
@@ -441,7 +441,7 @@ async def test_long_call_assembles_every_part_once_in_source_order(
         f"segment-{index:03d}" for index in range(1, part_count + 1)
     )
     assert result.billed_quantity == part_count * 10
-    assert result.actual_microusd == part_count * 17
+    assert result.actual_microusd == part_count * 32
     assert b'name="prompt"' not in requests[0].content
     for index, request in enumerate(requests[1:], start=1):
         assert f"segment-{index:03d}".encode() in request.content
@@ -538,7 +538,7 @@ async def test_valid_empty_parts_preserve_other_text_and_all_usage(parts, expect
     assert result.text == expected
     assert result.no_speech is no_speech
     assert result.billed_quantity == len(parts) * 10
-    assert result.actual_microusd == len(parts) * 13
+    assert result.actual_microusd == len(parts) * 30
     assert calls == len(parts)
 
 
@@ -645,3 +645,39 @@ async def test_configured_x509_missing_credentials_never_uses_the_api_key(
             await adapter.transcribe(
                 NormalizedVoice(b"wav", "voice.wav", "audio/wav"), language=None
             )
+
+
+@pytest.mark.parametrize("model,expected", [
+    ("gpt-4o-mini-transcribe", 298), ("gpt-4o-transcribe", 595),
+])
+def test_modal_prices_and_rounding(model, expected):
+    from app.infrastructure.transcription_pricing import token_cost_microusd
+
+    assert token_cost_microusd(
+        model, input_tokens=100, output_tokens=3,
+        details={"audio_tokens": 90, "text_tokens": 10},
+    ) == expected
+
+
+@pytest.mark.parametrize("details", [
+    {}, [], {"audio_tokens": 1, "text_tokens": 0},
+    {"audio_tokens": True, "text_tokens": 9}, {"audio_tokens": -1, "text_tokens": 11},
+])
+def test_invalid_input_split_cannot_be_settled(details):
+    from app.infrastructure.transcription_pricing import token_cost_microusd
+
+    with pytest.raises(TranscriptionProviderError) as error:
+        token_cost_microusd("gpt-4o-mini-transcribe", input_tokens=10,
+                            output_tokens=2, details=details)
+    assert error.value.outcome_unknown
+
+
+@pytest.mark.parametrize("code", [
+    "credit_balance_exhausted", "project_spend_limit_exceeded",
+    "organization_spend_limit_exceeded", "api_key_spend_limit_exceeded",
+])
+def test_credit_error_without_type_is_quota(code):
+    from app.infrastructure.openai_transcription import _provider_error_code
+
+    response = httpx.Response(429, json={"error": {"code": code}})
+    assert _provider_error_code(response) == "openai_transcription_quota_unavailable"

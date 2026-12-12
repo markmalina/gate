@@ -314,6 +314,7 @@ async def _voice_transcript_tool_result(
             budget=SqlBillingBudgetService(sessions),
             speech_to_text=OpenAITranscriptionClient(
                 config=OpenAITranscriptionConfig(
+                    archive_recovery=True,
                     api_key=api_key,
                     enabled=True,
                     model=settings.gate_telegram_voice_transcription_model,

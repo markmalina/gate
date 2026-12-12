@@ -187,7 +187,7 @@ def test_one_paid_attempt_delivers_one_issue_and_preserves_both_previous_audits(
                 assert audit.authorization_sha == claims()["sha"]
                 assert utc(audit.authorized_at) > utc(context.old["finished_at"])
                 assert audit.outcome == "transcribed" and audit.finished_at
-                assert paid.state == "settled" and paid.settled_microusd == 45
+                assert paid.state == "settled" and paid.settled_microusd == 80
                 assert paid.reservation_key == f"watch-voice:{context.note_id}:postpayment1"
                 assert len((await session.scalars(select(WatchVoicePostPaymentClaim))).all()) == 1
             await assert_history_preserved(factory, context)
@@ -560,7 +560,7 @@ def test_private_paid_receipt_and_archive_access_keep_old_receipt_distinct(tmp_p
                 receipt = await protected_post_payment_receipt(session, note)
                 assert receipt["outcome"] == "transcribed"
                 assert (
-                    receipt["reservation_state"] == "settled" and receipt["actual_microusd"] == 45
+                    receipt["reservation_state"] == "settled" and receipt["actual_microusd"] == 80
                 )
                 assert receipt["authorization_kind"] == "owner_post_payment"
                 assert receipt["provider_readiness"] == "available_for_attempt"

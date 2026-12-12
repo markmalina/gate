@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 import httpx
+from app.infrastructure.openai_project_budget import production_guarded
 from app.application.beta_material import BetaMaterialJob
 from docx import Document
 from openpyxl import load_workbook  # type: ignore[import-untyped]
@@ -135,6 +136,8 @@ class OpenAIBetaMaterialExtractor:
         raise BetaMaterialProviderError("beta_material_format_unsupported")
 
     async def _transcribe(self, content: bytes) -> str:
+        if production_guarded():
+            raise BetaMaterialProviderError("openai_unmetered_route_disabled")
         response = await self._client.post(
             f"{self._api_base_url}/audio/transcriptions",
             headers={"Authorization": f"Bearer {self._api_key}"},
@@ -169,6 +172,8 @@ class OpenAIBetaMaterialExtractor:
                 "filename": file_name or "document.pdf",
                 "file_data": f"data:{mime_type};base64,{encoded}",
             }
+        if production_guarded():
+            raise BetaMaterialProviderError("openai_unmetered_route_disabled")
         response = await self._client.post(
             f"{self._api_base_url}/responses",
             headers={
@@ -227,6 +232,8 @@ class OpenAIBetaMaterialStructurer:
     async def structure(
         self, *, media_kind: str, extracted_text: str
     ) -> str:
+        if production_guarded():
+            raise BetaMaterialProviderError("openai_unmetered_route_disabled")
         response = await self._client.post(
             f"{self._api_base_url}/responses",
             headers={

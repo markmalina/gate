@@ -41,6 +41,7 @@ from app.infrastructure.beta_connector_binding import (
 )
 from app.infrastructure.beta_space import reconcile_beta_katya_space_binding
 from app.infrastructure.database import DatabaseRuntime, database_runtime_lifespan
+from app.infrastructure.openai_project_budget import ProjectBudget, bind_project_budget
 from app.infrastructure.readiness import build_readiness_service
 from app.services.telegram import TelegramClient, build_telegram_http_client
 from app.services.telegram_alpha_webhook import (
@@ -267,6 +268,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     _app.state.worker_health_registry = worker_health
     async with database_runtime_lifespan(settings.database_url) as database_runtime:
         _app.state.database_runtime = database_runtime
+        production_budget = getattr(settings, "gate_env", "") == "production"
+        if production_budget:
+            bind_project_budget(
+                ProjectBudget(database_runtime.session_factory, settings.gate_workspace_id)
+            )
         try:
             if getattr(settings, "gate_become_connector_enabled", False):
                 await reconcile_become_connector_binding(
@@ -367,6 +373,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         if hasattr(_app.state, "http_client"):
                             delattr(_app.state, "http_client")
         finally:
+            if production_budget:
+                bind_project_budget(None)
             delattr(_app.state, "database_runtime")
             delattr(_app.state, "worker_health_registry")
 
