@@ -777,3 +777,143 @@ async def test_parent_disagreement_blocks_before_initial_cleanup(factory, proble
     async with factory() as s:
         current = await s.get(PhoneCallRecording, row.id)
         assert current.data == DATA and current.original_receipt is None
+
+
+def test_contiguous_reserve_excludes_gaps_partial_files_and_other_timelines():
+    from app.worker.audio_initial_wal import SEGMENT, contiguous_bytes, required_wal
+
+    current = "0000000100000003000000FF"
+    nxt = "000000010000000400000000"
+    files = [
+        (current, SEGMENT),
+        (nxt, SEGMENT - 1),
+        ("000000010000000400000001", SEGMENT),
+        ("000000020000000400000000", SEGMENT),
+        (nxt + ".partial", SEGMENT),
+    ]
+    assert contiguous_bytes(current, 91, files) == SEGMENT - 91
+    assert contiguous_bytes(current, SEGMENT, files + [(nxt, SEGMENT)]) == 2 * SEGMENT
+    with pytest.raises(UnsafeOriginal):
+        contiguous_bytes(nxt, 0, files)
+    assert required_wal(32 * 2**20) == 64 * 2**20
+
+
+def test_series_binds_each_singleton_and_exact_order():
+    from app.worker.audio_initial_wal import Item, ReviewedSeries, plan_hash
+
+    def item(kind):
+        return Item(
+            kind=kind,
+            id=uuid4(),
+            size=17,
+            file_id="id:test",
+            revision="version",
+            fingerprint="a" * 64,
+        )
+
+    a, b = item("watch"), item("call")
+    group = ReviewedSeries(
+        items=(a, b),
+        records=2,
+        total_bytes=34,
+        without_backup="989-before-988",
+        approved=digest((plan_hash(a) + plan_hash(b)).encode()),
+    )
+    group.verify()
+    for change in (
+        {"records": 1},
+        {"total_bytes": 35},
+        {"approved": "0" * 64},
+        {"items": (b, a)},
+        {"items": (a, a)},
+        {"items": (a, b.model_copy(update={"revision": "new"}))},
+    ):
+        with pytest.raises(UnsafeOriginal, match="different_series"):
+            group.model_copy(update=change).verify()
+    for bad in (item("voice"), a.model_copy(update={"parent_digest": "a" * 64})):
+        with pytest.raises(UnsafeOriginal, match="different_series"):
+            group.model_copy(
+                update={
+                    "items": (bad, b),
+                    "approved": digest((plan_hash(bad) + plan_hash(b)).encode()),
+                }
+            ).verify()
+
+
+@pytest.mark.anyio
+async def test_metered_initial_real_pg_rollback_and_readback(factory, monkeypatch):
+    from app.worker import audio_initial_wal as wal
+    from pydantic import ValidationError
+
+    row = call()
+    row.source_path = "/Alpha/Calls/synthetic.ogg"
+    row.data = os.urandom(2**20 + 1)
+    row.size_bytes = len(row.data)
+    row.sha256 = digest(row.data)
+    meta = {**META, "path_lower": row.source_path.lower(), "size": row.size_bytes}
+    async with factory.begin() as s:
+        s.add(row)
+    async with factory() as s:
+        _, covered = await snapshot(s, SETTINGS, Selection(kind="call", id=row.id))
+
+    def respond(req):
+        if req.url.path.endswith("/download"):
+            return httpx.Response(
+                200, headers={"Dropbox-API-Result": json.dumps(meta)}, content=row.data
+            )
+        assert req.url.path.endswith("/get_metadata")
+        if json.loads(req.content)["path"] == "/alpha/calls":
+            return httpx.Response(200, json={".tag": "folder", "path_lower": "/alpha/calls"})
+        return httpx.Response(200, json=meta)
+
+    async def sample(needed):
+        assert needed == wal.required_wal(row.size_bytes)
+        async with factory() as s:
+            lsn = await s.scalar(text("select pg_current_wal_insert_lsn()::text"))
+        return wal.VolumeSample(free_bytes=144 * wal.MIB, measured_at=datetime.now(UTC), lsn=lsn)
+
+    async def stale(needed):
+        return (await sample(needed)).model_copy(update={"measured_at": OLD})
+
+    async def external(r, settings):
+        assert r.data is None and r.original_receipt["initial_without_backup"] == "989"
+        return row.data
+
+    with pytest.raises(ValidationError):
+        wal.VolumeSample(free_bytes=144 * wal.MIB - 1, measured_at=NOW, lsn="0/0")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        store = Originals(http, "test")
+        item = await prepare(factory, SETTINGS, store, covered)
+        batch = wal.one_plan(item)
+        group = wal.ReviewedSeries(
+            items=(item,),
+            records=1,
+            total_bytes=row.size_bytes,
+            without_backup="989-before-988",
+            approved=digest(wal.plan_hash(item).encode()),
+        )
+
+        async def run(read=sample):
+            return await wal.apply_series(factory, SETTINGS, store, group, read)
+
+        standard = Permit(batch=batch, **(await sample(wal.required_wal(item.size))).model_dump())
+        async with factory() as s:
+            with pytest.raises(UnsafeOriginal, match="reserve_unconfirmed"):
+                await standard.guard(s)
+        with pytest.raises(UnsafeOriginal, match="reserve_unconfirmed"):
+            await run(stale)
+
+        # A newly created CI cluster may only have one segment. Control available
+        # capacity while retaining real LSN, SQL, database locks and flushes.
+        capacity = iter((0, 64 * wal.MIB, 64 * wal.MIB, wal.TAIL - 1))
+        monkeypatch.setattr(wal, "contiguous_bytes", lambda *args: next(capacity))
+        for _ in range(2):
+            with pytest.raises(UnsafeOriginal, match="wal_capacity"):
+                await run()
+            async with factory() as s:
+                current = await s.get(PhoneCallRecording, row.id)
+                assert current.data == row.data and current.original_receipt is None
+        monkeypatch.setattr(wal, "contiguous_bytes", lambda *args: 64 * wal.MIB)
+        monkeypatch.setattr(wal, "original_bytes", external)
+        assert await run() == row.size_bytes
+        assert await run() == 0
