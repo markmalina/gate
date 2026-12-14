@@ -21,6 +21,7 @@ from app.personal_telegram.dialog_catalog import (
     normalize,
 )
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
+from app.personal_telegram.ru_formatting import TextEntity, observed
 from app.personal_telegram.rx_contract import RxInput
 from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.rx_telegram import _file
@@ -28,6 +29,7 @@ from app.personal_telegram.saved_messages_read import is_owned_saved_message
 
 HISTORY_TOOL = "gate_personal_ru_messages"
 HISTORY_PATH = "/gate-m/personal/ru-messages"
+HISTORY_ENTITIES_HEADER = "X-Gate-History-Entities"
 HISTORY_STOP_HEADER = "X-Gate-History-Stop"
 INBOX_TOOL = "gate_personal_ru_inbox"
 _SCAN_PAGE = 50
@@ -167,6 +169,9 @@ class HistoryItem(RxInput):
     kind: MessageKind
     text: str | None = Field(default=None, max_length=4096)
     caption: str | None = Field(default=None, max_length=4096)
+    entities: list[TextEntity] | None = Field(
+        default=None, max_length=100, exclude_if=lambda value: value is None,
+    )
     protected: bool
     reply_to: str | None = None
     forwarded_from: Literal["person", "channel", "hidden"] | None = None
@@ -269,6 +274,8 @@ class ResolvedHistory:
     channel_grant: ChannelGrant | None = None
     channel_text_reason: str = "content_not_granted"
     owner_view: bool = False
+    display_name: str | None = None
+    topic_title: str | None = None
 
 
 def parse_group_message_link(link: str) -> tuple[int | str, int, int | None]:
@@ -373,7 +380,7 @@ def target_from_message_ref(ref: str, tokens: RxTokens) -> tuple[HistoryTarget, 
         raise CommandRuntimeError("history_message_ref_invalid_or_expired") from None
 
 
-def _ref(tokens: RxTokens, target: HistoryTarget, message_id: int) -> str:
+def message_reference(tokens: RxTokens, target: HistoryTarget, message_id: int) -> str:
     return tokens.encode({
         "purpose": "ru-history-message-v1", "target": target.dump(), "id": message_id,
     })
@@ -706,7 +713,7 @@ def _project(
         "purpose": "ru-history-author-v1", "peer": target.peer_id, "sender": sender_id,
     })
     return HistoryItem(
-        message_ref=_ref(tokens, target, row.id), message_id=row.id, chat=target.entry,
+        message_ref=message_reference(tokens, target, row.id), message_id=row.id, chat=target.entry,
         sent_at=row.date.astimezone(UTC), edited_at=getattr(row, "edit_date", None),
         direction="outgoing" if row.out or owned_saved else "incoming", author=author,
         author_ref=author_ref, kind=kind,
@@ -714,7 +721,7 @@ def _project(
         if share and grant is None else None,
         text=content if kind == "text" else None,
         caption=content if kind not in {"text", "service"} else None, protected=restricted,
-        reply_to=_ref(tokens, target, reply_id) if same_peer and type(reply_id) is int
+        reply_to=message_reference(tokens, target, reply_id) if same_peer and type(reply_id) is int
         and 0 < reply_id <= _MAX_ID else None,
         forwarded_from=kind_of_origin, album_id=str(album) if album is not None else None,
         link=link, topic=topic,
@@ -936,11 +943,18 @@ async def _read_history(
             client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
             owner_view=query.owner_view,
         )
-        exact = _project(
-            dialog, await exact_message(client, dialog, message_id), tokens,
-            requested_thread=requested_thread,
-        )
+        row = await exact_message(client, dialog, message_id)
+        exact = _project(dialog, row, tokens, requested_thread=requested_thread)
         assert exact is not None
+        # Hidden link targets must not leak via restricted text, feeds or channel grants.
+        if (query.message_ref and exact.direction == "outgoing" and exact.text
+                and exact.text == row.message and dialog.channel_grant is None):
+            spans = observed(row)
+            if len(spans) <= 100 and all(
+                len(e.get("url", "")) <= 2048 and len(e.get("language", "")) <= 64
+                for e in spans
+            ):
+                exact.entities = [TextEntity.model_validate(e) for e in spans]
         return HistoryPage(
             state="ok", items=[exact], coverage="complete", next_cursor=None,
             scanned=1, history_rpc_count=dialog.rpc_count + 1, applied={},

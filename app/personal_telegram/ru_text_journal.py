@@ -1,4 +1,4 @@
-"""A durable plain-text operation in the existing RU PostgreSQL journal."""
+"""A durable text operation in the existing RU PostgreSQL journal."""
 
 from __future__ import annotations
 
@@ -202,7 +202,7 @@ class RuTextJournal(RxOperations):
         self, operation: UUID, *, state: str, code: str | None = None,
         telegram_id: int | None = None, sent_at: datetime | None = None,
         wait_code: str | None = None, wait_seconds: int | None = None,
-        forward_confirmed: dict[int, datetime] | None = None,
+        forward_confirmed: dict[int, datetime] | None = None, message_ref: str | None = None,
     ) -> dict[str, Any]:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
@@ -245,6 +245,8 @@ class RuTextJournal(RxOperations):
             if sent_at is not None and telegram_id is not None:
                 row.telegram_sent_at = sent_at
                 row.receipt_ref = f"telegram_{telegram_id}"
+                if message_ref is not None:
+                    receipt["message_ref"] = message_ref
                 receipt.update(
                     telegram_message_ids=[telegram_id], telegram_sent_at=sent_at.isoformat(),
                 )

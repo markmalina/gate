@@ -2,8 +2,9 @@
 
 from typing import Annotated
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
+from app.personal_telegram.ru_formatting import Entities, RichBlock, TextEntity, TextFormat, render
 from app.personal_telegram.rx_contract import RxInput, WorkFile
 
 TEXT_PATH = "/gate-m/personal/ru-text"
@@ -24,7 +25,12 @@ VIDEO_SESSION_TIMEOUT = 24
 class TextPrepare(RxInput):
     request_key: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,96}$")
     peer_ref: str = Field(min_length=1, max_length=1600)
-    text: str = Field(min_length=1, max_length=4096, pattern=r"\S")
+    text_format: TextFormat = "plain"
+    text: str | None = Field(default=None, min_length=1, max_length=65536)
+    entities: list[TextEntity] | None = Field(default=None, min_length=1, max_length=100)
+    rich_text: list[RichBlock] | None = Field(default=None, min_length=1, max_length=100)
+    require_owner_pair: bool = Field(default=False, strict=True)
+    _rendered: tuple[str, Entities] = PrivateAttr()
     reply_to: str | None = Field(default=None, min_length=1, max_length=3200)
     topic_ref: str | None = Field(default=None, min_length=1, max_length=3200)
 
@@ -32,7 +38,12 @@ class TextPrepare(RxInput):
     def one_anchor(self) -> "TextPrepare":
         if self.reply_to is not None and self.topic_ref is not None:
             raise ValueError("The reply supplies its own topic")
+        self._rendered = render(self.text_format, self.text, self.entities, self.rich_text)
         return self
+
+    @property
+    def rendered(self) -> tuple[str, Entities]:
+        return self._rendered
 
 
 class ForwardPrepare(RxInput):

@@ -89,6 +89,7 @@ from app.personal_telegram.ru_group_attachment import (
     GroupAttachmentRead,
 )
 from app.personal_telegram.ru_history import (
+    HISTORY_ENTITIES_HEADER,
     HISTORY_PATH,
     HISTORY_STOP_HEADER,
     HISTORY_TOOL,
@@ -865,6 +866,9 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 except RuReadLimited as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.retry_after}
                 result = page_history.model_dump(mode="json")
+                if request.headers.get(HISTORY_ENTITIES_HEADER) != "1":
+                    for item in result["items"]:
+                        item.pop("entities", None)
                 if isinstance(page_history, HistoryPage) and page_history.coverage in {
                     "complete", "count_limit",
                 }:

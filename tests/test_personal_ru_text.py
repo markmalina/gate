@@ -70,6 +70,10 @@ class Telegram(FakeTelegram):
         return types.User(peer.user_id, bot=peer.user_id == BOT)
 
     async def __call__(self, request):
+        if isinstance(request, functions.messages.GetChatsRequest):
+            return types.messages.Chats([
+                types.Chat(GROUP, CONTROL_GROUP_TITLE, types.ChatPhotoEmpty(), 2, NOW, 1),
+            ])
         if not isinstance(request, functions.messages.SendMessageRequest):
             return await super().__call__(request)
         self.sent.append(request)
@@ -82,7 +86,9 @@ class Telegram(FakeTelegram):
         reply = None
         if request.reply_to:
             reply = types.MessageReplyHeader(reply_to_msg_id=request.reply_to.reply_to_msg_id)
-        self.rows.append(message(number, peer, text=request.message, out=True, reply_to=reply))
+        self.rows.append(message(
+            number, peer, text=request.message, out=True, reply_to=reply, entities=request.entities,
+        ))
         if self.lose_receipt:
             return types.Updates(
                 [types.UpdateMessageID(number, request.random_id + 1)], [], [], NOW, 1
@@ -429,7 +435,10 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         monkeypatch.setattr(ru_document_bridge, "probe_mp4", probe)
     else:
         telegram = Telegram()
-        query = prepare("wire")
+        query = prepare(
+            "wire", types.PeerChat(GROUP), "group", CONTROL_GROUP_TITLE, text_format="rich_text",
+            text=None, rich_text=[{"type": "heading", "runs": [{"text": "Пример 🚀"}]}],
+        )
         prepare_name = TEXT_PREPARE
         send_calls = telegram.sent
     settings = Settings(
@@ -459,6 +468,11 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
     async def run(action, **kwargs):
         return await telegram.run(action)
 
+    async def read_once(request, tokens, **kwargs):
+        from app.personal_telegram.ru_history import read_ru_history
+
+        return await read_ru_history(telegram, request, tokens, owner_id=OWNER, **kwargs)
+
     class StoreProxy:
         def __getattr__(self, name):
             return getattr(journal.store, name)
@@ -470,11 +484,11 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         for_client=lambda _: None,
         store=StoreProxy(),
         check_binding=check_binding,
-        _read_worker=lambda *_: SimpleNamespace(ru_text_once=run),
+        _read_worker=lambda *_: SimpleNamespace(ru_text_once=run, read_ru_history_once=read_once),
     )
     config = SimpleNamespace(
         bridge_token=SecretStr("q" * 43),
-        ru_text_enabled=True,
+        ru_text_enabled=True, ru_history_enabled=True,
         oauth_settings=lambda: None,
         oauth_owner_subject=None,
         expected_provider_owner=OWNER,
@@ -557,7 +571,17 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         assert not send_calls and not accepted
         calls.clear()
 
+        if kind == "text":
+            bad = await call(prepare_name, {
+                "request_key": "bad", "peer_ref": args["peer_ref"], "text_format": "rich_text",
+                "rich_text": [{"type": "table", "runs": [{"text": "private text"}]}],
+            })
+            assert bad["isError"] and bad["structuredContent"]["sent"] is False
+            assert "rich_text.0.type" in bad["content"][0]["text"]
+            assert "private text" not in str(bad) and not calls
         draft = (await call(prepare_name, args))["structuredContent"]
+        if kind == "text":
+            assert draft["text"] == "Пример 🚀" and draft["entities"][0]["type"] == "bold"
         operation = {"operation_id": draft["operation_id"]}
         result = await call(execute_name, {"approval": draft["approval"], **execute_files})
         assert not result["isError"]
@@ -575,6 +599,15 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
                 **result["structuredContent"], "result_arguments": operation,
             }
         stored = await asyncio.gather(call(result_name, operation), call(result_name, operation))
+        if kind == "text":
+            from app.personal_telegram.ru_history import HISTORY_TOOL
+
+            exact = await call(HISTORY_TOOL, {
+                "message_ref": accepted[0]["message_ref"], "owner_view": True,
+            })
+            item, = exact["structuredContent"]["items"]
+            assert item["text"] == draft["text"]
+            assert item["entities"][0]["type"] == "bold"
     assert len(accepted) == 1 and accepted[0]["state"] == "succeeded"
     assert all(receipt["structuredContent"] == accepted[0] for receipt in stored)
     assert calls.count(prepare_name) == calls.count(execute_name) == 1
