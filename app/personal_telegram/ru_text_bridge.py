@@ -13,6 +13,7 @@ from app.personal_telegram.command_store import RuntimeOperationRow, _utc
 from app.personal_telegram.ru_forward_telegram import TelegramRuForward
 from app.personal_telegram.ru_history import (
     HistoryTarget,
+    message_reference,
     target_from_message_ref,
     target_from_peer_ref,
 )
@@ -88,21 +89,29 @@ class RuTextBridge:
 
     async def prepare(self, query: TextPrepare) -> dict[str, Any]:
         target = target_from_peer_ref(query.peer_ref, self.refs)
+        text, entities = query.rendered
         draft = TextDraft(
-            target, query.text, self.anchor_id(query.reply_to, target),
-            self.anchor_id(query.topic_ref, target),
+            target, text, self.anchor_id(query.reply_to, target),
+            self.anchor_id(query.topic_ref, target), entities, query.require_owner_pair,
         )
         operation = self.operation_id(query.request_key)
         peer_key = text_peer(target).key
-        fingerprint = hashlib.sha256(canonical([
+        intent: list[Any] = [
             peer_key, target.entry.kind, draft.text, draft.reply_id, draft.topic_root,
-        ])).hexdigest()
+        ]
+        if query.text_format != "plain" or draft.require_owner_pair:
+            intent.extend([query.text_format, entities, draft.require_owner_pair])
+        fingerprint = hashlib.sha256(canonical(intent)).hexdigest()
         row = await self.journal.lookup(operation)
         if row is None:
-            _, topic = await self.with_telegram(lambda telegram: telegram.check(draft))
+            dialog, topic = await self.with_telegram(lambda telegram: telegram.check(draft))
             row = await self.journal.prepare_draft(operation, fingerprint, peer_key, {
                 "target": target.dump(), "text": draft.text, "topic_root": draft.topic_root,
+                "entities": list(entities),
                 "receipt": {
+                    "text_format": query.text_format,
+                    "require_owner_pair": draft.require_owner_pair,
+                    "display_name": dialog.display_name, "topic_title": dialog.topic_title,
                     "account": "RU", "target_ref": query.peer_ref, "peer_kind": target.entry.kind,
                     "label": target.entry.label, "reply_to": draft.reply_id, "topic_id": topic,
                     "telegram_message_ids": [],
@@ -153,13 +162,16 @@ class RuTextBridge:
         if row.state != "prepared" or _utc(row.expires_at) <= utc_now():
             return await self.journal.result(row.id)
         data = self.journal.meta(row)
+        # A previous worker cannot consume a formatted approval and send plain text.
+        version = "ru-text-v2" if "entities" in data else "ru-text-v1"
         return {
             **self.journal.public(row),
             "approval": self.journal.tokens.encode({
-                "purpose": "ru-text-v1", "operation": row.id.hex, "digest": fingerprint,
+                "purpose": version, "operation": row.id.hex, "digest": fingerprint,
             }),
             "expires_at": _utc(row.expires_at).isoformat(),
-            **({"text": data["text"]} if "text" in data else {}),
+            **({"text": data["text"], "entities": data.get("entities", [])}
+               if "text" in data else {}),
         }
 
     async def reconcile(self, operation: UUID, receipt: dict[str, Any]) -> dict[str, Any]:
@@ -198,6 +210,7 @@ class RuTextBridge:
             return receipt
         return await self.journal.settle(
             operation, state="succeeded", telegram_id=message_id, sent_at=sent_at,
+            message_ref=message_reference(self.refs, draft.target, message_id),
         )
 
     async def execute(self, approval: str) -> dict[str, Any]:
@@ -209,7 +222,8 @@ class RuTextBridge:
 
         try:
             ticket = self.journal.tokens.decode(approval)
-            if ticket["purpose"] != "ru-text-v1" or not isinstance(ticket["digest"], str):
+            if (ticket["purpose"] not in ("ru-text-v1", "ru-text-v2")
+                    or not isinstance(ticket["digest"], str)):
                 raise ValueError("Wrong ticket")
             operation = UUID(hex=ticket["operation"])
         except (CommandRuntimeError, KeyError, TypeError, ValueError):
@@ -233,7 +247,11 @@ class RuTextBridge:
         async def dispatch(telegram: TelegramRuText) -> None:
             nonlocal armed, in_send_rpc, telegram_id, sent_at
             dialog, topic = await telegram.check(draft)
-            if topic != receipt["topic_id"]:
+            if "display_name" in receipt and dialog.display_name != receipt["display_name"]:
+                raise CommandRuntimeError("ru_text_destination_changed")
+            if topic != receipt["topic_id"] or (
+                "topic_title" in receipt and dialog.topic_title != receipt["topic_title"]
+            ):
                 raise CommandRuntimeError("ru_text_topic_changed")
             random_id = self.journal.random_ids(operation, 1)[0]
             await self.journal.arm(operation, random_id)
@@ -276,6 +294,8 @@ class RuTextBridge:
                     state, code = "unknown", "ru_text_delivery_unknown"
             result = await self.journal.settle(
                 operation, state=state, code=code, telegram_id=telegram_id, sent_at=sent_at,
+                message_ref=(message_reference(self.refs, draft.target, telegram_id)
+                             if sent_at and telegram_id else None),
                 wait_code=wait_code, wait_seconds=wait_seconds,
             )
         return result
@@ -392,5 +412,6 @@ def forward_candidates(data: dict[str, Any]) -> list[tuple[int, str]]:
 def restore_draft(data: dict[str, Any]) -> TextDraft:
     return TextDraft(
         HistoryTarget.load(data["target"]), data["text"], data["receipt"]["reply_to"],
-        data["topic_root"],
+        data["topic_root"], tuple(data.get("entities", ())),
+        data["receipt"].get("require_owner_pair", False),
     )

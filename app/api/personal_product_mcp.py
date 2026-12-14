@@ -61,6 +61,7 @@ from app.personal_telegram.ru_channels import (
     CHANNEL_SUMMARY_TOOL,
     ChannelPage,
 )
+from app.personal_telegram.ru_formatting import format_error
 from app.personal_telegram.ru_group_attachment import (
     ATTACHMENT_FAILURE_MESSAGES,
     ATTACHMENT_PART_TOOL,
@@ -73,6 +74,7 @@ from app.personal_telegram.ru_group_attachment import (
     GroupAttachmentQuery,
 )
 from app.personal_telegram.ru_history import (
+    HISTORY_ENTITIES_HEADER,
     HISTORY_PATH,
     HISTORY_STOP_HEADER,
     HISTORY_TOOL,
@@ -383,7 +385,8 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "returned, with part of the range still unchecked. Use a next_cursor for more. "
                 "An empty continuation page does not erase earlier matches. "
                 "Report scan_limit and unverified as limits on coverage. For an exact lookup, "
-                "report only the selected message. Never marks messages read or sends."
+                "report only the selected message. For visible outgoing text, message_ref "
+                "returns supported native entities in UTF-16 units. Never marks read or sends."
             ),
             "inputSchema": HistoryQuery.model_json_schema(),
             "outputSchema": {
@@ -475,10 +478,15 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             for name in (TEXT_PREPARE, FORWARD_PREPARE, TEXT_EXECUTE, TEXT_RESULT)
         }, {
             TEXT_PREPARE: (
-                "Prepare plain text from personal Telegram RU to one explicitly selected dialog. "
-                "Use its peer_ref and the exact message_ref for replies. Reuse the request_key "
-                "for the same intent. Show the exact target, reply or topic, and text for owner "
-                "approval before execution. If the target is ambiguous, ask before proceeding."
+                "Prepare Telegram RU MTProto text for one exact peer_ref (person, group or "
+                "supergroup). Ask if ambiguous. Use text_format plain (default), markdown "
+                "(**bold**, *italic*, [link](https://example.org/)), entities (text and UTF-16 "
+                "entities) or rich_text (rich_text blocks with runs, no text field). Never "
+                "silently flatten. Optional reply_to or topic_ref is a message_ref. Reuse "
+                "request_key for one intent. Show RU, destination, topic, exact text, styles "
+                "and link targets for owner approval. For owner-only basic group tests set "
+                "require_owner_pair=true. Verify success via gate_personal_ru_messages with "
+                "message_ref and owner_view=true."
             ),
             FORWARD_PREPARE: (
                 "Prepare a native forward of one to ten selected text messages from one RU "
@@ -1093,6 +1101,7 @@ async def _dialog_bridge_response(
         headers={
             "Authorization": authorization,
             BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
+            **({HISTORY_ENTITIES_HEADER: "1"} if name == HISTORY_TOOL else {}),
         },
         json={
             "tool": name,
@@ -1342,7 +1351,12 @@ async def dialog_product_call(
         models, path, receipt_prefix, dialog = RX_INPUTS, RX_BRIDGE_PATH, "rx_", "RU ↔ RX"
     try:
         query: RxInput = models[name].model_validate(arguments)
-    except ValidationError:
+    except ValidationError as exc:
+        if name == TEXT_PREPARE and (reason := format_error(exc)):
+            return tool_error_result(
+                request_id=request_id, code="ru_text_format_invalid", message=reason,
+                details={"sent": False, "reason": reason},
+            )
         return _failure(request_id, "invalid_arguments")
     try:
         principal = await authenticate_mcp_oauth(
@@ -1365,7 +1379,7 @@ async def dialog_product_call(
         ) as client:
             response = await _dialog_bridge_response(
                 client, settings, authorization, path, name, query,
-                exclude_unset=is_catalog or is_history or is_attachment,
+                exclude_unset=is_catalog or is_history or is_attachment or name == TEXT_PREPARE,
             )
             payload = response.json()
     except (httpx.HTTPError, ValueError, RecursionError) as exc:

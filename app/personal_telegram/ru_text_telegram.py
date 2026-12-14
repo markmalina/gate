@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -10,6 +10,7 @@ from app.personal_telegram.command_scope import CommandRuntimeError, PeerIdentit
 from app.personal_telegram.dialog_catalog import CONTROL_GROUP_TITLE
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.local_runtime import _confirmed_message_id
+from app.personal_telegram.ru_formatting import Entities, native, observed
 from app.personal_telegram.ru_history import HistoryTarget, ResolvedHistory, _resolve, exact_message
 
 
@@ -30,6 +31,8 @@ class TextDraft:
     text: str
     reply_id: int | None
     topic_root: int | None
+    entities: Entities = ()
+    require_owner_pair: bool = False
 
     @property
     def anchor(self) -> int | None:
@@ -56,19 +59,26 @@ class TelegramRuText:
         self.by_id = by_id
         self.group_id = group_id
 
-    async def check_destination(self, target: HistoryTarget) -> tuple[ResolvedHistory, bool]:
+    async def check_destination(
+        self, target: HistoryTarget, *, require_owner_pair: bool = False,
+    ) -> tuple[ResolvedHistory, bool]:
         from telethon import utils
         from telethon.tl import types
         kind = target.entry.kind
+        if require_owner_pair and kind != "group":
+            raise CommandRuntimeError("ru_text_owner_pair_requires_basic_group")
         if kind == "group" and (
-            target.peer_id == self.group_id or target.entry.label == CONTROL_GROUP_TITLE
+            require_owner_pair or target.peer_id == self.group_id
+            or target.entry.label == CONTROL_GROUP_TITLE
         ):
             if self.by_id is None:
                 raise CommandRuntimeError("group_membership_unavailable")
             group = TelegramOwnerGroup(self.client, self.owner_id, target.peer_id, self.by_id)
             await group.resolve()
             await group.check_write(None)
-            dialog = ResolvedHistory(target, group.peer, self.owner_id, self.by_id, None)
+            dialog = ResolvedHistory(
+                target, group.peer, self.owner_id, self.by_id, None, display_name=group.title,
+            )
             forum = False
         else:
             # Do not use a catalog label to decide whether a peer is an enrolled control.
@@ -103,6 +113,9 @@ class TelegramRuText:
                     bool(entity.broadcast) != (kind == "channel")
                 ):
                     raise CommandRuntimeError("ru_text_peer_unavailable")
+                dialog = replace(
+                    dialog, display_name=utils.get_display_name(entity) or target.entry.label,
+                )
                 forum = bool(getattr(entity, "forum", False))
 
         return dialog, forum
@@ -110,7 +123,9 @@ class TelegramRuText:
     async def check(self, draft: TextDraft) -> tuple[ResolvedHistory, int | None]:
         from telethon.tl import functions, types
 
-        dialog, forum = await self.check_destination(draft.target)
+        dialog, forum = await self.check_destination(
+            draft.target, require_owner_pair=draft.require_owner_pair,
+        )
         if draft.anchor is None:
             return dialog, None
         source = await exact_message(self.client, dialog, draft.anchor)
@@ -128,6 +143,7 @@ class TelegramRuText:
             found = next((item for item in listing.topics if item.id == topic), None)
             if not isinstance(found, types.ForumTopic) or found.closed:
                 raise CommandRuntimeError("ru_text_topic_unavailable")
+            dialog = replace(dialog, topic_title=found.title)
         return dialog, topic
 
     async def send(
@@ -143,12 +159,16 @@ class TelegramRuText:
             )
         response = await self.client(functions.messages.SendMessageRequest(
             dialog.peer, draft.text, no_webpage=True, random_id=random_id, reply_to=reply,
+            entities=native(draft.entities) or None,
         ))
         message_id = _confirmed_message_id(response, random_id)
         return message_id if message_id is not None and message_id < 2**31 - 1 else None
 
     async def reconcile(self, draft: TextDraft, topic: int | None, message_id: int) -> datetime:
-        dialog = await self.resolve_readback(draft.target)
+        if draft.require_owner_pair:
+            dialog, _ = await self.check_destination(draft.target, require_owner_pair=True)
+        else:
+            dialog = await self.resolve_readback(draft.target)
         return await self.verify(dialog, draft, topic, message_id)
 
     async def resolve_readback(self, target: HistoryTarget) -> ResolvedHistory:
@@ -182,6 +202,7 @@ class TelegramRuText:
             not isinstance(row, types.Message)
             or not outgoing
             or row.message != draft.text
+            or observed(row) != draft.entities
             or getattr(reply, "reply_to_msg_id", None) != draft.anchor
             or (reply_peer is not None and utils.get_peer_id(reply_peer) != draft.target.peer_id)
             or (topic is not None and _topic_of(row) != topic)
