@@ -77,6 +77,8 @@ from app.api.personal_command_mcp import (
     personal_command_call,
     personal_command_tools,
 )
+from app.api.personal_sender_mcp import sender_call, sender_tools
+from app.personal_telegram.sender_contract import SENDER_INPUTS
 from app.api.mcp_status import build_status_snapshot, format_status_text
 from app.api.mcp_watch_voice_work import (
     SCOPE as WATCH_WORK_SCOPE,
@@ -347,6 +349,8 @@ async def mcp_endpoint(
             return await group_attachment_part_call(settings, request_id, arguments, authorization)
         if tool_name == SAVED_MEDIA_CHUNK_TOOL:
             return await saved_media_chunk_call(settings, request_id, arguments, authorization)
+        if isinstance(tool_name, str) and tool_name in SENDER_INPUTS:
+            return await sender_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and (
             tool_name in RX_INPUTS or tool_name in BY_INPUTS or tool_name in GROUP_INPUTS
             or tool_name in OWNER_MEDIA_INPUTS
@@ -895,6 +899,7 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
         _gate_beta_get_provider_probe_tool(settings),
         *personal_command_tools(settings),
         *product_tools(settings),
+        *sender_tools(settings),
     ]
 
 

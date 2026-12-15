@@ -117,7 +117,7 @@ async def test_recovery_stages_only_the_original_owner_after_disconnect(
         def is_connected(self):
             return False
 
-    async def authorize(self, client):
+    async def authorize(self, client, phone_number):
         events.append("owner_confirmation")
 
     def deny_save(*args, **kwargs):
@@ -236,7 +236,7 @@ async def test_recovery_resumes_worker_after_committed_activation_and_restart(
         def is_connected(self):
             return False
 
-    async def authorize(self, client):
+    async def authorize(self, client, phone_number):
         calls.append("login_confirm")
 
     async def observe_activation(self, vault, key):
