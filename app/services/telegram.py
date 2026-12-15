@@ -42,11 +42,13 @@ class TelegramApiError(RuntimeError):
         error_code: int | None,
         description: str,
         http_status: int | None = None,
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(description)
         self.error_code = error_code
         self.description = description
         self.http_status = http_status
+        self.retry_after = retry_after
 
 
 class TelegramClient:
@@ -532,8 +534,11 @@ class TelegramClient:
                 if isinstance(raw_description, str) and raw_description.strip()
                 else "Telegram API did not confirm delivery"
             )
+            parameters = result.get("parameters")
+            wait = parameters.get("retry_after") if isinstance(parameters, dict) else None
             raise TelegramApiError(
                 error_code=error_code,
+                retry_after=wait if type(wait) is int and 0 < wait < 2**31 else None,
                 description=description[:512],
                 http_status=response.status_code,
             )

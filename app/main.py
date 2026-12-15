@@ -23,6 +23,7 @@ from app.api.health_routes import router as health_router
 from app.api.mcp_metadata_routes import router as mcp_metadata_router
 from app.api.mcp_transcription_routes import router as mcp_router
 from app.api.owner_one_off_transcription import router as owner_one_off_transcription_router
+from app.api.ru_group_attachment import router as ru_group_attachment_router
 from app.api.routes import router
 from app.api.sprint12_routes import router as sprint12_router
 from app.api.telegram_ingress import include_telegram_ingress
@@ -40,6 +41,7 @@ from app.infrastructure.beta_connector_binding import (
 )
 from app.infrastructure.beta_space import reconcile_beta_katya_space_binding
 from app.infrastructure.database import DatabaseRuntime, database_runtime_lifespan
+from app.infrastructure.openai_project_budget import ProjectBudget, bind_project_budget
 from app.infrastructure.readiness import build_readiness_service
 from app.services.telegram import TelegramClient, build_telegram_http_client
 from app.services.telegram_alpha_webhook import (
@@ -54,6 +56,7 @@ from app.services.telegram_become_webhook import (
 from app.services.telegram_webhook import reconcile_telegram_webhook_with_retries
 from app.worker.alpha_transcriptions import run_alpha_transcription_worker_loop
 from app.worker.beta_space import run_beta_space_worker_loop
+from app.worker.openai_recovery import run_batch
 from app.worker.reply_sequences import run_reply_sequence_worker_loop
 from app.worker.reply_documents import run_reply_document_cleanup_loop
 from app.worker.dropbox_calls import run_dropbox_call_worker_loop
@@ -149,6 +152,19 @@ def _start_audio_workers(
     dropbox_call_worker_enabled: bool,
     dropbox_call_wake_event: asyncio.Event,
 ) -> None:
+    permit = getattr(settings, "gate_audio_retention_permit", None)
+    if getattr(settings, "gate_audio_retention_poll", False):
+        from app.worker.audio_retention import retention_loop
+
+        tasks["audio_retention"] = asyncio.create_task(
+            retention_loop(settings, database_runtime.session_factory)
+        )
+    elif permit and permit.get_secret_value():
+        from app.worker.audio_retention import process_approved_batch
+
+        tasks["audio_retention"] = asyncio.create_task(
+            process_approved_batch(settings, database_runtime.session_factory)
+        )
     if getattr(settings, "gate_watch_voice_enabled", False):
         tasks["watch_voice"] = asyncio.create_task(
             run_watch_voice_worker_loop(
@@ -196,8 +212,10 @@ def _start_audio_workers(
 async def _stop_workers(tasks: dict[str, asyncio.Task[None]]) -> None:
     # Stop consumers before releasing the shared HTTP client and database.
     for name in (
+        "archive990",
         "beta_space",
         "alpha_transcription",
+        "audio_retention",
         "watch_wake",
         "watch_mark",
         "watch_archive",
@@ -241,6 +259,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     watch_update_wake = (
         watch_mark_wake if getattr(settings, "gate_watch_mark_updates_enabled", False) else None
     )
+    _app.state.watch_update_wake = watch_update_wake
     watch_archive_wake = (
         asyncio.Event()
         if watch_wake_enabled and getattr(settings, "gate_watch_webhook_archive_enabled", False)
@@ -265,6 +284,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     _app.state.worker_health_registry = worker_health
     async with database_runtime_lifespan(settings.database_url) as database_runtime:
         _app.state.database_runtime = database_runtime
+        production_budget = getattr(settings, "gate_env", "") == "production"
         try:
             if getattr(settings, "gate_become_connector_enabled", False):
                 await reconcile_become_connector_binding(
@@ -296,6 +316,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         api_base_url=api_base_url,
                         http_client=http_client,
                     )
+                    if production_budget:
+                        bind_project_budget(ProjectBudget(
+                            database_runtime.session_factory, settings.gate_workspace_id,
+                            _app.state.telegram_client if (
+                                settings.gate_send_enabled and settings.gate_account_ru_send_enabled
+                                and api_base_url == "https://api.telegram.org"
+                            ) else None,
+                        ))
                     if getattr(settings, "gate_beta_connector_enabled", False):
                         _app.state.beta_telegram_client = TelegramClient(
                             credential=settings.telegram_beta_bot_token.get_secret_value(),
@@ -349,6 +377,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         dropbox_call_worker_enabled=dropbox_call_worker_enabled,
                         dropbox_call_wake_event=_app.state.dropbox_call_wake_event,
                     )
+                    if production_budget and getattr(settings, "gate_archive_990_grant", ""):
+                        tasks["archive990"] = asyncio.create_task(
+                            run_batch(settings, database_runtime.session_factory, http_client)
+                        )
                     yield
                 finally:
                     try:
@@ -365,6 +397,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         if hasattr(_app.state, "http_client"):
                             delattr(_app.state, "http_client")
         finally:
+            if production_budget:
+                bind_project_budget(None)
             delattr(_app.state, "database_runtime")
             delattr(_app.state, "worker_health_registry")
 
@@ -471,6 +505,7 @@ def create_app() -> FastAPI:
     app.include_router(dropbox_call_router)
     app.include_router(mcp_metadata_router)
     app.include_router(mcp_router)
+    app.include_router(ru_group_attachment_router)
     app.include_router(owner_one_off_transcription_router)
     app.include_router(alpha_admin_router)
     app.include_router(beta_checkpoint_router)

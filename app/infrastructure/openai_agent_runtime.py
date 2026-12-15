@@ -22,6 +22,7 @@ from app.application.alpha_shadow_worker import (
     FixtureOnlyAlphaRuntimeFactory,
 )
 from app.application.instruction_bundles import LoadedInstructionBundle
+from app.infrastructure.openai_project_budget import production_guarded
 
 _OPENAI_RUNTIME_PROFILE = "openai-responses-v1"
 _MAX_PROVIDER_BODY_BYTES = 1_000_000
@@ -120,6 +121,8 @@ class OpenAIResponsesAgentRuntime(AgentRuntimePort):
             },
         }
         try:
+            if production_guarded():
+                raise OpenAIAgentRuntimeError("openai_unmetered_route_disabled")
             response = await self._http_client.post(
                 f"{self._api_base_url}/responses",
                 headers={

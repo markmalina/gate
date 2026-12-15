@@ -61,7 +61,20 @@ from app.personal_telegram.ru_channels import (
     CHANNEL_SUMMARY_TOOL,
     ChannelPage,
 )
+from app.personal_telegram.ru_formatting import format_error
+from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_FAILURE_MESSAGES,
+    ATTACHMENT_PART_TOOL,
+    ATTACHMENT_PATH,
+    ATTACHMENT_REF_HEADER,
+    ATTACHMENT_TOOL,
+    GroupAttachmentMetadata,
+    GroupAttachmentPart,
+    GroupAttachmentPartData,
+    GroupAttachmentQuery,
+)
 from app.personal_telegram.ru_history import (
+    HISTORY_ENTITIES_HEADER,
     HISTORY_PATH,
     HISTORY_STOP_HEADER,
     HISTORY_TOOL,
@@ -72,12 +85,20 @@ from app.personal_telegram.ru_history import (
     McpHistoryPage,
 )
 from app.personal_telegram.ru_text_contract import (
+    DOCUMENT_EXECUTE,
+    DOCUMENT_PREPARE,
+    DOCUMENT_RESULT,
     FORWARD_PREPARE,
     TEXT_EXECUTE,
     TEXT_INPUTS,
     TEXT_PATH,
     TEXT_PREPARE,
     TEXT_RESULT,
+    VIDEO_EXECUTE,
+    VIDEO_EXECUTE_TIMEOUT,
+    VIDEO_INPUTS,
+    VIDEO_PREPARE,
+    VIDEO_RESULT,
 )
 from app.personal_telegram.rx_contract import (
     RX_BRIDGE_PATH,
@@ -143,6 +164,7 @@ READ_RATE_LIMIT_SCHEMA = {
     "properties": {
         "error": {"enum": [
             "dialog_catalog_rate_limited", "group_directory_rate_limited", "history_rate_limited",
+            "group_attachment_rate_limited",
         ]},
         "sent": {"const": False},
         "retry_after": {"type": "integer", "minimum": 1},
@@ -168,6 +190,8 @@ PRODUCT_READ_TOOLS: dict[
 ] = {**READ_INPUTS, **HISTORY_INPUTS}
 DIALOG_EXECUTE_RESULTS = {
     TEXT_EXECUTE: TEXT_RESULT,
+    DOCUMENT_EXECUTE: DOCUMENT_RESULT,
+    VIDEO_EXECUTE: VIDEO_RESULT,
     RX_EXECUTE: RX_RESULT,
     BY_EXECUTE: BY_RESULT,
     GROUP_EXECUTE: GROUP_RESULT,
@@ -187,6 +211,7 @@ PRE_DISPATCH_ERRORS = frozenset({
     "rx_work_file_name_invalid", "ru_text_rate_limited", "rx_rate_limited",
     "rx_acceptance_expired", "rx_acceptance_limit", "ru_text_reconciliation_required",
     "rx_delivery_reconciliation_required",
+    "ru_document_files_changed",
 })
 EXECUTE_RECEIPT_GUIDANCE = (
     " Keep operation_id from prepare. If the outcome is uncertain, report «Исход уточняется» "
@@ -341,24 +366,74 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             "description": (
                 "Read bounded history or one exact message in selected Telegram RU dialogs. "
                 "Pass one peer_ref, two or three explicitly selected peer_refs, one "
-                "message_ref, or the last next_cursor. Use cursor alone for more. "
+                "message_ref, one Telegram group message_link with owner_view=true, "
+                "or the last next_cursor. Use cursor alone for more. "
                 "Dates require a UTC offset. The start is inclusive and the end exclusive. "
                 "Filter a single dialog by an author_ref from a previous result if needed. "
                 "For a direct owner request to read messages in a selected person, bot or "
                 "group dialog, set owner_view=true for the initial query or exact message. "
-                "Protected, temporary and forwarded content stays redacted. This also "
+                "Catalog selection does not enable owner_view for history. Identify the "
+                "source as Telegram RU MTProto. Null text is not an empty history. "
+                "Check captions and report restrictions. Protected, temporary and "
+                "forwarded content stays redacted. For owner group "
+                "cards, link opens the exact message in the signed-in Telegram client. "
+                "Show it as an Open in Telegram action in the owner's private session. "
+                "The link does not grant download permission. Owner view also "
                 "enables bounded text search in the selected dialog when visible. "
                 "Report full coverage only for the selected "
                 "range with complete coverage. A count_limit means the requested number was "
                 "returned, with part of the range still unchecked. Use a next_cursor for more. "
                 "An empty continuation page does not erase earlier matches. "
                 "Report scan_limit and unverified as limits on coverage. For an exact lookup, "
-                "report only the selected message. Never marks messages read or sends."
+                "report only the selected message. For visible outgoing text, message_ref "
+                "returns supported native entities in UTF-16 units. Never marks read or sends."
             ),
             "inputSchema": HistoryQuery.model_json_schema(),
             "outputSchema": {
                 "type": "object", "$defs": definitions,
                 "oneOf": [output, ERROR_SCHEMA, READ_RATE_LIMIT_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
+        tools.append({
+            "name": ATTACHMENT_TOOL,
+            "description": (
+                "Find the original attachment in one exact Telegram RU group message. "
+                "Pass a Telegram message link, a history message_ref, "
+                "or a dialog (peer_ref or marked peer_id) "
+                "and message_id. Uses current group access and Telegram content restrictions. "
+                "Returns metadata and a download reference for the owner-authenticated "
+                "HTTP range endpoint. Does not read attachment bytes or send messages."
+            ),
+            "inputSchema": GroupAttachmentQuery.model_json_schema(),
+            "outputSchema": {
+                "oneOf": [GroupAttachmentMetadata.model_json_schema(), ERROR_SCHEMA,
+                          READ_RATE_LIMIT_SCHEMA],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
+        tools.append({
+            "name": ATTACHMENT_PART_TOOL,
+            "description": (
+                "Read one 128 KiB block (or the final shorter block) of a selected original "
+                "Telegram RU group attachment. Use attachment_ref from "
+                "gate_personal_ru_group_attachment. Start at offset zero and advance "
+                "by the decoded byte count until size. Exposes original bytes as base64 "
+                "with their offset, total size and version. Access and content protection "
+                "are checked for every block. Does not send Telegram messages."
+            ),
+            "inputSchema": GroupAttachmentPart.model_json_schema(),
+            "outputSchema": {
+                "oneOf": [GroupAttachmentPartData.model_json_schema(), ERROR_SCHEMA,
+                          READ_RATE_LIMIT_SCHEMA],
             },
             "securitySchemes": [{"type": "oauth2", "scopes": [PRODUCT_OWNER_SCOPE]}],
             "annotations": {
@@ -398,12 +473,20 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         })
         tools.extend(channel_tools())
     if settings.gate_personal_ru_text_enabled:
-        tools.extend(owner_text_tools(TEXT_INPUTS, {
+        ru_tools = owner_text_tools({
+            name: TEXT_INPUTS[name]
+            for name in (TEXT_PREPARE, FORWARD_PREPARE, TEXT_EXECUTE, TEXT_RESULT)
+        }, {
             TEXT_PREPARE: (
-                "Prepare plain text from personal Telegram RU to one explicitly selected dialog. "
-                "Use its peer_ref and the exact message_ref for replies. Reuse the request_key "
-                "for the same intent. Show the exact target, reply or topic, and text for owner "
-                "approval before execution. If the target is ambiguous, ask before proceeding."
+                "Prepare Telegram RU MTProto text for one exact peer_ref (person, group or "
+                "supergroup). Ask if ambiguous. Use text_format plain (default), markdown "
+                "(**bold**, *italic*, [link](https://example.org/)), entities (text and UTF-16 "
+                "entities) or rich_text (rich_text blocks with runs, no text field). Never "
+                "silently flatten. Optional reply_to or topic_ref is a message_ref. Reuse "
+                "request_key for one intent. Show RU, destination, topic, exact text, styles "
+                "and link targets for owner approval. For owner-only basic group tests set "
+                "require_owner_pair=true. Verify success via gate_personal_ru_messages with "
+                "message_ref and owner_view=true."
             ),
             FORWARD_PREPARE: (
                 "Prepare a native forward of one to ten selected text messages from one RU "
@@ -420,7 +503,57 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "Read the durable RU text, reply or forward receipt without sending anything. "
                 "For unknown delivery, reconcile only by previously recorded Telegram IDs."
             ),
-        }, prepare={TEXT_PREPARE, FORWARD_PREPARE}, execute=TEXT_EXECUTE))
+        }, prepare={TEXT_PREPARE, FORWARD_PREPARE}, execute=TEXT_EXECUTE)
+        document_tools = owner_text_tools(
+            {
+                name: TEXT_INPUTS[name]
+                for name in (DOCUMENT_PREPARE, DOCUMENT_EXECUTE, DOCUMENT_RESULT)
+            },
+            {
+                DOCUMENT_PREPARE: (
+                    "Prepare 1–10 attached Work files as separate documents in the exact bot "
+                    "dialog selected by peer_ref from the personal RU catalog. Use an optional "
+                    "caption per file (empty string for no caption). Show account, bot, original "
+                    "names, sizes and captions. Obtain explicit owner approval before execute."
+                ),
+                DOCUMENT_EXECUTE: (
+                    "Send the approved RU document batch using the same ordered Work files. "
+                    "Use the same approval for a reported retryable rejection. Already delivered "
+                    "items are skipped. Do not retry an uncertain item."
+                ),
+                DOCUMENT_RESULT: (
+                    "Read per-document Telegram delivery. Reconcile uncertain delivery from "
+                    "the selected chat. Set check_bot_replies to also read recent bot responses. "
+                    "Pass next_cursor as reply_cursor to continue a truncated page. "
+                    "An unlinked response does not confirm processing of any particular file."
+                ),
+            },
+            prepare=DOCUMENT_PREPARE, execute=DOCUMENT_EXECUTE,
+        )
+        video_tools = owner_text_tools(
+            VIDEO_INPUTS,
+            {
+                VIDEO_PREPARE: (
+                    "Prepare one attached Work MP4 as a playable Telegram video from personal "
+                    "RU to a person selected by exact peer_ref. Use the same request_key for "
+                    "the same intent. Show the sending account, recipient, file name, size, "
+                    "duration and exact caption. Obtain explicit owner approval before execute."
+                ),
+                VIDEO_EXECUTE: (
+                    "Send the approved native RU video once. Supply the same MP4 with the "
+                    "approval from prepare. Do not retry an uncertain delivery."
+                ),
+                VIDEO_RESULT: (
+                    "Read the native RU video delivery receipt, including the verified Telegram "
+                    "message ID. Reconcile an unknown result against the same dialog history."
+                ),
+            },
+            prepare=VIDEO_PREPARE, execute=VIDEO_EXECUTE,
+        )
+        for tool in document_tools + video_tools:
+            if tool["name"] in {DOCUMENT_PREPARE, DOCUMENT_EXECUTE, VIDEO_PREPARE, VIDEO_EXECUTE}:
+                work_file_tool(tool)
+        tools.extend(ru_tools + document_tools + video_tools)
     if settings.gate_personal_owner_media_tools_enabled:
         tools.extend(owner_media_tools())
     return tools
@@ -435,6 +568,7 @@ def by_tools() -> list[dict[str, Any]]:
         BY_EXECUTE: "Send the approved RU to BY text using the exact draft and approval token.",
         BY_READ: (
             "Read an exact message or check for a reply after an ID in your BY dialog. "
+            "On partial, keep after_id and pass next_cursor or restart if restart_after_id is set. "
             "With neither ID, list or search a fixed history snapshot and use the returned "
             "cursor with the same filters for the next page."
         ),
@@ -456,6 +590,7 @@ def group_tools() -> list[dict[str, Any]]:
         ),
         GROUP_READ: (
             "Read an exact message or check for a BY reply after an ID in the private group. "
+            "On partial, keep after_id and pass next_cursor or restart if restart_after_id is set. "
             "With neither ID, list or search a fixed history snapshot and use the returned "
             "cursor with the same filters for the next page."
         ),
@@ -491,11 +626,19 @@ def owner_text_tools[T: RxInput](
     ]
 
 
+def work_file_tool(tool: dict[str, Any]) -> None:
+    tool["_meta"] = {"openai/fileParams": ["files"]}
+    fields = tool["inputSchema"]["$defs"]["WorkFile"]["properties"]
+    for field in ("file_name", "mime_type"):
+        fields[field] = {"type": "string"}
+
+
 def rx_tools() -> list[dict[str, Any]]:
     descriptions = {
         RX_HISTORY: (
             "Read the personal RU dialog with @ErexoBot. Set message_id for an exact message, "
             "search for matches, cursor for the next page, or after_id to check for a reply. "
+            "On partial, keep after_id and pass next_cursor or restart if restart_after_id is set. "
             "To check for a changed message, set message_id and edited_after (epoch seconds)."
         ),
         RX_OPEN: "Open or download the selected original from the RU dialog with @ErexoBot.",
@@ -558,10 +701,7 @@ def owner_media_tools() -> list[dict[str, Any]]:
     for tool in tools:
         name = tool["name"]
         if name in {OWNER_MEDIA_PREPARE, OWNER_MEDIA_EXECUTE}:
-            tool["_meta"] = {"openai/fileParams": ["files"]}
-            fields = tool["inputSchema"]["$defs"]["WorkFile"]["properties"]
-            for field in ("file_name", "mime_type"):
-                fields[field] = {"type": "string"}
+            work_file_tool(tool)
         if name == OWNER_MEDIA_OPEN:
             tool["_meta"] = {"ui": {"resourceUri": OWNER_MEDIA_UI_URI}}
         if name == OWNER_MEDIA_CHUNK:
@@ -952,6 +1092,26 @@ async def download_saved_media(
     )
 
 
+async def _dialog_bridge_response(
+    client: httpx.AsyncClient, settings: Settings, authorization: str,
+    path: str, name: str, query: RxInput, *, exclude_unset: bool = False,
+) -> httpx.Response:
+    response = await client.post(
+        BRIDGE_ORIGIN + path,
+        headers={
+            "Authorization": authorization,
+            BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
+            **({HISTORY_ENTITIES_HEADER: "1"} if name == HISTORY_TOOL else {}),
+        },
+        json={
+            "tool": name,
+            "arguments": query.model_dump(mode="json", exclude_unset=exclude_unset),
+        },
+    )
+    response.raise_for_status()
+    return response
+
+
 def group_directory_tools() -> list[dict[str, Any]]:
     output = GroupDirectoryPage.model_json_schema()
     definitions = output.pop("$defs")
@@ -1051,12 +1211,56 @@ def _dialog_rejected_before_dispatch(exc: httpx.HTTPError | ValueError | Recursi
     )
 
 
+_RU_SOURCE = "Telegram RU, полное соединение (MTProto)."
+_OWNER_READ_HINT = (
+    " По прямому запросу владельца укажите owner_view=true отдельно при чтении "
+    "истории, поиске или открытии сообщения. Если в схеме нет owner_view, "
+    "сообщите, что эта версия подключения не поддерживает режим владельца."
+)
+
+
+def _ru_history_note(query: HistoryQuery, page: McpHistoryPage) -> str:
+    """Describe only the returned projection, never copy content into the summary."""
+    if not page.items:
+        return ""
+    # Exact reads have no applied filters. A continuation inherits the original filters.
+    owner = query.owner_view or page.applied.get("owner_view") is True
+    hidden = [item for item in page.items if not (item.text or item.caption)]
+    if not hidden:
+        return ""
+    note = (
+        " На странице только метаданные."
+        if len(hidden) == len(page.items) else " Для части сообщений текст не выдан."
+    )
+    if any(item.protected for item in hidden):
+        note += " Содержимое защищённых или временных сообщений скрыто."
+    if any(item.forwarded_from for item in hidden):
+        note += " Текст пересланных сообщений скрыт."
+    ordinary = [i for i in hidden if not i.protected and not i.forwarded_from]
+    if not owner and any(
+        i.chat.kind in {"person", "bot", "group", "supergroup"} and i.kind != "service"
+        for i in ordinary
+    ):
+        note += " Режим владельца не выбран." + _OWNER_READ_HINT
+    elif any(i.kind == "text" for i in ordinary):
+        note += " Источник не предоставил текст в доступном режиме."
+    if any(i.kind not in {"text", "service"} for i in ordinary):
+        note += " Подпись к вложению не получена. Доступ к файлу проверяется отдельно."
+    if any(i.kind == "service" for i in ordinary):
+        note += " Служебные события выдаются без текста."
+    return note
+
+
 def _ru_history_result(
     request_id: Any, query: HistoryQuery, page: McpHistoryPage, stop: str | None,
 ) -> dict[str, Any]:
-    if query.message_ref is not None:
+    note = _ru_history_note(query, page)
+    if query.is_exact():
+        summary = "Точное сообщение найдено." if page.items else "Сообщение не получено."
+        if query.owner_view and page.items and page.items[0].link:
+            summary += " Откройте точное сообщение в Telegram."
         return tool_result(
-            page.model_dump(mode="json"), "Сообщение RU прочитано по точной ссылке.", request_id,
+            page.model_dump(mode="json"), f"{_RU_SOURCE} {summary}{note}", request_id,
         )
 
     size = len(page.items)
@@ -1094,7 +1298,9 @@ def _ru_history_result(
             else f"Сообщений на странице истории RU — {size}."
         )
         summary = f"{prefix} {details[page.coverage]}"
-    return tool_result(page.model_dump(mode="json"), summary, request_id)
+    return tool_result(
+        page.model_dump(mode="json"), f"{_RU_SOURCE} {summary}{note}", request_id,
+    )
 
 
 async def dialog_product_call(
@@ -1107,7 +1313,8 @@ async def dialog_product_call(
     is_directory = name in GROUP_DIRECTORY_INPUTS
     is_channel = name in CHANNEL_INPUTS
     is_history = name in {HISTORY_TOOL, INBOX_TOOL} or is_channel
-    interactive_read = is_catalog or is_directory or is_history
+    is_attachment = name == ATTACHMENT_TOOL
+    interactive_read = is_catalog or is_directory or is_history or is_attachment
     is_ru_text = name in TEXT_INPUTS
     if (
         not product_available(settings)
@@ -1115,7 +1322,7 @@ async def dialog_product_call(
         or (is_group and not settings.gate_personal_group_tools_enabled)
         or (is_owner_media and not settings.gate_personal_owner_media_tools_enabled)
         or ((is_catalog or is_directory) and not settings.gate_personal_dialog_catalog_enabled)
-        or (is_history and not settings.gate_personal_ru_history_enabled)
+        or ((is_history or is_attachment) and not settings.gate_personal_ru_history_enabled)
         or (is_ru_text and not settings.gate_personal_ru_text_enabled)
     ):
         return _failure(request_id, "personal_product_disabled")
@@ -1128,6 +1335,9 @@ async def dialog_product_call(
     elif is_history:
         models = {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS}
         path, receipt_prefix, dialog = HISTORY_PATH, "", "RU"
+    elif is_attachment:
+        models, path = {ATTACHMENT_TOOL: GroupAttachmentQuery}, HISTORY_PATH
+        receipt_prefix, dialog = "", "RU"
     elif is_ru_text:
         models, path, receipt_prefix, dialog = TEXT_INPUTS, TEXT_PATH, "ru_text_", "RU"
     elif is_owner_media:
@@ -1141,7 +1351,12 @@ async def dialog_product_call(
         models, path, receipt_prefix, dialog = RX_INPUTS, RX_BRIDGE_PATH, "rx_", "RU ↔ RX"
     try:
         query: RxInput = models[name].model_validate(arguments)
-    except ValidationError:
+    except ValidationError as exc:
+        if name == TEXT_PREPARE and (reason := format_error(exc)):
+            return tool_error_result(
+                request_id=request_id, code="ru_text_format_invalid", message=reason,
+                details={"sent": False, "reason": reason},
+            )
         return _failure(request_id, "invalid_arguments")
     try:
         principal = await authenticate_mcp_oauth(
@@ -1158,21 +1373,14 @@ async def dialog_product_call(
     execute_result = DIALOG_EXECUTE_RESULTS.get(name)
     result_tool = name if name in DIALOG_RESULT_TOOLS else execute_result
     try:
-        async with httpx.AsyncClient(timeout=27, follow_redirects=False, trust_env=False) as client:
-            response = await client.post(
-                BRIDGE_ORIGIN + path,
-                headers={
-                    "Authorization": authorization,
-                    BRIDGE_HEADER: settings.gate_personal_product_bridge_token.get_secret_value(),
-                },
-                json={
-                    "tool": name,
-                    "arguments": query.model_dump(
-                        mode="json", exclude_unset=is_catalog or is_history,
-                    ),
-                },
+        timeout = VIDEO_EXECUTE_TIMEOUT + 2 if name == VIDEO_EXECUTE else 27
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, trust_env=False,
+        ) as client:
+            response = await _dialog_bridge_response(
+                client, settings, authorization, path, name, query,
+                exclude_unset=is_catalog or is_history or is_attachment or name == TEXT_PREPARE,
             )
-            response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError, RecursionError) as exc:
         if interactive_read:
@@ -1194,6 +1402,31 @@ async def dialog_product_call(
         if result_tool:
             return _dialog_outcome_pending(request_id, result_tool, query)
         return _failure(request_id, "rx_worker_unavailable")
+    if is_attachment:
+        code = payload.get("error")
+        if isinstance(code, str) and code in ATTACHMENT_FAILURE_MESSAGES:
+            return _failure(request_id, code, message=ATTACHMENT_FAILURE_MESSAGES[code])
+        if payload.get("error") == "group_attachment_rate_limited":
+            wait = payload.get("retry_after")
+            if type(wait) is int and wait > 0:
+                return tool_error_result(
+                    request_id=request_id, code="group_attachment_rate_limited",
+                    message=f"Чтение Telegram приостановлено. Повторить можно через {wait} сек.",
+                    details={"sent": False, "retry_after": wait},
+                )
+        if "error" not in payload:
+            try:
+                media = GroupAttachmentMetadata.model_validate({
+                    **payload,
+                    "download_url": MCP_RESOURCE.removesuffix("/mcp") + ATTACHMENT_PATH,
+                    "download_ref_header": ATTACHMENT_REF_HEADER,
+                })
+            except ValidationError:
+                return _failure(request_id, "group_attachment_response_invalid")
+            return tool_result(
+                media.model_dump(mode="json"), "Доступно вложение из группы Telegram RU.",
+                request_id,
+            )
     if is_catalog:
         if payload.get("error") == "dialog_catalog_rate_limited":
             wait = payload.get("retry_after")
@@ -1212,7 +1445,7 @@ async def dialog_product_call(
                 "Цель RU выбрана." if page.state == "selected"
                 else f"Каталог RU: {len(page.items)}. Охват: {page.coverage}."
             )
-            return tool_result(page.model_dump(mode="json"), text, request_id)
+            return tool_result(page.model_dump(mode="json"), f"{_RU_SOURCE} {text}", request_id)
     if is_directory:
         if payload.get("error") == "group_directory_rate_limited":
             wait = payload.get("retry_after")
@@ -1240,6 +1473,19 @@ async def dialog_product_call(
                 request_id,
             )
     if is_history:
+        if name == HISTORY_TOOL and isinstance(query, HistoryQuery):
+            code = payload.get("error")
+            if code == "history_search_requires_control_dialog":
+                message = f"{_RU_SOURCE} Поиск по тексту ограничен в выбранном диалоге."
+                if not query.owner_view and not query.cursor:
+                    message += _OWNER_READ_HINT
+                return _failure(request_id, code, message=message)
+            if code == "history_dialog_unavailable":
+                return _failure(
+                    request_id, code, message=f"{_RU_SOURCE} Доступ к диалогу не подтверждён.",
+                )
+            if code == "history_message_not_found":
+                return _failure(request_id, code, message="Telegram не вернул выбранное сообщение.")
         if payload.get("error") == "history_rate_limited":
             wait = payload.get("retry_after")
             if type(wait) is int and wait > 0:
@@ -1333,15 +1579,26 @@ async def dialog_product_call(
         code = payload["error"]
         if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
             code = "rx_worker_unavailable"
-        if interactive_read and code == "ru_session_login_required":
+        if (interactive_read or is_ru_text) and code == "ru_session_login_required":
             return _failure(
                 request_id, code,
                 message="Личная сессия Telegram RU требует восстановления. "
                         "Повторите после восстановления сессии.",
             )
+        if (
+            (interactive_read or name in {
+                TEXT_PREPARE, FORWARD_PREPARE, DOCUMENT_PREPARE, VIDEO_PREPARE,
+            })
+            and code in {"session_owner_unavailable", "telegram_connection_unavailable"}
+        ):
+            return _failure(
+                request_id, code,
+                message="Рабочая сессия Telegram RU занята или временно недоступна. "
+                        "Повторите тот же запрос через несколько секунд.",
+            )
         host = payload.get("work_file_host")
         if (
-            name in {RX_PREPARE, OWNER_MEDIA_PREPARE}
+            name in {RX_PREPARE, OWNER_MEDIA_PREPARE, DOCUMENT_PREPARE, VIDEO_PREPARE}
             and code in {"rx_work_file_host_unconfigured", "rx_untrusted_work_file"}
             and isinstance(host, str)
             and valid_work_file_host(host)
@@ -1377,7 +1634,30 @@ async def dialog_product_call(
                     return _dialog_outcome_pending(request_id, result_tool, query)
                 return _failure(request_id, "ru_forward_receipt_invalid")
             receipt_summary = f"Пересылка RU. Подтверждено {len(delivered)} из {len(items)}."
+    if receipt and payload.get("action") in ("documents", "video"):
+        video = payload["action"] == "video"
+        delivered = payload.get("telegram_message_ids")
+        items = payload.get("items")
+        if (
+            not isinstance(delivered, list) or not isinstance(items, list) or not items
+            or (video and len(items) != 1)
+            or (payload["state"] == "succeeded" and len(delivered) != len(items))
+        ):
+            if result_tool:
+                return _dialog_outcome_pending(request_id, result_tool, query)
+            return _failure(request_id, "ru_document_receipt_invalid")
+        if video:
+            receipt_summary = (
+                "Черновик отправки видео из Telegram RU готов." if payload["state"] == "prepared"
+                else f"Видео RU. Telegram подтвердил {len(delivered)} из 1."
+            )
+        elif payload["state"] == "prepared":
+            receipt_summary = "Черновик отправки документов из Telegram RU готов."
+        else:
+            receipt_summary = f"Документы RU. Telegram подтвердил {len(delivered)} из {len(items)}."
     if pending:
+        if payload.get("transfer_state") == "accepted":
+            receipt_summary += " Telegram вернул ID. Сверка сообщения не завершена."
         receipt_summary += " Исход уточняется. Повторная отправка остановлена."
     result = tool_result(payload, receipt_summary, request_id)
     if name in {RX_OPEN, OWNER_MEDIA_OPEN}:

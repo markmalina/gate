@@ -2,11 +2,15 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, String
+from sqlalchemy import JSON, DateTime, String
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 
 class AudioProcessingMilestones:
+    original_receipt: Mapped[dict[str, str] | None] = mapped_column(
+        JSON(none_as_null=True).with_variant(JSONB(none_as_null=True), "postgresql")
+    )
     transcription_queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     recognition_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     text_saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -100,6 +100,7 @@ class W1Admission:
                 self.sha256,
             )
             and 0 < note.size_bytes <= 25 * 1024 * 1024
+            and note.data is not None
             and len(note.data) == note.size_bytes
             and hashlib.sha256(note.data).hexdigest() == self.sha256
             and note.duration_seconds is not None

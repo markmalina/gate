@@ -1,4 +1,4 @@
-"""A durable plain-text operation in the existing RU PostgreSQL journal."""
+"""A durable text operation in the existing RU PostgreSQL journal."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from app.personal_telegram.rx_operations import (
 _TICKET_TTL = timedelta(minutes=15)
 _DISPATCH_TTL = timedelta(seconds=45)
 _SEND_INTERVAL = timedelta(seconds=1)
+FILE_SEND_ACTIONS = frozenset({"documents", "video"})
 
 
 class RuTextJournal(RxOperations):
@@ -42,6 +43,9 @@ class RuTextJournal(RxOperations):
             "error": row.error_code,
             **data["receipt"],
         }
+        if data.get("provider_message_id") and row.state in {"running", "unknown"}:
+            receipt["telegram_acknowledged_ids"] = [data["provider_message_id"]]
+            receipt["transfer_state"] = "accepted"
         if receipt.get("action") == "forward":
             items = []
             for element in data["elements"]:
@@ -95,6 +99,7 @@ class RuTextJournal(RxOperations):
 
     async def claim(
         self, operation: UUID, fingerprint: str, rx_key: str | None,
+        *, document_claim: UUID | None = None, approval_expires_at: str | None = None,
     ) -> tuple[RuntimeOperationRow, dict[str, Any] | None]:
         async with self.store.sessions.begin() as db:
             binding = await db.scalar(
@@ -109,9 +114,18 @@ class RuTextJournal(RxOperations):
             )
             if row is None or row.fingerprint != fingerprint:
                 raise CommandRuntimeError("ru_text_approval_invalid")
+            data = self.meta(row)
+            is_document = data["receipt"].get("action") in FILE_SEND_ACTIONS
+            if is_document != (document_claim is not None) or (
+                is_document and _utc(row.expires_at).isoformat() != approval_expires_at
+            ):
+                raise CommandRuntimeError("ru_text_approval_invalid")
             now = utc_now()
             self.expire(row, now)
-            if row.state != "prepared":
+            retrying = (
+                is_document and row.state == "rejected" and _utc(row.expires_at) > now
+            )
+            if row.state != "prepared" and not retrying:
                 return row, self.public(row)
             peer_keys = legacy_text_peer_keys(row.peer_key)
             if row.peer_key == rx_key:
@@ -122,6 +136,10 @@ class RuTextJournal(RxOperations):
                 return row, limited
             row.state = "running"
             row.available_at = now + _DISPATCH_TTL
+            if document_claim is not None:
+                row.error_code = None
+                data["active_claim"] = document_claim.hex
+                row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
             return row, None
 
     async def arm(self, operation: UUID, random_id: int | list[int]) -> None:
@@ -184,7 +202,7 @@ class RuTextJournal(RxOperations):
         self, operation: UUID, *, state: str, code: str | None = None,
         telegram_id: int | None = None, sent_at: datetime | None = None,
         wait_code: str | None = None, wait_seconds: int | None = None,
-        forward_confirmed: dict[int, datetime] | None = None,
+        forward_confirmed: dict[int, datetime] | None = None, message_ref: str | None = None,
     ) -> dict[str, Any]:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
@@ -227,12 +245,20 @@ class RuTextJournal(RxOperations):
             if sent_at is not None and telegram_id is not None:
                 row.telegram_sent_at = sent_at
                 row.receipt_ref = f"telegram_{telegram_id}"
+                if message_ref is not None:
+                    receipt["message_ref"] = message_ref
                 receipt.update(
                     telegram_message_ids=[telegram_id], telegram_sent_at=sent_at.isoformat(),
                 )
+            previous_deadline = _utc(row.available_at)
             row.available_at = now + _SEND_INTERVAL
+            if state == "succeeded":
+                receipt.pop("retry_at", None)
+                receipt.pop("delivery_error", None)
             if wait_seconds is not None and wait_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}:
                 row.available_at = now + timedelta(seconds=max(1, wait_seconds))
+                if row.error_code in {RU_TEXT_FLOOD_WAIT, RU_TEXT_SLOW_MODE}:
+                    row.available_at = max(previous_deadline, row.available_at)
                 receipt["retry_at"] = row.available_at.isoformat()
                 if state == "unknown":
                     # A readback wait follows a possibly successful send.

@@ -21,6 +21,7 @@ from app.personal_telegram.dialog_catalog import (
     SAVED_LABEL,
 )
 from app.personal_telegram.group_directory import COMMON_GROUPS_TOOL
+from app.personal_telegram.ru_group_attachment import ATTACHMENT_TOOL
 from app.personal_telegram.ru_history import (
     HISTORY_TOOL,
     INBOX_TOOL,
@@ -461,6 +462,12 @@ async def test_gate_advertises_owner_read_scope_and_forwards_only_cursor(monkeyp
         GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("f" * 43),
     )
     enabled = {tool["name"]: tool for tool in product.product_tools(settings)}
+    for name in (DIALOGS_TOOL, HISTORY_TOOL):
+        definition = enabled[name]
+        flag = definition["inputSchema"]["properties"]["owner_view"]
+        assert flag["type"] == "boolean" and flag["default"] is False
+        assert "owner_view=true" in definition["description"]
+        assert definition["annotations"]["readOnlyHint"]
     assert enabled[tool]["annotations"]["readOnlyHint"]
     validator = Draft202012Validator(enabled[tool]["outputSchema"])
     reply = {
@@ -666,6 +673,7 @@ class OwnerViewTelegram(FakeTelegram):
         self.group = types.PeerChat(303)
         self.supergroup = types.PeerChannel(304)
         self.protected = True
+        self.left = False
         super().__init__(
             message(4, self.bot, sender=self.bot, text="synthetic bot reply"),
             message(3, self.bot, sender=types.PeerUser(OWNER), text="synthetic outgoing", out=True),
@@ -674,6 +682,10 @@ class OwnerViewTelegram(FakeTelegram):
             message(7, self.supergroup, sender=self.person, text="synthetic supergroup text"),
             message(8, self.supergroup, sender=self.person, text="synthetic once", ttl_period=20),
         )
+
+    async def get_input_entity(self, selector):
+        assert selector == self.supergroup
+        return types.InputPeerChannel(304, 987654321)
 
     async def __call__(self, request):
         if isinstance(request, functions.messages.GetDialogsRequest):
@@ -707,7 +719,8 @@ class OwnerViewTelegram(FakeTelegram):
             self.calls.append(request)
             return types.messages.Chats([
                 types.Channel(304, "Synthetic supergroup", types.ChatPhotoEmpty(), NOW,
-                              megagroup=True, noforwards=self.protected, access_hash=987654321),
+                              megagroup=True, noforwards=self.protected, access_hash=987654321,
+                              left=self.left),
             ])
         return await super().__call__(request)
 
@@ -785,7 +798,8 @@ def group_mcp(monkeypatch):
         )
         schemas = {
             tool["name"]: tool["outputSchema"] for tool in product.product_tools(settings)
-            if tool["name"] in {DIALOGS_TOOL, COMMON_GROUPS_TOOL, HISTORY_TOOL, INBOX_TOOL}
+            if tool["name"] in {DIALOGS_TOOL, COMMON_GROUPS_TOOL, HISTORY_TOOL, INBOX_TOOL,
+                                ATTACHMENT_TOOL}
         }
 
         gate = FastAPI()
@@ -818,6 +832,180 @@ def group_mcp(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_mcp_group_attachment_uses_history_worker_for_unenrolled_supergroup(group_mcp):
+    telegram = OwnerViewTelegram()
+    telegram.protected = False
+    telegram.rows.append(message(
+        45, telegram.supergroup, media=types.MessageMediaDocument(
+            document=types.Document(
+                122, 774, b"file-reference", NOW, "application/pdf", 150_000_000, 2,
+                [types.DocumentAttributeFilename("synthetic.pdf")],
+            )
+        )
+    ))
+    call = group_mcp(telegram, -GROUP)
+    catalog = await call(DIALOGS_TOOL, kind="supergroup")
+    selector = {"peer_ref": catalog["items"][0]["peer_ref"], "message_id": 45}
+    media = await call(ATTACHMENT_TOOL, **selector)
+    assert "error" not in media, media
+    assert media["filename"] == "synthetic.pdf"
+    assert media["size"] == 150_000_000
+    assert media["download_url"].endswith("/mcp/personal/ru-group-attachment")
+    telegram.protected = True
+    assert (await call(ATTACHMENT_TOOL, **selector))["error"] == "group_attachment_protected_chat"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("top_id", [40, None], ids=["provider-topic", "discussion-root"])
+async def test_exact_owner_card_opens_thread_while_protection_and_access_still_apply(
+    group_mcp, top_id,
+):
+    telegram = OwnerViewTelegram()
+    telegram.rows.append(message(
+        45, telegram.supergroup, text="synthetic protected caption",
+        media=types.MessageMediaDocument(),
+        noforwards=True, post_author="synthetic protected signature", grouped_id=137,
+        reply_to=types.MessageReplyHeader(reply_to_msg_id=40, reply_to_top_id=top_id),
+    ))
+    thread_path_link = "https://t.me/c/304/41/45?single" if top_id else (
+        "https://t.me/c/304/45?single&thread=40"
+    )
+    open_link = "https://t.me/c/304/45?single&thread=40"
+    call = group_mcp(telegram, None)
+
+    invalid = await call(HISTORY_TOOL, message_link=thread_path_link)
+    assert invalid["error"] == "invalid_arguments"
+    exact, summary = await call(
+        HISTORY_TOOL, message_link=thread_path_link, owner_view=True, with_summary=True,
+    )
+    assert exact["scanned"] == 1
+    assert len(exact["items"]) == 1
+    card = exact["items"][0]
+    assert card["message_id"] == 45 and card["link"] == open_link
+    assert card["protected"]
+    assert card["text"] is card["caption"] is card["signature"] is None
+    assert "Откройте точное сообщение в Telegram." in summary
+    assert "защищ" in summary and "MTProto" in summary
+    assert "synthetic protected" not in repr(exact)
+
+    ref = card["message_ref"]
+    for chat_protected, message_protected, suffix in [
+        (True, True, "chat_and_message"), (True, False, "chat"), (False, True, "message"),
+    ]:
+        telegram.protected = chat_protected
+        telegram.rows[-1].noforwards = message_protected
+        blocked = await call(ATTACHMENT_TOOL, message_ref=ref)
+        assert blocked["error"] == f"group_attachment_protected_{suffix}"
+        assert "attachment_ref" not in blocked
+
+    telegram.left = True
+    denied = await call(HISTORY_TOOL, message_link=open_link, owner_view=True)
+    assert denied["error"] == "history_dialog_unavailable"
+    assert "items" not in denied
+    denied = await call(ATTACHMENT_TOOL, message_ref=ref)
+    assert denied["error"] == "group_attachment_access_denied"
+    assert "attachment_ref" not in denied
+
+
+@pytest.mark.anyio
+async def test_mcp_person_requires_explicit_owner_view_even_after_catalog_selection(group_mcp):
+    telegram = OwnerViewTelegram()
+    telegram.protected = False
+    outgoing = "проверка " + "я" * 4087
+    telegram.rows.append(message(
+        9, telegram.person, sender=types.PeerUser(OWNER), text=outgoing, out=True,
+    ))
+    call = group_mcp(telegram, None)
+    catalog, note = await call(
+        DIALOGS_TOOL, kind="person", query="Synthetic person", folder="main",
+        owner_view=True, with_summary=True,
+    )
+    assert "MTProto" in note
+    ref = catalog["items"][0]["peer_ref"]
+    default, note = await call(HISTORY_TOOL, peer_ref=ref, with_summary=True)
+    assert len(default["items"]) == 2 and all(m["text"] is None for m in default["items"])
+    assert "MTProto" in note and "только метаданные" in note and "owner_view" in note
+    selected = default["items"][0]["message_ref"]
+    hidden, note = await call(HISTORY_TOOL, message_ref=selected, with_summary=True)
+    assert hidden["items"][0]["text"] is None and "прочитано" not in note
+    assert "owner_view" in note and "метаданные" in note
+    blocked, note = await call(HISTORY_TOOL, peer_ref=ref, text="direct", with_summary=True)
+    assert blocked["error"] == "history_search_requires_control_dialog"
+    assert "owner_view" in note and "MTProto" in note
+
+    first, note = await call(
+        HISTORY_TOOL, peer_ref=ref, owner_view=True, page_size=1, with_summary=True,
+    )
+    assert first["items"][0]["text"] == outgoing
+    assert first["items"][0]["direction"] == "outgoing"
+    assert "MTProto" in note and outgoing not in note
+    second, note = await call(HISTORY_TOOL, cursor=first["next_cursor"], with_summary=True)
+    assert second["items"][0]["text"] == "synthetic direct message"
+    assert second["items"][0]["direction"] == "incoming"
+    assert "owner_view" not in note
+    found = await call(HISTORY_TOOL, peer_ref=ref, text="direct", owner_view=True)
+    assert [m["message_id"] for m in found["items"]] == [5]
+    exact, note = await call(
+        HISTORY_TOOL, message_ref=selected, owner_view=True, with_summary=True,
+    )
+    assert [m["text"] for m in exact["items"]] == [outgoing]
+    assert "MTProto" in note and outgoing not in note
+
+    telegram.protected = True
+    again, note = await call(
+        HISTORY_TOOL, message_ref=selected, owner_view=True, with_summary=True,
+    )
+    assert again["items"][0]["text"] is None
+    assert "защищ" in note and "owner_view" not in note and "прочитано" not in note
+    denied, note = await call(
+        HISTORY_TOOL, peer_ref=ref, owner_view=True, text="direct", with_summary=True,
+    )
+    assert denied["error"] == "history_search_requires_control_dialog"
+    assert "огранич" in note and "owner_view" not in note
+
+
+@pytest.mark.anyio
+async def test_mcp_caption_visibility_is_separate_from_attachment_access(group_mcp):
+    telegram = OwnerViewTelegram()
+    telegram.protected = False
+    for mid, caption in [(9, ""), (10, "synthetic caption")]:
+        telegram.rows.append(message(
+            mid, telegram.supergroup, text=caption, media=types.MessageMediaDocument(
+                document=types.Document(
+                    mid, 774, b"file-reference", NOW, "application/pdf", 1500, 2,
+                    [types.DocumentAttributeFilename("synthetic.pdf")],
+                )
+            ),
+        ))
+    call = group_mcp(telegram, None)
+    first, note = await call(
+        HISTORY_TOOL, peer_ref=target(telegram.supergroup, "supergroup"),
+        kind="document", owner_view=True, with_summary=True, page_size=1,
+    )
+    assert first["items"][0]["caption"] == "synthetic caption"
+    assert "метаданные" not in note and "synthetic" not in note
+    last, note = await call(HISTORY_TOOL, cursor=first["next_cursor"], with_summary=True)
+    assert last["items"][0]["caption"] is None
+    assert "Доступ к файлу проверяется отдельно" in note and "owner_view" not in note
+
+
+@pytest.mark.anyio
+async def test_mcp_mixed_history_explains_redactions_without_copying_content(group_mcp):
+    telegram = OwnerViewTelegram()
+    telegram.protected = False
+    telegram.rows.append(message(
+        9, telegram.supergroup, text="private forward", fwd_from=types.MessageFwdHeader(NOW),
+    ))
+    call = group_mcp(telegram, None)
+    ref = target(telegram.supergroup, "supergroup")
+    page, note = await call(HISTORY_TOOL, peer_ref=ref, owner_view=True, with_summary=True)
+    assert [i["text"] for i in page["items"]] == [None, None, "synthetic supergroup text"]
+    assert "переслан" in note and "временн" in note and "owner_view" not in note
+    assert "private forward" not in repr(page) + note and "synthetic" not in note
+    assert "только метаданные" not in note
+
+
+@pytest.mark.anyio
 async def test_mcp_owner_history_preserves_default_and_protected_content(group_mcp):
     telegram = OwnerViewTelegram()
     call = group_mcp(telegram, None)
@@ -845,6 +1033,10 @@ async def test_mcp_owner_history_preserves_default_and_protected_content(group_m
 
     ordinary = await call(HISTORY_TOOL, peer_ref=refs["group"], owner_view=True)
     assert ordinary["items"][0]["text"] == "synthetic group text"
+    web_link = "https://web.telegram.org/k/#-303?message=6"
+    assert ordinary["items"][0]["link"] == web_link
+    exact = await call(HISTORY_TOOL, message_link=web_link, owner_view=True)
+    assert exact["items"][0]["message_id"] == 6
     for kind in ("person", "supergroup"):
         page = await call(HISTORY_TOOL, peer_ref=refs[kind], owner_view=True)
         assert all(m["text"] is None and m["protected"] for m in page["items"])
@@ -856,6 +1048,7 @@ async def test_mcp_owner_history_preserves_default_and_protected_content(group_m
         HISTORY_TOOL, peer_ref=refs["supergroup"], owner_view=True,
     )
     assert group["items"][0]["protected"] and group["items"][0]["text"] is None
+    assert group["items"][0]["link"] is None
     assert group["items"][1]["text"] == "synthetic supergroup text"
 
 
@@ -1007,7 +1200,7 @@ async def test_mcp_history_count_and_verified_range(group_mcp, legacy_worker):
     selected, = exact["items"]
     for field in ("message_id", "chat", "sent_at", "author", "text"):
         assert selected[field] == original[field]
-    assert summary == "Сообщение RU прочитано по точной ссылке."
+    assert "Точное сообщение найдено." in summary and "MTProto" in summary
     assert len(telegram.calls) == 1 and telegram.calls[0][1] == 4
 
 

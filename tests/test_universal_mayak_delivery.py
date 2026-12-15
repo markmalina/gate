@@ -142,3 +142,14 @@ def test_provider_free_recovery_requires_one_exact_blocked_binding() -> None:
         "agent_turns.result_code",
     ):
         assert required in statement
+
+
+def test_unconfirmed_or_conflicting_business_receipt_is_unknown():
+    from app.services.telegram import TelegramApiError
+
+    assert _provider_message_id({"ok": True, "result": {"message_id": 0}}) is None
+    for code, status in [(400, 503), (None, 200)]:
+        state, _ = _provider_failure(TelegramApiError(
+            error_code=code, http_status=status, description="fixture",
+        ))
+        assert state == DemoDeliveryState.UNKNOWN

@@ -13,7 +13,10 @@ from uuid import UUID
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
 
+from app.personal_telegram.by_sender_worker import BySender
+from app.personal_telegram.by_sender_worker import router as sender_router
 from app.personal_telegram.cloud_worker import TelegramApplication
+from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.s2_enrollment_web import (
     BY_PHONE,
     LOG,
@@ -24,6 +27,7 @@ from app.personal_telegram.s2_enrollment_web import (
     verify_saved_session,
 )
 from app.personal_telegram.s2_session_vault import SERVICE_ID as RU_SERVICE_ID
+from app.personal_telegram.sender_contract import BY_SENDER_ENABLED
 
 VAULT = Path("/gate-by-vault")
 ENABLED = "GATE_BY_ENROLLMENT_ENABLED"
@@ -39,7 +43,11 @@ def vault_is_mounted() -> bool:
 
 
 def read_config(environment: Mapping[str, str]) -> Config | None:
-    if environment.get(ENABLED) != "true" and not environment.get(VERIFY_SAVED_SESSION):
+    if (
+        environment.get(ENABLED) != "true"
+        and not environment.get(VERIFY_SAVED_SESSION)
+        and environment.get(BY_SENDER_ENABLED) != "true"
+    ):
         return None
 
     domain = environment.get("RAILWAY_PUBLIC_DOMAIN", "")
@@ -96,6 +104,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         else:
             LOG.info("s2_by_enrollment_ready")
     run_id = os.getenv(VERIFY_SAVED_SESSION, "")
+    app.state.by_sender = None
+    if os.getenv(BY_SENDER_ENABLED) == "true":
+        if config is not None and not enrollment_enabled and not run_id:
+            try:
+                app.state.by_sender = BySender.load(config, os.environ)
+            except (CommandRuntimeError, ValueError):
+                LOG.warning("by_sender_binding_incomplete")
+            else:
+                LOG.info("by_sender_route_ready")
+        else:
+            LOG.warning("by_sender_competing_mode_or_binding_incomplete")
     probe = (
         asyncio.create_task(verify_saved_session(config, run_id)) if config and run_id else None
     )
@@ -116,3 +135,4 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 app.state.enrollment_account = "BY"
 app.add_api_route("/health", health, methods=["GET"])
 app.include_router(enrollment_router)
+app.include_router(sender_router)

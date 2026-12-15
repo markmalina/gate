@@ -15,12 +15,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.core.watch_voice_actions_oidc import (
-    OWNER_ID,
-    REPOSITORY,
-    REPOSITORY_ID,
-    WORKFLOW_PATH,
-)
+from app.core.watch_diary import OWNER_ID, REPOSITORY, REPOSITORY_ID
+from app.core.watch_voice_actions_oidc import WORKFLOW_PATH
 from app.infrastructure.watch_mark_updates import mark_publication_source
 from app.infrastructure.watch_voice_github import MarkInboxClient, WatchVoiceError
 from app.infrastructure.watch_voice_post_payment import continue_note
@@ -104,9 +100,9 @@ class ActionsInboxClient(MarkInboxClient):
         if (
             not isinstance(repo, dict)
             or repo.get("full_name") != REPOSITORY
-            or str(repo.get("id")) != REPOSITORY_ID
+            or repo.get("id") != REPOSITORY_ID
             or not isinstance(repo.get("owner"), dict)
-            or str(repo["owner"].get("id")) != OWNER_ID
+            or repo["owner"].get("id") != OWNER_ID
             or repo["owner"].get("login") != "markmalina"
             or repo.get("private") is not True
             or repo.get("archived") is not False

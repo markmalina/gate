@@ -19,12 +19,11 @@ from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.core.watch_diary import OWNER_ID, REPOSITORY, REPOSITORY_ID
 from app.models.watch_voice import WatchScheduleControl
 
-OWNER_ID = 23397294
-REPOSITORY_ID = 1336157811
 API = "https://api.github.com"
-REPO = "/repos/markmalina/mark"
+REPO = f"/repos/{REPOSITORY}"
 WORKFLOW = ".github/workflows/gate-watch-voice-drain.yml"
 WORKFLOW_ID = "gate-watch-voice-drain.yml"
 CONTROL = "private-mark-watch"

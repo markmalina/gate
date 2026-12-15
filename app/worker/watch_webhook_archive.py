@@ -75,9 +75,13 @@ async def archive_watch_pass(
                     raise WatchVoiceError("watch_archive_input_invalid")
                 async with asyncio.timeout(80):
                     await store_entry(settings, factory, http, token, item, webhook_archived=True)
-            except (DropboxCallWorkerError, WatchVoiceError, TimeoutError):
-                changes = {"archive_retry_at": datetime.now(UTC) + RETRY_DELAY}
-                logger.warning("Watch archive deferred")
+            except (DropboxCallWorkerError, WatchVoiceError, TimeoutError) as exc:
+                reason = "watch_archive_timeout" if isinstance(exc, TimeoutError) else exc.code
+                changes = {
+                    "archive_retry_at": datetime.now(UTC) + RETRY_DELAY,
+                    "archive_input": {**(card.archive_input or {}), "last_error": reason},
+                }
+                logger.warning("Watch archive deferred: %s", reason)
             else:
                 if mark_wake is not None:
                     mark_wake.set()

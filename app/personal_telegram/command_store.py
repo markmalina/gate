@@ -937,7 +937,7 @@ class SqlCommandStore:
 
     async def pending_saved_readback(
         self, operation_id: UUID, token: LeaseToken, *, permit: OperationPermit, now: datetime
-    ) -> tuple[OperationStatus, str] | None:
+    ) -> tuple[OperationStatus, str | None] | None:
         async with self.sessions.begin() as session:
             binding = await self._binding(session)
             self._require_owner(binding, token, now)
@@ -952,8 +952,21 @@ class SqlCommandStore:
                     or hashlib.sha256(text.encode()).hexdigest() != permit.text_sha256
                 ):
                     raise CommandRuntimeError("saved_message_readback_scope_denied")
-                return _status(row), text
+                return _status(row), text if _utc(row.available_at) <= now else None
             return None
+
+    async def pause_saved_readback(
+        self, operation_id: UUID, token: LeaseToken, *, permit: OperationPermit,
+        now: datetime, seconds: int,
+    ) -> None:
+        async with self.sessions.begin() as session:
+            self._require_owner(await self._binding(session), token, now)
+            row = await self._operation(session, operation_id)
+            if (
+                row.state == "unknown" and row.error_code == "saved_message_readback_pending"
+                and _operation_permit(row) == permit
+            ):
+                row.available_at = max(_utc(row.available_at), now + timedelta(seconds=seconds))
 
     async def confirm_saved_readback(
         self,

@@ -43,6 +43,7 @@ from app.api.mcp_results import jsonrpc_result as _jsonrpc_result
 from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
+from app.api.ru_group_attachment import group_attachment_part_call
 from app.api.personal_event_mcp import EVENT_METHODS, event_mcp_call, events_available
 from app.api.personal_product_mcp import (
     OWNER_MEDIA_UI_LEGACY_URIS,
@@ -66,6 +67,7 @@ from app.personal_telegram.by_contract import BY_INPUTS
 from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
 from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS
+from app.personal_telegram.ru_group_attachment import ATTACHMENT_PART_TOOL, ATTACHMENT_TOOL
 from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
 from app.personal_telegram.ru_text_contract import TEXT_INPUTS
 from app.personal_telegram.group_contract import GROUP_INPUTS
@@ -75,6 +77,8 @@ from app.api.personal_command_mcp import (
     personal_command_call,
     personal_command_tools,
 )
+from app.api.personal_sender_mcp import sender_call, sender_tools
+from app.personal_telegram.sender_contract import SENDER_INPUTS
 from app.api.mcp_status import build_status_snapshot, format_status_text
 from app.api.mcp_watch_voice_work import (
     SCOPE as WATCH_WORK_SCOPE,
@@ -341,12 +345,16 @@ async def mcp_endpoint(
             return _jsonrpc_error(request_id=request_id, code=-32602, message="Invalid params")
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
+        if tool_name == ATTACHMENT_PART_TOOL:
+            return await group_attachment_part_call(settings, request_id, arguments, authorization)
         if tool_name == SAVED_MEDIA_CHUNK_TOOL:
             return await saved_media_chunk_call(settings, request_id, arguments, authorization)
+        if isinstance(tool_name, str) and tool_name in SENDER_INPUTS:
+            return await sender_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and (
             tool_name in RX_INPUTS or tool_name in BY_INPUTS or tool_name in GROUP_INPUTS
             or tool_name in OWNER_MEDIA_INPUTS
-            or tool_name in {DIALOGS_TOOL, HISTORY_TOOL, INBOX_TOOL}
+            or tool_name in {DIALOGS_TOOL, HISTORY_TOOL, INBOX_TOOL, ATTACHMENT_TOOL}
             or tool_name in TEXT_INPUTS
             or tool_name in GROUP_DIRECTORY_INPUTS or tool_name in CHANNEL_INPUTS
         ):
@@ -496,6 +504,7 @@ async def mcp_endpoint(
             return await submit_work_transcript(
                 request_id=request_id, arguments=arguments, principal=principal,
                 session=session, settings=settings,
+                publish_wake=getattr(request.app.state, "watch_update_wake", None),
             )
         if tool_name == "gate_save_reply_draft":
             return await _save_reply_draft_tool_result(
@@ -890,6 +899,7 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
         _gate_beta_get_provider_probe_tool(settings),
         *personal_command_tools(settings),
         *product_tools(settings),
+        *sender_tools(settings),
     ]
 
 
@@ -1340,6 +1350,10 @@ def _gate_get_reply_context_tool(settings: Settings) -> JsonObject:
                     "oneOf": [
                         {"type": "string", "format": "uuid"},
                         {"type": "string", "pattern": RU_BUSINESS_CHAT_SELECTOR_PATTERN},
+                        {
+                            "type": "string",
+                            "pattern": "^(call|voice):(file|transcript):[0-9a-fA-F-]{36}$",
+                        },
                         {
                             "type": "string",
                             "pattern": "^watch-voice(-file)?:(latest|[0-9a-fA-F-]{36})$",

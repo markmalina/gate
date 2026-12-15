@@ -14,6 +14,9 @@ from app.api.routes import get_telegram_client
 from app.core.config import Settings, get_settings
 from app.core.mcp_oauth import McpOAuthError
 from app.core.mcp_security import AccessScope, Principal
+from app.infrastructure.watch_app_inbox import AppInboxClient
+from app.infrastructure.watch_mark_transcript import watch_transcript_readback
+from app.infrastructure.watch_mark_updates import publish_mark_update
 from app.infrastructure.watch_voice_early_cards import card_values
 from app.infrastructure.watch_voice_github import WatchVoiceError
 from app.infrastructure.watch_voice_post_payment import continue_note
@@ -30,7 +33,7 @@ OWNER = "test-owner"
 WORKSPACE = "mark-personal"
 ACCOUNT = "synthetic-account"
 REVISION = "abc123"
-MARK_URL = "https://github.com/markmalina/mark/issues/42"
+MARK_URL = "https://github.com/markmalina/Diary/issues/42"
 
 
 def arguments(event_id, text, *, revision=REVISION):
@@ -147,10 +150,11 @@ async def test_exact_card_accepts_large_transcript_without_an_audio_archive(setu
     # Rollback of write admission keeps accepted data readable.
     settings.gate_watch_voice_work_mcp_enabled = False
     assert TOOL_NAME not in {tool["name"] for tool in (await rpc())["tools"]}
-    args = {"task_id": f"watch-voice:{event_id}"}
+    args = {"task_id": f"watch-voice-source:id:synthetic:{REVISION}"}
     result = await rpc("gate_get_reply_context", args, token="read")
     protected = json.loads(result["content"][0]["text"])
     assert result["structuredContent"]["status"] == "watch_voice_transcribed"
+    assert protected["event_id"] == event_id
     assert protected["transcript_origin"] == "work" and not protected["archive_available"]
     assert protected["transcript"] == text and protected["issue_url"] == MARK_URL
     audio = await rpc("gate_get_reply_context", {"task_id": f"watch-voice-file:{event_id}"})
@@ -159,6 +163,58 @@ async def test_exact_card_accepts_large_transcript_without_an_audio_archive(setu
         assert await db.get(WatchVoiceNote, event_id) is None
         card = await db.get(WatchEarlyCard, event_id)
         assert card.issue_number == 42 and card.mark_published_version == 0
+
+
+@pytest.mark.anyio
+async def test_work_fallback_updates_the_existing_issue_once(setup):
+    rpc, factory, event_id, settings, source = setup
+    selector = f"watch-voice-source:{source['id']}:{source['rev']}"
+    expected = "Синтетический текст резервного маршрута."
+
+    async with factory.begin() as session:
+        card = await session.get(WatchEarlyCard, event_id)
+        card.issue_url = "https://github.com/markmalina/mark/issues/42"
+        body = card.body
+
+    result = await rpc("gate_get_reply_context", {"task_id": selector}, token="read")
+    early = json.loads(result["content"][0]["text"])
+    assert early["event_id"] == event_id and early["issue_url"] == MARK_URL
+    assert early["card_delivery"]["state"] == "saved" and early["transcript"] is None
+
+    patches = []
+    def respond(request):
+        nonlocal body
+        assert request.url.path.startswith("/repos/markmalina/Diary/issues/42")
+        if request.url.path.endswith("/comments"):
+            assert request.method == "GET"
+            return httpx.Response(200, json=[])
+        if request.method == "PATCH":
+            body = json.loads(request.content)["body"]
+            patches.append(body)
+        else:
+            assert request.method == "GET"
+        return httpx.Response(200, json={
+            "html_url": MARK_URL, "number": 42, "user": {"login": "writer[bot]"}, "body": body,
+        })
+
+    settings.gate_watch_mark_updates_enabled = True
+    payload = arguments(event_id, expected)
+    assert not (await rpc(TOOL_NAME, payload))["isError"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        writer = AppInboxClient(http, "synthetic-token", app_slug="writer")
+        scope = {"workspace_key": WORKSPACE, "account_id": ACCOUNT}
+        assert await publish_mark_update(factory, writer, scope)
+        assert (await rpc(TOOL_NAME, payload))["structuredContent"]["replay"]
+        assert not await publish_mark_update(factory, writer, scope)
+    assert len(patches) == 1
+    assert watch_transcript_readback(event_id, body, []) == expected
+
+    result = await rpc("gate_get_reply_context", {"task_id": selector}, token="read")
+    readback = json.loads(result["content"][0]["text"])
+    assert readback["transcript_origin"] == "work"
+    assert readback["mark_publication"]["verified_version"] == 1
+    async with factory() as session:
+        assert await session.get(WatchVoiceNote, event_id) is None
 
 
 @pytest.mark.anyio

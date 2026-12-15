@@ -19,6 +19,8 @@ class StoredVoiceDownloader:
         self._recording = recording
 
     async def download(self, _reference: TelegramVoiceReference) -> DownloadedVoice:
+        if self._recording.data is None:
+            raise RuntimeError("external_original_not_eligible_for_recognition")
         return DownloadedVoice(
             data=self._recording.data,
             filename=self._recording.filename,

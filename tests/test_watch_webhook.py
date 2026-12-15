@@ -137,12 +137,12 @@ def test_signed_wake_restart_replay_batch_and_recovery(monkeypatch):
                     raise WatchVoiceError("lost_ack", unknown=True)
                 number = len(self.posts)
                 return GithubReceipt(
-                    number, f"https://github.com/markmalina/mark/issues/{number}", now
+                    number, f"https://github.com/markmalina/Diary/issues/{number}", now
                 )
 
             async def reconcile(self, *, part, issue_number, body):
                 self.reconciliations.append(body)
-                return GithubReceipt(1, "https://github.com/markmalina/mark/issues/1", now)
+                return GithubReceipt(1, "https://github.com/markmalina/Diary/issues/1", now)
 
         async def token(*args):
             return "synthetic"

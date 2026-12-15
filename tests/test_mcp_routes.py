@@ -608,6 +608,7 @@ def reply_context() -> Iterator[FakeMcpSession]:
         chat_id="8648171437",
         business_connection_id="bc-origin",
     )
+    conversation.last_inbound_at = now
     trigger = SimpleNamespace(
         id=UUID("55555555-5555-5555-5555-555555555555"),
         account_id=UUID(ACCOUNT_ID),
@@ -1153,6 +1154,8 @@ async def test_mcp_status_is_scoped(
     _assert_main_legacy_output("gate_get_status", structured)
     status_text = result["content"][0]["text"]
     assert "Dropbox Calls by reason (all incomplete recordings):" in status_text
+    assert "Локальная сессия MTProto:" in status_text
+    assert "personal_telegram_ru_bridge" not in structured
     assert "- telegram_voice_no_speech: 104" in status_text
     assert "- unspecified: 1" in status_text
     assert len(structured["mcp"]["tools"]) == 18
@@ -1368,6 +1371,8 @@ async def test_mcp_reply_context_shows_account_and_chronological_history(
     _assert_valid_output("gate_get_reply_context", structured)
     assert structured["task_id"] == str(task_id)
     assert structured["context_ready"] is (changed is None)
+    assert structured["business_reply_window"] == "expired"
+    assert "истекло 24-часовое окно ответа" in result["content"][0]["text"]
     assert structured["context_snapshot"] == ("101" if changed is None else None)
     assert structured["context_revision"] == ("a" * 64 if changed is None else None)
     assert structured["account"]["label"] == "RU"

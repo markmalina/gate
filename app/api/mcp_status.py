@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.personal_product_mcp import PRODUCT_OWNER_SCOPE, product_available
 from app.application.alpha_model_readiness import (
     AlphaModelReadinessFacts,
     alpha_model_readiness_payload,
@@ -29,12 +30,13 @@ from app.infrastructure.beta_space import beta_katya_space_operational_status
 from app.infrastructure.beta_wedding_binding import beta_wedding_space_operational_status
 from app.infrastructure.dropbox_call_status import dropbox_call_operational_status
 from app.infrastructure.historical_debt_diagnostics import historical_debt_diagnostics
+from app.infrastructure.openai_report import openai_report
 from app.infrastructure.owner_voice_recovery import owner_voice_archive_inventory
 from app.infrastructure.telegram_business_text_parity import telegram_business_text_parity_status
 from app.infrastructure.telegram_voice_status import telegram_voice_operational_status
 from app.infrastructure.universal_mayak_status import universal_mayak_operational_status
 from app.infrastructure.watch_voice_actions import operational_status as watch_voice_actions_status
-from app.models.domain import UNCLASSIFIED_PROJECT_ID
+from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID, UNCLASSIFIED_PROJECT_ID
 from app.worker.watch_voice import operational_status as watch_voice_operational_status
 
 
@@ -54,6 +56,28 @@ async def build_status_snapshot(
         protocol_version=protocol_version,
         tool_names=tool_names,
     )
+    if (
+        principal.auth_method == "oauth2"
+        and PRODUCT_OWNER_SCOPE in principal.scopes
+        and principal.access_scope.workspace_id == "mark-personal"
+        and TELEGRAM_MARK_RU_ACCOUNT_ID in principal.access_scope.account_ids
+    ):
+        if (
+            getattr(settings, "gate_env", "") == "production"
+            and principal.access_scope.workspace_id == settings.gate_workspace_id
+            and UNCLASSIFIED_PROJECT_ID in principal.access_scope.project_ids
+            and settings.dropbox_call_account_id
+        ):
+            snapshot["openai_report"] = await openai_report(
+                session, settings.gate_workspace_id, settings.dropbox_call_account_id
+            )
+        configured = product_available(settings)
+        snapshot["personal_telegram_ru_bridge"] = {
+            "catalog_enabled": configured and settings.gate_personal_dialog_catalog_enabled,
+            "history_enabled": configured and settings.gate_personal_ru_history_enabled,
+            "text_enabled": configured and settings.gate_personal_ru_text_enabled,
+            "runtime_checked": False,
+        }
     calls_status, calls_reasons = await dropbox_call_operational_status(
         session,
         workspace_key=principal.access_scope.workspace_id,
@@ -208,6 +232,14 @@ def format_status_text(snapshot: JsonObject, calls_reasons: dict[str, int]) -> s
         lines.append(
             f"- {item['account']['label']}: {item['state']}; "
             f"can_reply={item['can_reply']}"
+        )
+    local = snapshot["personal_telegram"]
+    lines.extend(["", f"Локальная сессия MTProto: {local['error_code'] or 'проверена'}."])
+    if (bridge := snapshot.get("personal_telegram_ru_bridge")) is not None:
+        lines.append(
+            "Облачный Telegram RU, настройки Gate: "
+            f"каталог={bridge['catalog_enabled']}, история={bridge['history_enabled']}, "
+            f"текст={bridge['text_enabled']}. Подключение рабочего процесса здесь не проверяется."
         )
     lines.extend(["", "Contact directory:"])
     for item in snapshot["contact_directory"]:

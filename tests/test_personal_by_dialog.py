@@ -668,3 +668,87 @@ def test_owner_media_catalog_and_viewer_bind_the_dialog_and_file():
     assert OWNER_MEDIA_CHUNK in html
     assert "peer_id: file.peer_id" in html
     assert "structuredContent.peer_id !== file.peer_id" in html
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("tail", [0, 9, 10, 50, 240])
+async def test_reply_coverage_across_outgoing_pages(journal, group, tail):
+    peer = GROUP if group else BY
+    client = GroupTelegram() if group else Telegram()
+    dialog = (
+        TelegramOwnerGroup(client, OWNER, peer, BY) if group
+        else TelegramBy(client, OWNER, peer, "ConfiguredBy")
+    )
+    await dialog.resolve()
+
+    async def connected(action):
+        return await action(dialog)
+
+    bridge = (GroupBridge if group else ByBridge)(peer, journal, connected)
+    query = (GroupRead if group else ByRead)(peer_id=peer, after_id=100)
+    client.messages = {
+        i: types.Message(
+            id=i, peer_id=types.PeerChat(-GROUP) if group else types.PeerUser(BY),
+            date=NOW, message="test", out=i != 101,
+            from_id=types.PeerUser(BY if i == 101 else OWNER),
+        ) for i in range(100, 102 + tail)
+    }
+    page_result = await bridge.call(query)
+    while page_result["state"] == "partial":
+        cursor = page_result["next_cursor"]
+        assert cursor
+        page_result = await bridge.call(query.model_copy(update={"cursor": cursor}))
+    assert [row["message_id"] for row in page_result["messages"]] == [101]
+    del client.messages[101]
+    page_result = await bridge.call(query)
+    while page_result["state"] == "partial":
+        cursor = page_result["next_cursor"]
+        page_result = await bridge.call(query.model_copy(update={"cursor": cursor}))
+    assert page_result["state"] == "awaiting_reply"
+    assert page_result["next_cursor"] is None
+
+
+@pytest.mark.anyio
+async def test_reply_snapshot_concurrent_arrival_multiple_answers_and_cursor_scope(journal):
+    client = Telegram()
+    dialog = TelegramBy(client, OWNER, BY, "ConfiguredBy")
+    await dialog.resolve()
+    for i in range(51, 170):
+        client.messages[i] = types.Message(
+            id=i, peer_id=types.PeerUser(BY), date=NOW, message="sent", out=True,
+        )
+    query = ByRead(peer_id=BY, after_id=50, limit=1)
+    first = await dialog.read(query, journal.tokens)
+    continuation = ByRead(peer_id=BY, after_id=50, cursor=first["next_cursor"])
+    with pytest.raises(CommandRuntimeError, match="reply_cursor_invalid"):
+        await dialog.read(continuation.model_copy(update={"after_id": 51}), journal.tokens)
+    for i in (170, 171):
+        client.messages[i] = types.Message(id=i, peer_id=types.PeerUser(BY), date=NOW, message="ok")
+    raced = await dialog.read(continuation, journal.tokens)
+    assert raced["state"] == "partial" and raced["restart_after_id"] == 50
+    latest = await dialog.read(query, journal.tokens)
+    assert latest["messages"][0]["message_id"] == 171
+    older = await dialog.read(query.model_copy(update={"cursor": latest["next_cursor"]}),
+                              journal.tokens)
+    assert older["messages"][0]["message_id"] == 170
+
+
+@pytest.mark.anyio
+async def test_maximum_utf8_search_cursor_round_trips(journal):
+    from datetime import timedelta
+
+    client = Telegram()
+    dialog = TelegramBy(client, OWNER, BY, "ConfiguredBy")
+    await dialog.resolve()
+    term = "🟠" * 200
+    for i in [51, 52]:
+        client.messages[i] = types.Message(id=i, peer_id=types.PeerUser(BY), date=NOW, message=term)
+    query = ByRead(
+        peer_id=BY, search=term, sender_id=BY, limit=1, kind="text",
+        start_at=NOW - timedelta(days=1), end_at=NOW + timedelta(days=1),
+    )
+    first = await read_owner_history(dialog, query, journal.tokens)
+    continuation = ByRead(**{**query.model_dump(), "cursor": first["next_cursor"]})
+    second = await read_owner_history(dialog, continuation, journal.tokens)
+    assert second["messages"][0]["message_id"] == 51

@@ -20,6 +20,7 @@ from app.personal_telegram.group_contract import GROUP_INPUTS
 from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
 from app.personal_telegram.owner_media_contract import OWNER_MEDIA_INPUTS
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS
+from app.personal_telegram.ru_group_attachment import ATTACHMENT_PART_TOOL, ATTACHMENT_TOOL
 from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
 from app.personal_telegram.ru_text_contract import TEXT_INPUTS
 from app.personal_telegram.rx_contract import RX_INPUTS
@@ -296,7 +297,9 @@ PERSONAL_FAMILIES = {
     "gate_personal_by_tools_enabled": set(BY_INPUTS),
     "gate_personal_group_tools_enabled": set(GROUP_INPUTS),
     "gate_personal_dialog_catalog_enabled": {DIALOGS_TOOL, *GROUP_DIRECTORY_INPUTS},
-    "gate_personal_ru_history_enabled": {HISTORY_TOOL, INBOX_TOOL, *CHANNEL_INPUTS},
+    "gate_personal_ru_history_enabled": {
+        HISTORY_TOOL, INBOX_TOOL, ATTACHMENT_TOOL, ATTACHMENT_PART_TOOL, *CHANNEL_INPUTS,
+    },
     "gate_personal_ru_text_enabled": set(TEXT_INPUTS),
     "gate_personal_owner_media_tools_enabled": set(OWNER_MEDIA_INPUTS),
 }
@@ -307,12 +310,14 @@ PERSONAL_WRITE_TOOLS = {
     "gate_personal_by_prepare", "gate_personal_group_prepare", "gate_personal_ru_text_prepare",
     "gate_personal_ru_forward_prepare", "gate_personal_rx_prepare",
     "gate_personal_owner_media_prepare", "gate_personal_command_prepare",
+    "gate_personal_ru_document_prepare", "gate_personal_ru_video_prepare",
     "gate_personal_command_execute", "gate_personal_command_cancel",
 }
 PERSONAL_SEND_TOOLS = {
     "gate_personal_send_hello_world", "gate_personal_by_execute", "gate_personal_group_execute",
     "gate_personal_ru_text_execute", "gate_personal_rx_execute",
     "gate_personal_owner_media_execute",
+    "gate_personal_ru_document_execute", "gate_personal_ru_video_execute",
 }
 
 

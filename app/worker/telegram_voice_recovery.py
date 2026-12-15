@@ -183,6 +183,7 @@ async def recover_authorized_telegram_voice(
         budget=SqlBillingBudgetService(session_factory),
         speech_to_text=OpenAITranscriptionClient(
             config=OpenAITranscriptionConfig(
+                archive_recovery=True,
                 api_key=settings.openai_api_key.get_secret_value(),
                 enabled=True,
                 model=settings.gate_telegram_voice_transcription_model,

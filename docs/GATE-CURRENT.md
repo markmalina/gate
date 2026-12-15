@@ -20,6 +20,8 @@
 
 ## Контракты рабочих маршрутов
 
+[Отправка документов из Work в точный личный диалог бота Telegram RU](runbooks/MTPROTO_RU_BOT_DOCUMENTS.md).
+
 ### Watch
 
 Запись проходит Galaxy Watch → телефон/Dropsync → Dropbox `/Alpha/Voice` → защищённый архив Gate → транскрипция → закрытая карточка Mark. Событие загрузки в Dropbox отдельно от записи на часах. Один ID связывает оригинал, статус и текст, а ссылки на оригинал ведут через защищённый Gate. [Маршрут ранней карточки](operations/WATCH-EARLY-CARDS-RELEASE.md) · [публикация в Mark](operations/WATCH-MARK-PUBLICATION.md).

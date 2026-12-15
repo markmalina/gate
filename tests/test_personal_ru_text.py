@@ -70,6 +70,10 @@ class Telegram(FakeTelegram):
         return types.User(peer.user_id, bot=peer.user_id == BOT)
 
     async def __call__(self, request):
+        if isinstance(request, functions.messages.GetChatsRequest):
+            return types.messages.Chats([
+                types.Chat(GROUP, CONTROL_GROUP_TITLE, types.ChatPhotoEmpty(), 2, NOW, 1),
+            ])
         if not isinstance(request, functions.messages.SendMessageRequest):
             return await super().__call__(request)
         self.sent.append(request)
@@ -82,7 +86,9 @@ class Telegram(FakeTelegram):
         reply = None
         if request.reply_to:
             reply = types.MessageReplyHeader(reply_to_msg_id=request.reply_to.reply_to_msg_id)
-        self.rows.append(message(number, peer, text=request.message, out=True, reply_to=reply))
+        self.rows.append(message(
+            number, peer, text=request.message, out=True, reply_to=reply, entities=request.entities,
+        ))
         if self.lose_receipt:
             return types.Updates(
                 [types.UpdateMessageID(number, request.random_id + 1)], [], [], NOW, 1
@@ -360,23 +366,81 @@ async def test_expired_dispatch_after_restart_is_fenced_by_attempt_checkpoint(jo
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("is_forward", [False, True])
+@pytest.mark.parametrize("kind", ["text", "forward", "documents", "video"])
 @pytest.mark.parametrize(
     "response_mode", ["normal", "lost", "malformed", "invalid", "http_error", "worker_error"],
 )
 async def test_public_mcp_reads_same_operation_after_ru_response_loss(
-    journal, monkeypatch, is_forward, response_mode,
+    journal, monkeypatch, kind, response_mode,
 ):
-    if is_forward:
+    execute_name, result_name = TEXT_EXECUTE, TEXT_RESULT
+    execute_files = {}
+    if kind == "forward":
         from test_personal_ru_forward import ForwardTelegram, draft_for
 
         telegram = ForwardTelegram()
         query = await draft_for(telegram, [13], key="wire")
         prepare_name = FORWARD_PREPARE
+        send_calls = telegram.sent
+    elif kind in {"documents", "video"}:
+        from app.personal_telegram import ru_document_bridge
+        from app.personal_telegram.ru_text_contract import (
+            DOCUMENT_EXECUTE,
+            DOCUMENT_PREPARE,
+            DOCUMENT_RESULT,
+            VIDEO_EXECUTE,
+            VIDEO_PREPARE,
+            VIDEO_RESULT,
+            VideoPrepare,
+        )
+        from app.personal_telegram.rx_contract import WorkFile
+        from app.personal_telegram.rx_telegram import Upload
+
+        from test_personal_ru_documents import DocumentTelegram
+        from test_personal_ru_documents import prepare as prepare_documents
+
+        video = kind == "video"
+        telegram = DocumentTelegram(BY if video else BOT)
+        name, mime = ("test.mp4", "video/mp4") if video else ("test.pdf", "application/pdf")
+        work_file = WorkFile(
+            download_url="https://files.oaiusercontent.com/test?fixture=1",
+            file_id="file_test", file_name=name, mime_type=mime,
+        )
+        execute_upload = work_file.model_copy(update={
+            "file_id": "file_execute_upload",
+            "download_url": "https://files.oaiusercontent.com/test?fixture=2",
+        })
+        execute_files = {"files": [execute_upload.model_dump()]}
+        if video:
+            query = VideoPrepare(
+                request_key="one-video", peer_ref=target(types.PeerUser(BY), "person"),
+                files=[work_file], caption="Проверка",
+            )
+            prepare_name, execute_name, result_name = VIDEO_PREPARE, VIDEO_EXECUTE, VIDEO_RESULT
+        else:
+            query = prepare_documents([work_file])
+            prepare_name, execute_name, result_name = (
+                DOCUMENT_PREPARE, DOCUMENT_EXECUTE, DOCUMENT_RESULT,
+            )
+        send_calls = telegram.sends
+
+        async def load_files(*_):
+            return [Upload(name, mime, "fixture", b"fixture")]
+
+        async def probe(_):
+            return {"duration": 1.0, "width": 48, "height": 84, "has_audio": False,
+                    "supports_streaming": True}
+
+        monkeypatch.setattr(ru_document_bridge, "load_work_files", load_files)
+        monkeypatch.setattr(ru_document_bridge, "probe_mp4", probe)
     else:
         telegram = Telegram()
-        query = prepare("wire")
+        query = prepare(
+            "wire", types.PeerChat(GROUP), "group", CONTROL_GROUP_TITLE, text_format="rich_text",
+            text=None, rich_text=[{"type": "heading", "runs": [{"text": "Пример 🚀"}]}],
+        )
         prepare_name = TEXT_PREPARE
+        send_calls = telegram.sent
     settings = Settings(
         GATE_ENV="production",
         GATE_MCP_ENABLED=True,
@@ -387,9 +451,9 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         MCP_OAUTH_JWKS_URL="https://oauth.example/jwks.json",
     )
     names = {entry["name"]: entry for entry in product.product_tools(settings)}
-    assert names[TEXT_EXECUTE]["annotations"]["openWorldHint"]
+    assert names[execute_name]["annotations"]["openWorldHint"]
     assert set(names) >= {TEXT_PREPARE, TEXT_EXECUTE, TEXT_RESULT, FORWARD_PREPARE}
-    assert TEXT_RESULT in names[TEXT_EXECUTE]["description"]
+    assert result_name in names[execute_name]["description"]
 
     async def authorize(**kwargs):
         assert kwargs["authorization"] == "Bearer fixture"
@@ -404,6 +468,11 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
     async def run(action, **kwargs):
         return await telegram.run(action)
 
+    async def read_once(request, tokens, **kwargs):
+        from app.personal_telegram.ru_history import read_ru_history
+
+        return await read_ru_history(telegram, request, tokens, owner_id=OWNER, **kwargs)
+
     class StoreProxy:
         def __getattr__(self, name):
             return getattr(journal.store, name)
@@ -415,16 +484,17 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         for_client=lambda _: None,
         store=StoreProxy(),
         check_binding=check_binding,
-        _read_worker=lambda *_: SimpleNamespace(ru_text_once=run),
+        _read_worker=lambda *_: SimpleNamespace(ru_text_once=run, read_ru_history_once=read_once),
     )
     config = SimpleNamespace(
         bridge_token=SecretStr("q" * 43),
-        ru_text_enabled=True,
+        ru_text_enabled=True, ru_history_enabled=True,
         oauth_settings=lambda: None,
         oauth_owner_subject=None,
         expected_provider_owner=OWNER,
         by_peer_id=BY,
         rx_bot_id=BOT,
+        rx_file_hosts=(),
         group_peer_id=-GROUP,
         key=lambda purpose: base64.urlsafe_b64encode(
             b"k" * 32 if purpose == "dialog-catalog" else b"a" * 32,
@@ -452,7 +522,7 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
         calls.append(command["tool"])
         response = await ru_transport.handle_async_request(request)
         await response.aread()
-        if command["tool"] == TEXT_EXECUTE and response.json().get("state") == "succeeded":
+        if command["tool"] == execute_name and response.json().get("state") == "succeeded":
             accepted.append(response.json())
             if response_mode == "lost":
                 raise httpx.ReadTimeout("response lost after durable write", request=request)
@@ -467,8 +537,8 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
             if response_mode == "worker_error":
                 return httpx.Response(200, json={"error": "rx_worker_unavailable"}, request=request)
         if (
-            command["tool"] == TEXT_RESULT and response_mode == "lost"
-            and calls.count(TEXT_RESULT) == 1
+            command["tool"] == result_name and response_mode == "lost"
+            and calls.count(result_name) == 1
         ):
             raise httpx.RemoteProtocolError("receipt lookup interrupted", request=request)
         return response
@@ -492,38 +562,105 @@ async def test_public_mcp_reads_same_operation_after_ru_response_loss(
             assert response.status_code == 200
             return response.json()["result"]
 
-        denied = await call(TEXT_EXECUTE, {"approval": "short"})
+        denied = await call(execute_name, {"approval": "short", **execute_files})
         assert denied["isError"] and denied["structuredContent"]["sent"] is False
         assert not calls
-        denied = await call(TEXT_EXECUTE, {"approval": "x" * 64})
+        denied = await call(execute_name, {"approval": "x" * 64, **execute_files})
         assert denied["isError"] and denied["structuredContent"]["sent"] is False
         assert denied["structuredContent"]["error"] == "ru_text_approval_invalid"
-        assert not telegram.sent and not accepted
+        assert not send_calls and not accepted
         calls.clear()
 
+        if kind == "text":
+            bad = await call(prepare_name, {
+                "request_key": "bad", "peer_ref": args["peer_ref"], "text_format": "rich_text",
+                "rich_text": [{"type": "table", "runs": [{"text": "private text"}]}],
+            })
+            assert bad["isError"] and bad["structuredContent"]["sent"] is False
+            assert "rich_text.0.type" in bad["content"][0]["text"]
+            assert "private text" not in str(bad) and not calls
         draft = (await call(prepare_name, args))["structuredContent"]
+        if kind == "text":
+            assert draft["text"] == "Пример 🚀" and draft["entities"][0]["type"] == "bold"
         operation = {"operation_id": draft["operation_id"]}
-        result = await call(TEXT_EXECUTE, {"approval": draft["approval"]})
+        result = await call(execute_name, {"approval": draft["approval"], **execute_files})
         assert not result["isError"]
         if response_mode == "normal":
             assert result["structuredContent"] == accepted[0]
         else:
             assert "Исход уточняется" in result["content"][0]["text"]
             assert result["structuredContent"] == {
-                "state": "unknown", "error": "ru_receipt_unconfirmed", "result_tool": TEXT_RESULT,
+                "state": "unknown", "error": "ru_receipt_unconfirmed", "result_tool": result_name,
                 "result_arguments": {},
             }
         if response_mode == "lost":
-            pending = await call(TEXT_RESULT, operation)
+            pending = await call(result_name, operation)
             assert pending["structuredContent"] == {
                 **result["structuredContent"], "result_arguments": operation,
             }
-        stored = await asyncio.gather(call(TEXT_RESULT, operation), call(TEXT_RESULT, operation))
+        stored = await asyncio.gather(call(result_name, operation), call(result_name, operation))
+        if kind == "text":
+            from app.personal_telegram.ru_history import HISTORY_TOOL
+
+            exact = await call(HISTORY_TOOL, {
+                "message_ref": accepted[0]["message_ref"], "owner_view": True,
+            })
+            item, = exact["structuredContent"]["items"]
+            assert item["text"] == draft["text"]
+            assert item["entities"][0]["type"] == "bold"
     assert len(accepted) == 1 and accepted[0]["state"] == "succeeded"
     assert all(receipt["structuredContent"] == accepted[0] for receipt in stored)
-    assert calls.count(prepare_name) == calls.count(TEXT_EXECUTE) == 1
-    if is_forward:
+    assert calls.count(prepare_name) == calls.count(execute_name) == 1
+    if kind == "forward":
         assert accepted[0]["action"] == "forward" and len(telegram.forwards) == 1
-        assert not telegram.sent
+        assert not send_calls
     else:
-        assert len(telegram.sent) == 1
+        assert len(send_calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("wait", [FloodWaitError, SlowModeWaitError])
+async def test_reconcile_persists_telegram_pause(journal, wait, monkeypatch):
+    tg = Telegram()
+    ru = bridge(journal.store, tg)
+    draft = await ru.call(prepare("reconcile-wait"))
+    tg.readback_lost = True
+    assert (await ru.call(TextExecute(approval=draft["approval"])))["state"] == "unknown"
+    calls = []
+
+    async def limited(*args, **kwargs):
+        calls.append(1)
+        raise wait(None, capture=30)
+
+    monkeypatch.setattr(tg, "get_messages", limited)
+    query = TextResult(operation_id=draft["operation_id"], reconcile=True)
+    first = await ru.call(query)
+    assert await bridge(journal.store, tg).call(query) == first
+    assert len(calls) == len(tg.sent) == 1
+    assert first["state"] == "unknown" and first["retry_at"]
+
+
+@pytest.mark.anyio
+async def test_exact_readback_cannot_cross_topics(monkeypatch):
+    from app.personal_telegram import ru_text_telegram
+    from app.personal_telegram.ru_text_telegram import TextDraft
+
+    peer = types.PeerChannel(90)
+    destination = SimpleNamespace(entry=SimpleNamespace(kind="supergroup"), peer_id=-1000000000090)
+    draft = TextDraft(destination, "test", 11, None)
+    row = message(
+        50, peer, out=True, text="test",
+        reply_to=types.MessageReplyHeader(
+            forum_topic=True, reply_to_msg_id=11, reply_to_top_id=10,
+        ),
+    )
+
+    async def exact(client, dialog, identifier):
+        assert identifier == 50
+        return row
+
+    monkeypatch.setattr(ru_text_telegram, "exact_message", exact)
+    api = TelegramRuText(Telegram(), owner_id=OWNER, by_id=BY, group_id=-GROUP)
+    assert await api.verify(None, draft, 10, 50) == NOW
+    with pytest.raises(CommandRuntimeError, match="ru_text_delivery_unknown"):
+        await api.verify(None, draft, 12, 50)

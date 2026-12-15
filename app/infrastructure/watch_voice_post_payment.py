@@ -55,6 +55,7 @@ async def continue_note(
                 note is None
                 or note.sha256 != binding["expected_audio_sha256"]
                 or not 0 < note.size_bytes <= worker.RECOVERY_SOURCE_LIMIT
+                or note.data is None
                 or len(note.data) != note.size_bytes
                 or hashlib.sha256(note.data).hexdigest() != note.sha256
                 or not note.source_path.casefold().startswith(worker.PATH.casefold() + "/")
@@ -184,7 +185,7 @@ async def continue_note(
                 or previous is None
                 or original.id != prior.original_reservation_id
                 or len(entitlements) != 1
-                or entitlements[0].hard_limit_microusd != 3_000_000
+                or entitlements[0].hard_limit_microusd != 8_000_000
             ):
                 raise WatchVoiceError("watch_voice_post_payment_released_reservations_required")
             session.add(

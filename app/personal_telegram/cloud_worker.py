@@ -23,6 +23,12 @@ from app.personal_telegram.group_directory import (
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.local_runtime import _confirmed_message_id
 from app.personal_telegram.ru_channels import ChannelPage, ChannelQuery, read_ru_channels
+from app.personal_telegram.ru_group_attachment import (
+    GroupAttachmentQuery,
+    GroupAttachmentRead,
+    GroupAttachmentReadback,
+    read_group_attachment,
+)
 from app.personal_telegram.ru_history import (
     ChannelGrant,
     HistoryPage,
@@ -252,6 +258,15 @@ class TelethonRuntimeClient:
             group_peer_id=group_peer_id,
         )
 
+    async def group_attachment(
+        self, query: GroupAttachmentQuery | GroupAttachmentRead, tokens: RxTokens, *,
+        owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None,
+    ) -> GroupAttachmentReadback:
+        return await read_group_attachment(
+            self._client, query, tokens, owner_id=owner_id, by_id=by_id,
+            bot_id=bot_id, group_peer_id=group_peer_id,
+        )
+
     @asynccontextmanager
     async def _download_saved_media(
         self, document: Any, offset: int, length: int
@@ -308,6 +323,7 @@ class RuCloudWorker:
         startup_timeout: float = 10,
         disconnect_timeout: float = 10,
         clock: Callable[[], datetime] = utc_now,
+        on_demand_lock: asyncio.Lock | None = None,
     ) -> None:
         store.scope.validate()
         if (
@@ -330,6 +346,7 @@ class RuCloudWorker:
         self.startup_timeout = startup_timeout
         self.disconnect_timeout = disconnect_timeout
         self.clock = clock
+        self._on_demand_lock = on_demand_lock if on_demand_lock is not None else asyncio.Lock()
         self._shared: tuple[RuntimeClient, LeaseToken] | None = None
         self._shared_lock = asyncio.Lock()
         self.shared_mode = False
@@ -475,9 +492,29 @@ class RuCloudWorker:
 
         return await self._run_read(call, passthrough=(RPCError,))
 
+    async def group_attachment_once(
+        self, query: GroupAttachmentQuery | GroupAttachmentRead, tokens: RxTokens, *,
+        by_id: int | None, bot_id: int | None, group_peer_id: int | None,
+    ) -> GroupAttachmentReadback:
+        from telethon.errors import RPCError
+
+        async def call(client: RuntimeClient) -> GroupAttachmentReadback:
+            if not isinstance(client, TelethonRuntimeClient):
+                raise CommandRuntimeError("group_attachment_interrupted")
+            return await client.group_attachment(
+                query, tokens, owner_id=self.expected_owner, by_id=by_id,
+                bot_id=bot_id, group_peer_id=group_peer_id,
+            )
+
+        try:
+            return await self._run_read(call, passthrough=(RPCError, TimeoutError, OSError))
+        except (TimeoutError, OSError):
+            raise CommandRuntimeError("group_attachment_interrupted") from None
+
     async def ru_text_once[T](
         self, action: Callable[[TelegramRuText], Awaitable[T]], *,
         by_id: int | None, group_id: int | None,
+        operation_timeout: float | None = None,
     ) -> T:
         from telethon.errors import RPCError
 
@@ -487,7 +524,9 @@ class RuCloudWorker:
             telegram = client.ru_text(owner_id=self.expected_owner, by_id=by_id, group_id=group_id)
             return await action(telegram)
 
-        return await self._run_read(call, passthrough=(RPCError,))
+        return await self._run_read(
+            call, passthrough=(RPCError,), operation_timeout=operation_timeout,
+        )
 
     async def rx_once[T](
         self, function: Callable[[TelegramRx], Awaitable[T]], *, bot_id: int,
@@ -551,13 +590,18 @@ class RuCloudWorker:
 
     async def _run_read[T](
         self, operation: Callable[[RuntimeClient], Awaitable[T]],
-        *, passthrough: tuple[type[Exception], ...] = (),
+        *, passthrough: tuple[type[Exception], ...] = (), operation_timeout: float | None = None,
     ) -> T:
         if not self.enabled or self.saved_messages is not None:
             raise CommandRuntimeError("saved_messages_read_disabled")
+        # A temporary session must finish its action and disconnect within its renewed lease.
+        if operation_timeout is not None:
+            operation_timeout = min(
+                operation_timeout, self.ttl.total_seconds() - self.disconnect_timeout,
+            )
         if self.shared_mode:
             try:
-                async with asyncio.timeout(self.startup_timeout):
+                async with asyncio.timeout(operation_timeout or self.startup_timeout):
                     return await self.shared_call(lambda client, _: operation(client))
             except CommandRuntimeError:
                 raise
@@ -565,15 +609,33 @@ class RuCloudWorker:
                 if isinstance(exc, passthrough):
                     raise
                 raise CommandRuntimeError("saved_messages_read_unavailable") from None
+        try:
+            async with asyncio.timeout(self.startup_timeout + self.disconnect_timeout):
+                await self._on_demand_lock.acquire()
+        except TimeoutError:
+            raise CommandRuntimeError("session_owner_unavailable") from None
+        try:
+            return await self._run_with_temporary_owner(
+                operation, passthrough=passthrough, operation_timeout=operation_timeout,
+            )
+        finally:
+            self._on_demand_lock.release()
+
+    async def _run_with_temporary_owner[T](
+        self, operation: Callable[[RuntimeClient], Awaitable[T]], *,
+        passthrough: tuple[type[Exception], ...], operation_timeout: float | None,
+    ) -> T:
         token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
         client: RuntimeClient | None = None
         try:
-            async with asyncio.timeout(self.startup_timeout):
+            async with asyncio.timeout(self.startup_timeout) as deadline:
                 client = self.client_factory(await self._open_session(token))
                 await self._connect_verified(client)
                 await self.store.renew_owner(
                     token, now=self.clock(), ttl=self.ttl, health="ready", verified=True
                 )
+                if operation_timeout is not None:
+                    deadline.reschedule(asyncio.get_running_loop().time() + operation_timeout)
                 result = await operation(client)
                 await self.store.renew_owner(token, now=self.clock(), ttl=self.ttl, health="ready")
                 return result

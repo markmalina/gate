@@ -6,6 +6,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
+from functools import partial
 from typing import Any
 
 import httpx
@@ -16,10 +17,13 @@ from app.application.telegram_voice_transcription import (
     ProviderTranscript,
     TranscriptionProviderError,
 )
+from app.infrastructure.openai_alarm import exhausted
+from app.infrastructure.openai_project_budget import metered_part
 from app.infrastructure.openai_transcription_wif import (
     API_BASE_URL,
     transcription_workload_identity,
 )
+from app.infrastructure.transcription_pricing import token_cost_microusd
 
 _SUPPORTED_MODELS = {
     "gpt-4o-mini-transcribe",
@@ -28,10 +32,6 @@ _SUPPORTED_MODELS = {
 _logger = logging.getLogger(__name__)
 _SAFE_DIAGNOSTIC_TOKEN = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 
-_TOKEN_RATES_HUNDREDTHS_MICROUSD = {
-    "gpt-4o-mini-transcribe": (125, 500),
-    "gpt-4o-transcribe": (250, 1000),
-}
 WATCH_CANARY_MODEL = "gpt-transcribe"
 WATCH_CANARY_MAX_SECONDS = 30
 WATCH_BENCHMARK_MAX_SECONDS = 165
@@ -50,6 +50,7 @@ class OpenAITranscriptionConfig:
     timeout_seconds: float = 60
     watch_canary: bool = False
     watch_canary_max_seconds: int = WATCH_CANARY_MAX_SECONDS
+    archive_recovery: bool = False
 
     def __post_init__(self) -> None:
         if self.watch_canary:
@@ -112,10 +113,10 @@ class OpenAITranscriptionClient:
             prompt = (transcripts[-1].text[-1_000:] or None) if transcripts else None
             try:
                 transcripts.append(
-                    await self._transcribe_part(
-                        part,
-                        language=language,
-                        prompt=prompt,
+                    await metered_part(
+                        self._config.model,
+                        partial(self._transcribe_part, part, language=language, prompt=prompt),
+                        bucket="archive" if self._config.archive_recovery else "speech",
                     )
                 )
                 if len("\n".join(item.text for item in transcripts if item.text)) > 100_000:
@@ -191,7 +192,7 @@ class OpenAITranscriptionClient:
             _log_provider_error(response, model=self._config.model)
             raise TranscriptionProviderError(
                 _provider_error_code(response),
-                outcome_unknown=response.status_code >= 500,
+                outcome_unknown=response.status_code >= 500, exhausted_credit=exhausted(response),
             )
         if self._config.watch_canary and not response.is_success:
             raise TranscriptionProviderError(
@@ -244,10 +245,11 @@ class OpenAITranscriptionClient:
             text=text.strip(),
             provider_operation_ref=operation_ref,
             billed_quantity=total_tokens,
-            actual_microusd=_token_cost_microusd(
+            actual_microusd=token_cost_microusd(
                 self._config.model,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                details=usage.get("input_token_details"),
             ),
             no_speech=not text.strip(),
         )
@@ -281,17 +283,6 @@ def _usage_count(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
-
-
-def _token_cost_microusd(
-    model: str,
-    *,
-    input_tokens: int,
-    output_tokens: int,
-) -> int:
-    input_rate, output_rate = _TOKEN_RATES_HUNDREDTHS_MICROUSD[model]
-    hundredths = input_tokens * input_rate + output_tokens * output_rate
-    return (hundredths + 99) // 100
 
 
 def _safe_diagnostic_token(value: Any) -> str:
@@ -407,4 +398,8 @@ def _quota_unavailable(error: Any) -> bool:
         "billing_hard_limit_reached",
         "billing_not_active",
         "credit_balance_too_low",
+        "credit_balance_exhausted",
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
     )

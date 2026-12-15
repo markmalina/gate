@@ -17,6 +17,7 @@ class TelegramOwnerGroup(OwnerTelegramDialog):
     def __init__(self, client: Any, owner_id: int, peer_id: int, by_id: int):
         super().__init__(client, owner_id, peer_id, incoming_sender_id=by_id)
         self.can_write = False
+        self.title = ""
 
     async def resolve(self) -> None:
         from telethon import utils  # type: ignore[import-untyped]
@@ -46,6 +47,7 @@ class TelegramOwnerGroup(OwnerTelegramDialog):
             or not isinstance(users[self.owner_id], types.ChatParticipant)
         ):
             raise CommandRuntimeError("group_membership_changed")
+        self.title = chat.title
         rights = chat.default_banned_rights
         self.can_write = not (rights and (rights.send_messages or rights.send_plain))
         self.restricted_history = bool(chat.noforwards or response.full_chat.ttl_period)

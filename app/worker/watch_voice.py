@@ -160,7 +160,7 @@ def issue_body(note: WatchVoiceNote, part: int) -> str:
         f"Dropbox server_modified: {note.dropbox_modified_at.isoformat()}.\n"
         f"Получено Gate: {note.received_at.isoformat()}.\n"
         f"Расшифровано: {transcribed}.\n"
-        "Назначение: private markmalina/mark, Inbox.\n"
+        "Назначение: private markmalina/Diary, Inbox.\n"
         "Статус: входящая запись; исполнение задачи отдельно от получения.\n\n"
         f"Расшифровка, часть 1/{len(parts)}:\n\n{parts[0]}"
     )
@@ -240,7 +240,8 @@ class StoredVoice:
 
     async def download(self, _voice: TelegramVoiceReference) -> DownloadedVoice:
         if (
-            len(self.note.data) != self.note.size_bytes
+            self.note.data is None
+            or len(self.note.data) != self.note.size_bytes
             or hashlib.sha256(self.note.data).hexdigest() != self.note.sha256
         ):
             raise WatchVoiceError("watch_voice_archive_integrity_failed")
@@ -361,6 +362,7 @@ async def transcribe_claimed_note(
         budget=SqlBillingBudgetService(factory),
         speech_to_text=OpenAITranscriptionClient(
             config=OpenAITranscriptionConfig(
+                archive_recovery=recovery,
                 api_key=settings.openai_api_key.get_secret_value(),
                 enabled=True,
                 model=model,

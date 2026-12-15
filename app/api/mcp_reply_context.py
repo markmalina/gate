@@ -49,7 +49,28 @@ async def _get_reply_context_tool_result(
             code="invalid_arguments",
             message="task_id is required",
         )
-    if raw_task_id.startswith("watch-voice:") or raw_task_id.startswith("watch-voice-file:"):
+    exact = re.fullmatch(r"(voice|call):(file|transcript):([0-9a-fA-F-]{36})", raw_task_id)
+    if exact:
+        kind, payload, identifier = exact.groups()
+        try:
+            exact_id = UUID(identifier)
+            if principal.access_scope.workspace_id != settings.gate_workspace_id:
+                raise ValueError
+        except ValueError:
+            return _tool_error_result(
+                request_id=request_id, code="invalid_arguments", message="Invalid archive selector",
+            )
+        if kind == "call":
+            return await _latest_phone_call_tool_result(
+                request_id=request_id, principal=principal, session=session, settings=settings,
+                payload_kind=payload, exact_id=exact_id,
+            )
+        return await _latest_voice_archive_tool_result(
+            request_id=request_id, account_alias="", principal=principal, session=session,
+            settings=settings, file_payload=payload == "file",
+            transcript_payload=payload == "transcript", exact_id=exact_id,
+        )
+    if raw_task_id.startswith(("watch-voice:", "watch-voice-file:", "watch-voice-source:")):
         return await _watch_voice_tool_result(
             request_id=request_id, selector=raw_task_id, principal=principal,
             session=session, settings=settings,
@@ -117,6 +138,7 @@ async def _get_reply_context_tool_result(
         return await _latest_voice_archive_tool_result(
             request_id=request_id,
             account_alias=latest_voice_alias,
+            settings=settings,
             principal=principal,
             session=session,
         )
@@ -143,7 +165,7 @@ async def _get_reply_context_tool_result(
             return _tool_error_result(
                 request_id=request_id,
                 code="task_not_found",
-                message="Reply task not found in the allowed scope",
+                message="В доступном RU Business не найдено ожидающего ответа в этом диалоге.",
             )
         raw_task_id = str(resolved_task_id)
 
@@ -270,6 +292,13 @@ def _format_reply_context_text(context: JsonObject) -> str:
         "Snapshot is a precondition, never approval. Read structured dialog_events too.",
         f"Recent messages: {context['count']}",
     ]
+    if (window := context.get("business_reply_window")) is not None:
+        label = {
+            "open": "есть сохранённое входящее за последние 24 часа",
+            "expired": "истекло 24-часовое окно ответа по последнему входящему",
+            "unknown": "время последнего входящего не подтверждено",
+        }[window]
+        lines.append(f"Telegram Business: {label}.")
     for sequence in context.get("reply_sequences", []):
         lines.append(
             f"Series {sequence['sequence_id']}: {sequence['state']}; "

@@ -22,6 +22,7 @@ from pydantic import Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import SettingsConfigDict
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.mcp_results import read_mcp_payload
 from app.api.personal_product_mcp import (
@@ -77,9 +78,18 @@ from app.personal_telegram.owner_media_contract import (
     OwnerMediaTarget,
 )
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
+from app.personal_telegram.ru_document_bridge import RuDocumentBridge
+from app.personal_telegram.ru_document_journal import RuDocumentJournal
 from app.personal_telegram.ru_event_store import EVENT_BRIDGE_PATH, EventStore
 from app.personal_telegram.ru_events import RuEvents
+from app.personal_telegram.ru_group_attachment import (
+    ATTACHMENT_READ,
+    ATTACHMENT_TOOL,
+    GroupAttachmentQuery,
+    GroupAttachmentRead,
+)
 from app.personal_telegram.ru_history import (
+    HISTORY_ENTITIES_HEADER,
     HISTORY_PATH,
     HISTORY_STOP_HEADER,
     HISTORY_TOOL,
@@ -94,10 +104,19 @@ from app.personal_telegram.ru_text_bridge import RuTextBridge
 from app.personal_telegram.ru_text_contract import (
     TEXT_INPUTS,
     TEXT_PATH,
+    VIDEO_EXECUTE,
+    VIDEO_EXECUTE_TIMEOUT,
+    VIDEO_INPUTS,
+    VIDEO_SESSION_TIMEOUT,
+    DocumentExecute,
+    DocumentPrepare,
+    DocumentResult,
     ForwardPrepare,
     TextExecute,
     TextPrepare,
     TextResult,
+    VideoPrepare,
+    VideoResult,
 )
 from app.personal_telegram.ru_text_journal import RuTextJournal
 from app.personal_telegram.ru_text_telegram import TelegramRuText
@@ -219,6 +238,11 @@ class ProductSettings(S3StageSettings):
 
 class ProductJournal(S3StageJournal):
     shared_worker: RuCloudWorker | None = None
+
+    def __init__(self, sessions: async_sessionmaker[AsyncSession], config: ProductSettings) -> None:
+        super().__init__(sessions, config)
+        # All short-lived clients on this service share one RU session and lease.
+        self.on_demand_lock = asyncio.Lock()
 
     def authorize_product_scope(self, principal: Principal, operation_scope: str) -> Principal:
         if operation_scope in principal.scopes:
@@ -343,6 +367,7 @@ class ProductJournal(S3StageJournal):
             enabled=True,
             startup_timeout=7,
             disconnect_timeout=3,
+            on_demand_lock=self.on_demand_lock,
         )
 
 
@@ -403,7 +428,8 @@ async def serve_queue(
                     timer = asyncio.get_running_loop().call_later(seconds, attempt_stop.set)
                     try:
                         async with asyncio.timeout(seconds + 30):
-                            return await worker.run_until(attempt_stop)
+                            async with journal.on_demand_lock:
+                                return await worker.run_until(attempt_stop)
                     finally:
                         timer.cancel()
                         watcher.cancel()
@@ -739,7 +765,10 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
         OWNER_MEDIA_PATH: OWNER_MEDIA_INPUTS,
         DIALOGS_PATH: {DIALOGS_TOOL: DialogQuery},
         GROUP_DIRECTORY_PATH: GROUP_DIRECTORY_INPUTS,
-        HISTORY_PATH: {HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS},
+        HISTORY_PATH: {
+            HISTORY_TOOL: HistoryQuery, INBOX_TOOL: InboxQuery, **CHANNEL_INPUTS,
+            ATTACHMENT_TOOL: GroupAttachmentQuery, ATTACHMENT_READ: GroupAttachmentRead,
+        },
         TEXT_PATH: TEXT_INPUTS,
     }
     models = catalogs[request.url.path]
@@ -752,7 +781,7 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
     try:
         from telethon.errors import FloodWaitError, RPCError  # type: ignore[import-untyped]
 
-        async with asyncio.timeout(25):
+        async with asyncio.timeout(VIDEO_EXECUTE_TIMEOUT if name == VIDEO_EXECUTE else 25):
             principal = await authenticate_mcp_oauth(
                 authorization=request.headers.get("Authorization"),
                 settings=config.oauth_settings(),
@@ -807,6 +836,21 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 except RuReadLimited as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.retry_after}
                 return channels.model_dump(mode="json")
+            if isinstance(query, (GroupAttachmentQuery, GroupAttachmentRead)):
+                tokens = RxTokens(
+                    base64.urlsafe_b64decode(config.key("dialog-catalog")),
+                    config.expected_provider_owner, namespace,
+                )
+                try:
+                    media = await state.read_admission.run(lambda: worker.group_attachment_once(
+                        query, tokens, by_id=config.by_peer_id, bot_id=config.rx_bot_id,
+                        group_peer_id=config.group_peer_id,
+                    ))
+                except RuReadLimited as exc:
+                    return {
+                        "error": "group_attachment_rate_limited", "retry_after": exc.retry_after,
+                    }
+                return media.model_dump(mode="json", exclude_none=True)
             if isinstance(query, (HistoryQuery, InboxQuery)):
                 tokens = RxTokens(
                     base64.urlsafe_b64decode(config.key("dialog-catalog")),
@@ -822,6 +866,9 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 except RuReadLimited as exc:
                     return {"error": "history_rate_limited", "retry_after": exc.retry_after}
                 result = page_history.model_dump(mode="json")
+                if request.headers.get(HISTORY_ENTITIES_HEADER) != "1":
+                    for item in result["items"]:
+                        item.pop("entities", None)
                 if isinstance(page_history, HistoryPage) and page_history.coverage in {
                     "complete", "count_limit",
                 }:
@@ -829,7 +876,7 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                     response.headers[HISTORY_STOP_HEADER] = page_history.coverage
                     result["coverage"] = "complete"
                 return result
-            if isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult)):
+            if request.url.path == TEXT_PATH:
                 def tokens_for(purpose: str) -> RxTokens:
                     return RxTokens(
                         base64.urlsafe_b64decode(config.key(purpose)),
@@ -839,17 +886,31 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 async def with_text[T](
                     action: Callable[[TelegramRuText], Awaitable[T]],
                 ) -> T:
+                    if name == VIDEO_EXECUTE:
+                        return await worker.ru_text_once(
+                            action, by_id=config.by_peer_id, group_id=config.group_peer_id,
+                            operation_timeout=VIDEO_SESSION_TIMEOUT,
+                        )
                     return await worker.ru_text_once(
                         action, by_id=config.by_peer_id, group_id=config.group_peer_id,
                     )
 
-                text_journal = RuTextJournal(
-                    journal.store, tokens_for("ru-text-approval"),
-                    config.key("ru-text-random"), namespace,
-                )
+                approval = tokens_for("ru-text-approval")
+                refs = tokens_for("dialog-catalog")
+                random_key = config.key("ru-text-random")
                 try:
+                    if isinstance(query, (
+                        DocumentPrepare, DocumentExecute, DocumentResult, VideoPrepare, VideoResult,
+                    )):
+                        return await RuDocumentBridge(
+                            RuDocumentJournal(journal.store, approval, random_key, namespace),
+                            refs, with_text, rx_id=config.rx_bot_id,
+                            file_hosts=config.rx_file_hosts, video=name in VIDEO_INPUTS,
+                        ).call(query)
+                    assert isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult))
                     return await RuTextBridge(
-                        text_journal, tokens_for("dialog-catalog"), with_text,
+                        RuTextJournal(journal.store, approval, random_key, namespace),
+                        refs, with_text,
                         rx_id=config.rx_bot_id,
                     ).call(query)
                 except FloodWaitError as exc:

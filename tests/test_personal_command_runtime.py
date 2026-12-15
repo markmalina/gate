@@ -391,7 +391,8 @@ class FakeClient:
         return self.connected
 
 
-def worker(runtime, client, *, enabled=True, saved_messages=None, clock=lambda: NOW):
+def worker(runtime, client, *, enabled=True, saved_messages=None, clock=lambda: NOW,
+           on_demand_lock=None):
     return RuCloudWorker(
         store=runtime.store,
         cipher=runtime.cipher,
@@ -400,6 +401,7 @@ def worker(runtime, client, *, enabled=True, saved_messages=None, clock=lambda: 
         enabled=enabled,
         saved_messages=saved_messages,
         clock=clock,
+        on_demand_lock=on_demand_lock,
     )
 
 
@@ -580,6 +582,44 @@ async def test_second_worker_never_constructs_a_client(runtime):
         await worker(runtime, client).run_until(client.stop)
     assert client.connect_count == 0
     await runtime.store.release_disconnected_owner(token)
+
+
+@pytest.mark.anyio
+async def test_ru_request_waits_for_an_inflight_catalog_lease(runtime):
+    reading = asyncio.Event()
+    finish_read = asyncio.Event()
+    preparing = asyncio.Event()
+    lock = asyncio.Lock()
+    catalog_client, text_client = (FakeClient(asyncio.Event()) for _ in range(2))
+    catalog = worker(runtime, catalog_client, on_demand_lock=lock)
+    text = worker(runtime, text_client, on_demand_lock=lock)
+
+    async def read(client):
+        assert client.is_connected()
+        reading.set()
+        await finish_read.wait()
+        return "catalog"
+
+    async def check_recipient(client):
+        assert client.is_connected()
+        assert not catalog_client.is_connected()
+        return "prepared"
+
+    async def prepare():
+        preparing.set()
+        return await text._run_read(check_recipient)
+
+    async with asyncio.TaskGroup() as work:
+        catalog_result = work.create_task(catalog._run_read(read))
+        await reading.wait()
+        text_result = work.create_task(prepare())
+        await preparing.wait()
+        assert not text_result.done() and text_client.connect_count == 0
+        finish_read.set()
+
+    assert catalog_result.result() == "catalog"
+    assert text_result.result() == "prepared"
+    assert not text_client.is_connected()
 
 
 @pytest.mark.anyio
@@ -1005,7 +1045,8 @@ async def test_saved_message_readback_checks_exact_id_self_direction_and_text(
 
 
 @pytest.mark.anyio
-async def test_readback_recovers_on_new_worker_lease_without_resending(runtime):
+@pytest.mark.parametrize("flood", [False, True])
+async def test_readback_recovers_on_new_worker_lease_without_resending(runtime, flood):
     operation = await enqueue(runtime, "readback-retry", peer=PeerIdentity("self", 42))
     fence = RecordingSavedMessagesFence()
     stop = asyncio.Event()
@@ -1013,6 +1054,10 @@ async def test_readback_recovers_on_new_worker_lease_without_resending(runtime):
     dispatcher = saved_dispatch(runtime, operation, fence)
 
     async def unavailable(message_id, *, owner_id, text):
+        if flood:
+            from telethon.errors import FloodWaitError
+
+            raise FloodWaitError(None, capture=1)
         raise TimeoutError
 
     token = await runtime.store.acquire_owner(now=NOW, ttl=TTL)
@@ -1033,13 +1078,19 @@ async def test_readback_recovers_on_new_worker_lease_without_resending(runtime):
 
     token = await runtime.store.acquire_owner(now=NOW, ttl=TTL)
     await runtime.store.renew_owner(token, now=NOW, ttl=TTL, health="ready", verified=True)
+    if flood:
+        paused = await dispatcher.dispatch_once(
+            runtime.store, token, verified_owner_id=42, send=client.send_saved_message,
+            verify=client.verify_saved_message, clock=lambda: NOW, stop=stop,
+        )
+        assert paused.state == "unknown"
     result = await dispatcher.dispatch_once(
         runtime.store,
         token,
         verified_owner_id=42,
         send=client.send_saved_message,
         verify=client.verify_saved_message,
-        clock=lambda: NOW,
+        clock=lambda: NOW + timedelta(seconds=1),
         stop=stop,
     )
     assert result.state == "succeeded" and result.telegram_sent_at == NOW

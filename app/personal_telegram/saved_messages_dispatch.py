@@ -94,6 +94,8 @@ class SavedMessagesDispatcher:
         )
         if pending is not None:
             status, pending_text = pending
+            if pending_text is None:
+                return status
             return await self._verify(
                 store, token, status, pending_text, verified_owner_id, clock, verify
             )
@@ -249,7 +251,13 @@ class SavedMessagesDispatcher:
                 message_date = await verify(
                     int(receipt_ref.split("_")[1]), owner_id=owner_id, text=text
                 )
-        except Exception:
+        except Exception as exc:
+            seconds = getattr(exc, "seconds", None)
+            if type(seconds) is int and seconds > 0:
+                await store.pause_saved_readback(
+                    status.operation_id, token, permit=self.approval.permit(),
+                    now=clock(), seconds=seconds,
+                )
             return status
         return await store.confirm_saved_readback(
             status.operation_id,

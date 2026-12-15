@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     gate_personal_product_bridge_token: SecretStr = Field(
         default=SecretStr(""), validation_alias="GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN"
     )
+    gate_personal_by_sender_bridge_token: SecretStr = Field(
+        default=SecretStr(""), validation_alias="GATE_PERSONAL_BY_SENDER_BRIDGE_TOKEN"
+    )
     gate_personal_by_tools_enabled: bool = Field(
         default=False, validation_alias="GATE_PERSONAL_BY_TOOLS_ENABLED"
     )
@@ -141,6 +144,19 @@ class Settings(BaseSettings):
     gate_document_send_enabled: bool = Field(
         default=False, validation_alias="GATE_DOCUMENT_SEND_ENABLED"
     )
+    gate_audio_retention_poll: bool = Field(
+        default=False, validation_alias="GATE_AUDIO_RETENTION_POLL"
+    )
+    gate_audio_retention_permit: SecretStr = Field(
+        default=SecretStr(""), validation_alias="GATE_AUDIO_RETENTION_PERMIT"
+    )
+    gate_audio_restored_digest: str = Field(
+        default="", validation_alias="GATE_AUDIO_RESTORED_DIGEST"
+    )
+    gate_audio_approved_digest: str = Field(
+        default="", validation_alias="GATE_AUDIO_APPROVED_DIGEST"
+    )
+
     gate_document_cleanup_enabled: bool = Field(
         default=True, validation_alias="GATE_DOCUMENT_CLEANUP_ENABLED"
     )
@@ -540,6 +556,7 @@ class Settings(BaseSettings):
         le=120,
         validation_alias="GATE_UNIVERSAL_MAYAK_TIMEOUT_SECONDS",
     )
+    gate_archive_990_grant: str = Field(default="", validation_alias="GATE_ARCHIVE_990_GRANT")
     gate_telegram_voice_archive_enabled: bool = Field(
         default=True,
         validation_alias="GATE_TELEGRAM_VOICE_ARCHIVE_ENABLED",

@@ -39,7 +39,7 @@ from test_watch_voice import database
 from test_watch_voice_actions import ActionsWorld, action_settings, claims
 
 
-async def seed(factory, world, *, hard_limit=3_000_000):
+async def seed(factory, world, *, hard_limit=8_000_000):
     now = datetime.now(UTC)
     received = now - timedelta(seconds=120)
     note_id = str(uuid4())
@@ -287,14 +287,14 @@ def test_success_preserves_original_billing_audit_and_replays_once(tmp_path, mon
                 assert audit.original_reservation_id == original_id
                 assert audit.authorization_sha == claims()["sha"]
                 assert original.state == "released" and original.settled_microusd is None
-                assert new.state == "settled" and new.settled_microusd == 45
+                assert new.state == "settled" and new.settled_microusd == 80
                 from app.infrastructure.watch_voice_recovery import protected_recovery_receipt
 
                 receipt = await protected_recovery_receipt(session, note)
                 assert receipt["original_reservation_released"] is True
                 assert receipt["provider_readiness"] == "available_for_attempt"
                 assert "quota_restored_at" not in receipt
-                assert receipt["actual_microusd"] == 45
+                assert receipt["actual_microusd"] == 80
                 assert receipt["reservation_state"] == "settled"
                 assert receipt["original_attempted_at"] != receipt["claimed_at"]
                 assert receipt["finished_at"] and receipt["outcome"] == "transcribed"
@@ -476,7 +476,7 @@ def test_budget_denial_before_provider_permanently_consumes_cap(tmp_path, monkey
                         scope_kind="telegram_connector",
                         scope_ref="telegram_business",
                         period_key=original.period_key,
-                        reserved_microusd=3_000_000,
+                        reserved_microusd=8_000_000,
                         settled_microusd=None,
                         state="reserved",
                         error_code=None,

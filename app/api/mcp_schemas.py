@@ -309,10 +309,17 @@ REPLY_CONTEXT_SUCCESS_SCHEMA = _object(
     }
 )
 REPLY_CONTEXT_SUCCESS_SCHEMA["required"].remove("context_revision")
+REPLY_CONTEXT_SUCCESS_SCHEMA["properties"]["business_reply_window"] = {
+    "type": "string", "enum": ["open", "expired", "unknown"],
+    "description": "Telegram Business reply window based on Gate's last stored inbound event.",
+}
 REPLY_CONTEXT_SUCCESS_SCHEMA["properties"]["reply_sequences"] = {
     "type": "array", "items": {"type": "object"},
 }
 REPLY_CONTEXT_SUCCESS_SCHEMA["properties"]["processing_history"] = AUDIO_PROCESSING_HISTORY_SCHEMA
+REPLY_CONTEXT_SUCCESS_SCHEMA["properties"]["original_ref"] = {
+    "type": "string", "pattern": "^(watch-voice-file|call:file|voice:file):[0-9a-fA-F-]{36}$",
+}
 REPLY_CONTEXT_ERROR_SCHEMA = _object(
     {
         "error": {"type": "string", "minLength": 1},

@@ -39,7 +39,10 @@ class TelegramVoiceError(ValueError):
 class TranscriptionProviderError(RuntimeError):
     """Sanitized provider failure with explicit request-outcome certainty."""
 
-    def __init__(self, code: str, *, outcome_unknown: bool) -> None:
+    def __init__(
+        self, code: str, *, outcome_unknown: bool, exhausted_credit: bool = False
+    ) -> None:
+        self.exhausted_credit = exhausted_credit
         self.code = code
         self.outcome_unknown = outcome_unknown
         super().__init__(code)

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 from app.personal_telegram.by_contract import DIRECTION, ByRead, BySend
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.local_runtime import _confirmed_message_id
+from app.personal_telegram.reply_window import replies
 from app.personal_telegram.rx_telegram import _entities, _file, _stamp
+
+if TYPE_CHECKING:
+    from app.personal_telegram.rx_operations import RxTokens
 
 
 class OwnerTelegramDialog(ABC):
@@ -54,21 +59,26 @@ class OwnerTelegramDialog(ABC):
             "text": None if protected else message.message,
         }
 
-    async def read(self, query: ByRead) -> dict[str, Any]:
+    async def read(self, query: ByRead, tokens: RxTokens | None = None) -> dict[str, Any]:
         if query.message_id is not None:
-            messages = [await self.get(query.message_id)]
-        else:
-            assert query.after_id is not None
-            await self.get(query.after_id)
-            recent = await self.client.get_messages(self.peer, min_id=query.after_id, limit=10)
-            messages = [
-                m for m in recent if self.verify(m) and not m.out and m.id > query.after_id
-            ][:query.limit]
-        return {
-            "state": "ok" if messages or query.after_id is None else "awaiting_reply",
-            "peer_id": self.peer_id,
-            "messages": [self.project(message) for message in messages],
-        }
+            message = await self.get(query.message_id)
+            return {"state": "ok", "peer_id": self.peer_id, "messages": [self.project(message)]}
+        assert query.after_id is not None
+
+        if query.cursor and tokens is None:
+            raise CommandRuntimeError("reply_cursor_unavailable")
+
+        def encode(data: dict[str, Any]) -> str:
+            if tokens is None:
+                raise CommandRuntimeError("reply_cursor_unavailable")
+            return str(tokens.encode(data))
+
+        page = await replies(
+            self, peer_id=self.peer_id, after=query.after_id, limit=query.limit,
+            cursor=query.cursor, encode=encode, decode=tokens.decode if tokens else lambda _: {},
+            project=self.project,
+        )
+        return {**page, "peer_id": self.peer_id}
 
     async def check_reply(self, query: BySend) -> None:
         await self.check_write(query.reply_to)
@@ -77,8 +87,10 @@ class OwnerTelegramDialog(ABC):
         if reply_to is not None:
             await self.get(reply_to)
 
-    async def send(self, query: BySend, random_id: int) -> dict[str, Any]:
-        from telethon.errors import RPCError  # type: ignore[import-untyped]
+    async def send(
+        self, query: BySend, random_id: int,
+        acknowledge: Callable[[list[int]], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
         from telethon.tl import functions, types  # type: ignore[import-untyped]
 
         await self.check_reply(query)
@@ -91,9 +103,11 @@ class OwnerTelegramDialog(ABC):
         unknown = f"{self.error_prefix}_delivery_unknown"
         if message_id is None:
             raise CommandRuntimeError(unknown)
+        if acknowledge is not None:
+            await acknowledge([message_id])
         try:
             message = await self.get(message_id)
-        except (CommandRuntimeError, RPCError) as exc:
+        except CommandRuntimeError as exc:
             raise CommandRuntimeError(unknown) from exc
         result = self.project(message)
         if not message.out or message.message != query.text or result["reply_to"] != query.reply_to:
