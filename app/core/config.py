@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     gate_personal_product_bridge_token: SecretStr = Field(
         default=SecretStr(""), validation_alias="GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN"
     )
+    gate_personal_by_sender_bridge_token: SecretStr = Field(
+        default=SecretStr(""), validation_alias="GATE_PERSONAL_BY_SENDER_BRIDGE_TOKEN"
+    )
     gate_personal_by_tools_enabled: bool = Field(
         default=False, validation_alias="GATE_PERSONAL_BY_TOOLS_ENABLED"
     )
