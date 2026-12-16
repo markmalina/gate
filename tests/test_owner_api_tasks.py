@@ -345,3 +345,39 @@ def test_owner_command_in_base_oauth_catalog():
     assert not any(t["name"] == core.NAME for t in mcp_tool_catalog(settings()))
     disabled = settings(MCP_AUTH_MODE="oauth", GATE_OWNER_TASK_GRANT="")
     assert not any(t["name"] == core.NAME for t in mcp_tool_catalog(disabled))
+
+
+def test_work_discovery_and_dispatch_through_production_router():
+    from app.api import mcp_metadata_routes, mcp_routes, mcp_transcription_routes
+
+    opts = settings(
+        MCP_AUTH_MODE="oauth",
+        MCP_AUTHORIZATION_SERVER="https://auth.gate.example",
+        MCP_PUBLIC_RESOURCE_URL="https://gate.example/mcp",
+        MCP_OAUTH_JWKS_URL="https://auth.gate.example/.well-known/jwks.json",
+    )
+    db = Ledger()
+
+    async def call(method, params):
+        return await mcp_transcription_routes.mcp_transcription_endpoint(
+            payload={"jsonrpc": "2.0", "id": 7, "method": method, "params": params},
+            settings=opts,
+            session=db,
+            telegram=None,
+        )
+
+    listed = asyncio.run(call("tools/list", {}))
+    assert [t["name"] for t in listed["result"]["tools"]].count(core.NAME) == 1
+    metadata = mcp_metadata_routes._mcp_metadata(settings=opts)
+    assert metadata["write_tools"].count(core.NAME) == 1
+    assert core.NAME not in metadata["personal_commands"]["tools"]
+    args = {"event": str(uuid.uuid4()), "task": core.SMOKE["work"]}
+    params = {"name": core.NAME, "arguments": args}
+    with (
+        patch.object(mcp_routes, "_require_mcp_principal", return_value=OWNER) as auth,
+        patch.object(routes, "execute", return_value=core.parse_answer(answer("WORK-43"))) as run,
+    ):
+        result = asyncio.run(call("tools/call", params))
+        assert not result["result"]["isError"]
+        assert auth.await_args.kwargs["required_scope"] == core.SCOPE
+        run.assert_awaited_once_with(db, opts, "work", args["event"], args["task"])
