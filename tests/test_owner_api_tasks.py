@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import ssl
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -15,10 +16,15 @@ import pytest
 from app.api import owner_tasks as routes
 from app.core.config import Settings
 from app.core.mcp_security import AccessScope, Principal
+from app.infrastructure.openai_transcription_wif import (
+    TOKEN_EXCHANGE,
+    TranscriptionWorkloadIdentity,
+)
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID, UNCLASSIFIED_PROJECT_ID
 
 NOW = int(time.time())
 G = dict(
+    policy=core.POLICY,
     organization="org-test123",
     checked_at=NOW - 30,
     expires_at=NOW + 7200,
@@ -52,7 +58,7 @@ def settings(**overrides):
         GATE_WORKSPACE_ID="mark-personal",
         GATE_WATCH_VOICE_WORK_OWNER_SUBJECT=OWNER.subject,
         TELEGRAM_BOT_USERNAME="gate_m_bot",
-        OPENAI_API_KEY="test",
+        OPENAI_API_KEY="",
         OPENAI_API_BASE_URL="https://api.openai.com/v1",
         GATE_OWNER_TASK_GRANT=json.dumps(G),
     )
@@ -133,6 +139,7 @@ def test_lock_and_defaults():
         {"total_cents": 7001},
         {"checked_at": NOW + 1},
         {"mode": "paid"},
+        {"policy": "gate-owner-tasks-v1"},
         {"expires_at": NOW + 60},
         {"auto_reload": True},
         {"bonus_cents": 0},
@@ -163,7 +170,20 @@ def test_private_route_only():
 def test_channels_and_replay():
     db, telegram, seen = Ledger(), AsyncMock(), []
 
+    exchanges = []
+
     async def reply(req):
+        if str(req.url) == TOKEN_EXCHANGE:
+            assert req.method == "POST"
+            assert "authorization" not in req.headers
+            assert set(json.loads(req.content)) == {
+                "grant_type", "subject_token_type", "identity_provider_id", "service_account_id"
+            }
+            exchanges.append(1)
+            return httpx.Response(
+                200, json={"access_token": "fixture", "expires_in": 300, "token_type": "Bearer"}
+            )
+        assert req.headers["Authorization"] == "Bearer fixture"
         assert str(req.url) == core.ENDPOINT and req.method == "POST"
         assert req.headers["OpenAI-Organization"] == G["organization"]
         payload = json.loads(req.content)
@@ -191,25 +211,33 @@ def test_channels_and_replay():
         assert not seen
         results = await asyncio.gather(*(routes.work(i, args, OWNER, opts, db) for i in range(2)))
         assert sorted(r["result"]["isError"] for r in results) == [False, True]
-        assert "WORK-42" in str(results)
+        assert "WORK-43" in str(results)
         for _ in range(2):
             assert await routes.telegram_command({"message": MSG}, opts, db, telegram)
         assert not await routes.telegram_command({"message": {"text": "hello"}}, opts, db, telegram)
         assert seen == list(core.SMOKE.values())
         telegram.send_plain_message.assert_awaited_once_with(
             chat_id="13",
-            text="TELEGRAM-42\n\n≈ $0.000533",
+            text="TELEGRAM-43\n\n≈ $0.000533",
             reply_to_message_id=88,
         )
-        assert "WORK-42" not in str([row.metadata_ for row in db.rows])
+        assert "WORK-43" not in str([row.metadata_ for row in db.rows])
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
-    with patch.object(
-        httpx,
-        "AsyncClient",
-        side_effect=lambda **kw: type(client)(transport=httpx.MockTransport(reply), **kw),
+    context = ssl.create_default_context()
+    identity = TranscriptionWorkloadIdentity(context, "test", "test")
+    client = httpx.AsyncClient
+
+    def transport(**kw):
+        assert kw["verify"] is context
+        assert kw["trust_env"] is False and kw["follow_redirects"] is False
+        return client(transport=httpx.MockTransport(reply), **kw)
+
+    with (
+        patch.object(core, "transcription_workload_identity", return_value=identity),
+        patch.object(httpx, "AsyncClient", side_effect=transport),
     ):
         asyncio.run(run())
+    assert exchanges == [1]
 
 
 def test_budget_race_and_failed_settlement():
@@ -244,16 +272,76 @@ def test_untrusted_response_and_no_retry(caplog):
     grant = core.read_grant(json.dumps(G), NOW)
 
     def fail(req):
+        if str(req.url) == TOKEN_EXCHANGE:
+            return httpx.Response(
+                200, json={"access_token": "fixture", "expires_in": 300, "token_type": "Bearer"}
+            )
         raise httpx.ReadTimeout("sensitive-example")
 
     obj = answer("ignored")
     obj["output"][0]["type"] = "function_call"
     with pytest.raises(ValueError):
         core.parse_answer(obj)
-    with patch.object(
-        httpx, "AsyncClient", return_value=httpx.AsyncClient(transport=httpx.MockTransport(fail))
-    ) as client:
-        value = asyncio.run(core.generate("sensitive-example", grant, "test"))
+    identity = TranscriptionWorkloadIdentity(ssl.create_default_context(), "test", "test")
+    with (
+        patch.object(core, "transcription_workload_identity", return_value=identity),
+        patch.object(
+            httpx, "AsyncClient",
+            return_value=httpx.AsyncClient(transport=httpx.MockTransport(fail)),
+        ) as client,
+    ):
+        value = asyncio.run(core.generate("sensitive-example", grant))
         assert value == {"error": "provider_outcome_unknown"}
         assert client.call_count == 1
         assert "sensitive-example" not in caplog.text
+
+
+def test_certificate_required_and_legacy_grant_blocked():
+    grant = core.read_grant(json.dumps(G), NOW)
+    assert core.read_grant(json.dumps({k: v for k, v in G.items() if k != "policy"}), NOW) is None
+    with (
+        patch.object(core, "transcription_workload_identity", return_value=None),
+        patch.object(httpx, "AsyncClient") as client,
+    ):
+        assert asyncio.run(core.generate("only test", grant)) == {
+            "error": "certificate_unavailable"
+        }
+        client.assert_not_called()
+
+
+def test_rejection_does_not_expose_provider_body():
+    grant = core.read_grant(json.dumps(G), NOW)
+    identity = TranscriptionWorkloadIdentity(ssl.create_default_context(), "test", "test")
+    requests = []
+
+    def reject(req):
+        requests.append(str(req.url))
+        if str(req.url) == TOKEN_EXCHANGE:
+            return httpx.Response(
+                200, json={"access_token": "fixture", "expires_in": 300, "token_type": "Bearer"}
+            )
+        return httpx.Response(403, text="untrusted content")
+
+    with (
+        patch.object(core, "transcription_workload_identity", return_value=identity),
+        patch.object(
+            httpx, "AsyncClient",
+            return_value=httpx.AsyncClient(transport=httpx.MockTransport(reject)),
+        ),
+    ):
+        assert asyncio.run(core.generate("only test", grant)) == {"error": "provider_rejected_403"}
+    assert requests == [TOKEN_EXCHANGE, core.ENDPOINT]
+
+
+def test_owner_command_in_base_oauth_catalog():
+    from app.api.mcp_routes import MCP_TOOL_SCOPES, mcp_tool_catalog
+
+    opts = settings(MCP_AUTH_MODE="oauth")
+    matches = [t for t in mcp_tool_catalog(opts) if t["name"] == core.NAME]
+    assert len(matches) == 1
+    assert MCP_TOOL_SCOPES[core.NAME] == core.SCOPE
+    assert matches[0]["securitySchemes"] == [{"type": "oauth2", "scopes": [core.SCOPE]}]
+    assert matches[0]["_meta"]["securitySchemes"] == matches[0]["securitySchemes"]
+    assert not any(t["name"] == core.NAME for t in mcp_tool_catalog(settings()))
+    disabled = settings(MCP_AUTH_MODE="oauth", GATE_OWNER_TASK_GRANT="")
+    assert not any(t["name"] == core.NAME for t in mcp_tool_catalog(disabled))

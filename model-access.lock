@@ -61,11 +61,11 @@
   },
   "owner_tasks": {
     "status": "accepted",
-    "version": "gate-owner-tasks-v1",
+    "version": "gate-owner-tasks-v2",
     "policy": "docs/policies/GATE_OWNER_TASKS.md",
     "feature_default": false,
     "provider": "openai",
-    "endpoint": "https://api.openai.com/v1/responses",
+    "endpoint": "https://mtls.api.openai.com/v1/responses",
     "model": "gpt-5.4-mini-2026-03-17",
     "store": false,
     "abuse_monitoring_days": 30,
@@ -82,6 +82,10 @@
       "input": 750000,
       "cached": 75000,
       "output": 4500000
-    }
+    },
+    "token_endpoint": "https://mtls.auth.openai.com/oauth/token",
+    "auth": "x509_required",
+    "accepted_at": "2026-12-16T20:20:00Z",
+    "accepted_by": "owner"
   }
 }

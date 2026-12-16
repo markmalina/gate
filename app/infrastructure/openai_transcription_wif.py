@@ -1,4 +1,4 @@
-"""Certificate-backed credentials for OpenAI's transcription endpoint."""
+"""Certificate-backed credentials for bounded OpenAI audio and owner tasks."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import os
 import re
 import ssl
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,6 +17,7 @@ import httpx
 from app.application.telegram_voice_transcription import TranscriptionProviderError
 
 API_BASE_URL = "https://api.openai.com/v1"
+MTLS_RESPONSES = "https://mtls.api.openai.com/v1/responses"
 MTLS_TRANSCRIPTIONS = "https://mtls.api.openai.com/v1/audio/transcriptions"
 TOKEN_EXCHANGE = "https://mtls.auth.openai.com/oauth/token"
 _TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
@@ -30,6 +33,27 @@ class TranscriptionWorkloadIdentity:
         self._lock = asyncio.Lock()
         self._token = ""
         self._refresh_at = 0.0
+
+    @asynccontextmanager
+    async def owner_response(
+        self, payload: dict[str, object], organization: str, timeout: float
+    ) -> AsyncIterator[httpx.Response]:
+        """Only for the pinned owner task adapter. No user-controlled destinations."""
+        async with httpx.AsyncClient(
+            verify=self._context, trust_env=False, follow_redirects=False, timeout=timeout
+        ) as http:
+            token = await self._authorization(http)
+            async with http.stream(
+                "POST",
+                MTLS_RESPONSES,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "OpenAI-Organization": organization,
+                    "Accept-Encoding": "identity",
+                },
+                json=payload,
+            ) as response:
+                yield response
 
     async def post(
         self,

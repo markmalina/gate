@@ -32,7 +32,6 @@ def configured(settings: Settings) -> bool:
         settings.gate_workspace_id == "mark-personal"
         and settings.gate_mcp_enabled
         and settings.openai_api_base_url.rstrip("/") == "https://api.openai.com/v1"
-        and settings.openai_api_key.get_secret_value().strip()
         and settings.gate_owner_task_grant.get_secret_value().strip()
     )
 
@@ -54,7 +53,7 @@ async def _claim(
         if await session.get(AuditLog, uid) is not None:
             return "duplicate_event"
         if grant.smoke:
-            marker = uuid.uuid5(uuid.NAMESPACE_URL, f"gate:owner-tasks:v1:{route}:smoke")
+            marker = uuid.uuid5(uuid.NAMESPACE_URL, f"gate:owner-tasks:v2:{route}:smoke")
             if await session.get(AuditLog, marker) is not None:
                 return "duplicate_event"
         since = datetime.fromtimestamp(grant.checked_at - tasks.TIMEOUT, UTC)
@@ -111,7 +110,7 @@ async def execute(
         return {"error": "claim_unavailable"}
     if int(time.time()) >= grant.end - tasks.TIMEOUT:
         return {"error": "bonus_verification_required"}
-    result = await tasks.generate(task, grant, settings.openai_api_key.get_secret_value())
+    result = await tasks.generate(task, grant)
     if grant.smoke and "answer" in result and result["answer"] != tasks.SMOKE[route].split()[-1]:
         result = {"error": "smoke_mismatch"}
     try:

@@ -1,6 +1,6 @@
 # Gate M owner text tasks
 
-gate-owner-tasks-v1 · accepted by owner 2026-12-16 for #1025. Pin: model-access.lock
+gate-owner-tasks-v2 · accepted by owner 2026-12-16 for #1025. Pin: model-access.lock
 (owner_tasks, shared skill pin). Separate from transcription and Alpha.
 
 Only the personal OAuth owner or the matching active RU owner in a direct private
@@ -10,8 +10,12 @@ Treat answers as untrusted text. Return literal text to the source. Normal
 Telegram receipts and conversation history remain subject to transport policy.
 The task ledger records no text, model output, key or Telegram identifiers.
 
-OpenAI POST https://api.openai.com/v1/responses with gpt-5.4-mini-2026-03-17,
-server OPENAI_API_KEY and the verified grant organization only. store=false,
+OpenAI POST https://mtls.api.openai.com/v1/responses with gpt-5.4-mini-2026-03-17,
+the existing Gate Production X.509 service identity and the verified grant
+organization only. The owner authorized restricted Responses Write access on
+2026-12-16. Exchange the verified certificate without task content at
+https://mtls.auth.openai.com/oauth/token (10s within the total timeout).
+Both requests require mTLS. No API key, redirect or authentication fallback. store=false,
 tools=[], no background, previous response or conversation. Default abuse
 monitoring up to 30 days, no claim of ZDR. Single request, zero retries,
 60 seconds, 24000 UTF-8 bytes in, 4096 tokens out, 262144 response bytes.
@@ -26,15 +30,17 @@ It is a short-lived attestation, never a request parameter. Recheck Personal
 Billing overview, Credit grants, auto-reload off, no paid balance and match the
 organization to the project credential. Do not enable on an unverified or
 shared paid balance. No automatic renewal. Never copy secrets to issues or chat.
-The JSON keys are organization, checked_at (UTC epoch seconds), expires_at
+The JSON keys are policy (gate-owner-tasks-v2), organization, checked_at (UTC epoch seconds), expires_at
 (conservative UTC epoch cutoff before the grant date), bonus_cents,
 total_cents, auto_reload (false), mode (smoke or live). Revoke on billing changes.
 A grant snapshot is not a provider-side allocation or real-time balance.
 Other projects can draw on the same grant. Only admit covered requests.
 Do not enable if concurrent spend or changes can exhaust the reserve.
 
-Smoke allows one fixed synthetic request per channel per installation for
-acceptance, no more than two calls in total. Confirm both receipts. Live
+Smoke allows one fixed synthetic request per channel for v2 on this installation for
+acceptance, no more than two calls in total. V2 uses distinct synthetic
+markers WORK-43 and TELEGRAM-43. V1 claims are retained. The original
+event deduplication keys and stop window remain shared across revisions. Confirm both receipts. Live
 requires separate operational activation. The grant check expires in one hour
 or earlier at the cutoff. The local allowance is at most 10% of the observed
 bonus with at least $5 left, counting all full reservations since the check.
