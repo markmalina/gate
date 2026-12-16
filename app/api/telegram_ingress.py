@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import sprint18b_draft_ux_routes as sprint18b
 from app.api.deps import get_db_session
+from app.api.owner_tasks import telegram_command
 from app.api.routes import get_telegram_client
 from app.api.sprint9_routes import router as sprint9_router
 from app.api.sprint10_routes import router as sprint10_router
@@ -91,6 +92,9 @@ async def durable_telegram_webhook(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Durable Telegram receipt is unavailable",
         ) from None
+
+    if await telegram_command(accepted_update, settings, session, telegram):
+        return {"ok": True, "accepted": True}
 
     if _is_business_voice_update(accepted_update) or is_telegram_business_text_cutover_update(
         accepted_update

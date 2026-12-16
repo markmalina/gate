@@ -14,6 +14,8 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.owner_tasks as owner_tasks
+from app.api import owner_tasks as owner_routes
 from app.api.deps import get_db_session
 from app.api.mcp_routes import (
     _jsonrpc_error,
@@ -56,6 +58,7 @@ _LIST = "gate_alpha_list_transcriptions"
 _ARTIFACT = "gate_alpha_get_transcription_artifact"
 _RETRY = "gate_alpha_retry_transcription"
 _SCOPES = {
+    owner_tasks.NAME: owner_tasks.SCOPE,
     _CREATE: "gate:agents:manage",
     _GET: "gate:status:read",
     _LIST: "gate:status:read",
@@ -84,6 +87,8 @@ async def mcp_transcription_endpoint(
         tools = response.get("result", {}).get("tools")
         if isinstance(tools, list):
             tools.extend(_tool_definitions())
+            if owner_routes.configured(settings):
+                tools.append(owner_tasks.TOOL)
         return response
     if method != "tools/call":
         return await legacy_mcp_endpoint(
@@ -114,6 +119,8 @@ async def mcp_transcription_endpoint(
             required_scope=_SCOPES[tool_name],
             session=session,
         )
+        if tool_name == owner_tasks.NAME:
+            return await owner_routes.work(request_id, arguments, principal, settings, session)
         if tool_name == _CREATE:
             return await _create_tool(
                 request_id=request_id,

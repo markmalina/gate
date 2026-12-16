@@ -536,6 +536,9 @@ class Settings(BaseSettings):
         max_length=512,
         validation_alias="GATE_AGENT_BUNDLE_ROOT",
     )
+    gate_owner_task_grant: SecretStr = Field(
+        default=SecretStr(""), repr=False, validation_alias="GATE_OWNER_TASK_GRANT"
+    )
     openai_api_key: SecretStr = Field(
         default=SecretStr(""),
         validation_alias="OPENAI_API_KEY",
