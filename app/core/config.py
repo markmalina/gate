@@ -81,6 +81,24 @@ class Settings(BaseSettings):
     gate_personal_by_sender_bridge_token: SecretStr = Field(
         default=SecretStr(""), validation_alias="GATE_PERSONAL_BY_SENDER_BRIDGE_TOKEN"
     )
+    gate_by_main_ru_username: SecretStr = Field(
+        default=SecretStr(""), validation_alias="GATE_BY_MAIN_RU_USERNAME"
+    )
+    gate_by_main_ru_user_id: int | None = Field(
+        default=None, gt=0, repr=False, validation_alias="GATE_BY_MAIN_RU_USER_ID"
+    )
+    gate_by_excluded_username: SecretStr = Field(
+        default=SecretStr(""), validation_alias="GATE_BY_EXCLUDED_USERNAME"
+    )
+    gate_by_excluded_user_id: int | None = Field(
+        default=None, gt=0, repr=False, validation_alias="GATE_BY_EXCLUDED_USER_ID"
+    )
+    gate_by_account_label: str = Field(
+        default="", max_length=100, repr=False, validation_alias="GATE_BY_ACCOUNT_LABEL"
+    )
+    gate_by_main_ru_label: str = Field(
+        default="", max_length=100, repr=False, validation_alias="GATE_BY_MAIN_RU_LABEL"
+    )
     gate_personal_by_tools_enabled: bool = Field(
         default=False, validation_alias="GATE_PERSONAL_BY_TOOLS_ENABLED"
     )

@@ -15,9 +15,12 @@ from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCO
 from app.personal_telegram.ru_text_contract import TEXT_EXECUTE, TEXT_PREPARE, TEXT_RESULT
 from app.personal_telegram.rx_contract import RxInput
 from app.personal_telegram.sender_contract import (
+    BY_RECIPIENT_PATTERN,
     BY_SENDER_HEADER,
     BY_SENDER_ORIGIN,
     BY_SENDER_PATH,
+    BY_USERNAME_PATTERN,
+    OWNER_MAIN_RU,
     OWNER_SCOPE,
     SENDER_EXECUTE,
     SENDER_INPUTS,
@@ -31,8 +34,11 @@ from app.personal_telegram.sender_contract import (
 
 class ByPreview(RxInput):
     account: Literal["BY"]
-    recipient: str = Field(pattern=r"^(saved_messages|@[A-Za-z][A-Za-z0-9_]{3,31})$")
+    recipient: str = Field(pattern=BY_RECIPIENT_PATTERN)
     text: str = Field(min_length=1, max_length=4096, repr=False)
+    recipient_username: str | None = Field(default=None, pattern=rf"^{BY_USERNAME_PATTERN}$")
+    account_label: str | None = Field(default=None, max_length=100)
+    recipient_label: str | None = Field(default=None, max_length=100)
 
 
 class ByReceipt(RxInput):
@@ -77,8 +83,10 @@ def sender_tools(settings: Settings) -> list[dict[str, Any]]:
     descriptions = {
         SENDER_PREPARE: (
             "Prepare personal Telegram text with the explicit sender account RU or BY. "
-            "For RU use the exact RU dialog peer_ref. For BY use saved_messages or an exact "
-            "@username. Display the exact sender, recipient and text and obtain owner approval."
+            "For RU use the exact RU dialog peer_ref. From BY to the owner's main RU account, "
+            "use recipient=owner_ru. For BY Saved Messages use saved_messages. For another "
+            "BY destination use its exact @username. Display the exact sender, recipient and "
+            "text and obtain owner approval."
         ),
         SENDER_EXECUTE: (
             "Send the unchanged owner-approved text from the chosen RU or BY account. "
@@ -179,6 +187,7 @@ async def sender_call(
                 "by_sender_operation_not_found", "by_sender_recipient_changed",
                 "by_sender_owner_mismatch", "by_sender_busy",
                 "by_sender_request_key_conflict", "by_sender_recipient_not_available",
+                "by_sender_recipient_excluded", "by_sender_main_ru_not_configured",
             }:
                 return _failure(request_id, code)
             return _failure(request_id, "by_sender_unavailable", unknown=name == SENDER_EXECUTE)
@@ -189,6 +198,7 @@ async def sender_call(
             not isinstance(query, SenderPrepare)
             or query.recipient is None or receipt.preview.recipient != query.recipient.casefold()
             or receipt.preview.text != query.text
+            or (query.recipient == OWNER_MAIN_RU and receipt.preview.recipient_username is None)
         ):
             return _failure(request_id, "by_sender_receipt_invalid", unknown=name == SENDER_EXECUTE)
     except (httpx.HTTPError, ValidationError, ValueError):
