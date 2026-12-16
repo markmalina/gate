@@ -15,6 +15,9 @@ BY_SENDER_HEADER = "X-Gate-BY-Sender"
 BY_SENDER_ENABLED = "GATE_BY_SENDER_ENABLED"
 OWNER_SCOPE = "gate:personal:owner"
 GATE_MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
+OWNER_MAIN_RU = "owner_ru"
+BY_USERNAME_PATTERN = r"@[A-Za-z][A-Za-z0-9_]{3,31}"
+BY_RECIPIENT_PATTERN = rf"^(saved_messages|{OWNER_MAIN_RU}|{BY_USERNAME_PATTERN})$"
 
 
 class SenderPrepare(RxInput):
@@ -23,7 +26,7 @@ class SenderPrepare(RxInput):
     text: str = Field(min_length=1, max_length=4096, repr=False)
     peer_ref: str | None = Field(default=None, min_length=1, max_length=1600, repr=False)
     recipient: str | None = Field(
-        default=None, pattern=r"^(saved_messages|@[A-Za-z][A-Za-z0-9_]{3,31})$",
+        default=None, pattern=BY_RECIPIENT_PATTERN,
     )
 
     @model_validator(mode="after")

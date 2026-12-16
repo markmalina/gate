@@ -180,3 +180,53 @@ async def test_by_worker_pins_oauth_client_and_owner(tmp_path, monkeypatch) -> N
     assert denied.value.status_code == 403
     subject = "fixture-owner"
     assert await runtime.authorize(request)
+
+
+@pytest.mark.anyio
+async def test_by_pins_main_ru_and_rejects_excluded_peer_before_dispatch(tmp_path) -> None:
+    from telethon import functions, types
+
+    config = Config(
+        TelegramApplication(17, "a" * 32), "", "A" * 43, Fernet(Fernet.generate_key()),
+        "https://fixture-by.up.railway.app", tmp_path, account="BY", expected_owner_id=123,
+    )
+    targets = {"main_fixture": 234, "backup_alias": 345}
+
+    class Telegram:
+        async def __call__(self, request):
+            assert isinstance(request, functions.contacts.ResolveUsernameRequest)
+            peer_id = targets[request.username]
+            return SimpleNamespace(
+                peer=types.PeerUser(peer_id), users=[types.User(id=peer_id, access_hash=42)],
+            )
+
+    class FixtureSender(BySender):
+        @asynccontextmanager
+        async def connected(self):
+            yield Telegram()
+
+    settings = Settings.model_validate({
+        "GATE_BY_MAIN_RU_USERNAME": "@main_fixture",
+        "GATE_BY_MAIN_RU_USER_ID": 234,
+        "GATE_BY_EXCLUDED_USERNAME": "@backup_fixture",
+        "GATE_BY_EXCLUDED_USER_ID": 345,
+        "GATE_BY_ACCOUNT_LABEL": "BY fixture",
+        "GATE_BY_MAIN_RU_LABEL": "RU fixture",
+    })
+    runtime = FixtureSender(config, settings, "T" * 43, "fixture-owner", "fixture-client")
+    draft = await runtime.prepare("fixture", SenderPrepare(
+        account="BY", recipient="owner_ru", request_key="main", text="fixture",
+    ))
+    assert mcp.ByPreview.model_validate(draft["preview"]).recipient_username == "@main_fixture"
+    assert draft["preview"]["recipient_label"] == "RU fixture"
+    for recipient in ("@BACKUP_FIXTURE", "@backup_alias"):
+        with pytest.raises(CommandRuntimeError, match="by_sender_recipient_excluded"):
+            await runtime.prepare("fixture", SenderPrepare(
+                account="BY", recipient=recipient, request_key="backup", text="fixture",
+            ))
+
+    targets["main_fixture"] = 456
+    with pytest.raises(CommandRuntimeError, match="by_sender_recipient_changed"):
+        await runtime.execute("fixture", SenderExecute.model_validate({
+            "account": "BY", "approval": draft["approval"],
+        }))

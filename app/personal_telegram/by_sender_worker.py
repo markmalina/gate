@@ -32,7 +32,9 @@ from app.personal_telegram.s2_session_vault import read_session_envelope
 from app.personal_telegram.sender_contract import (
     BY_SENDER_HEADER,
     BY_SENDER_PATH,
+    BY_USERNAME_PATTERN,
     GATE_MCP_RESOURCE,
+    OWNER_MAIN_RU,
     OWNER_SCOPE,
     SENDER_INPUTS,
     SenderExecute,
@@ -86,6 +88,12 @@ class BySender:
             "MCP_OAUTH_PROJECT_IDS_CLAIM": env.get(
                 "GATE_BY_SENDER_OAUTH_PROJECT_IDS_CLAIM", "gate_project_ids",
             ),
+            "GATE_BY_MAIN_RU_USERNAME": env.get("GATE_BY_MAIN_RU_USERNAME", ""),
+            "GATE_BY_MAIN_RU_USER_ID": env.get("GATE_BY_MAIN_RU_USER_ID") or None,
+            "GATE_BY_EXCLUDED_USERNAME": env.get("GATE_BY_EXCLUDED_USERNAME", ""),
+            "GATE_BY_EXCLUDED_USER_ID": env.get("GATE_BY_EXCLUDED_USER_ID") or None,
+            "GATE_BY_ACCOUNT_LABEL": env.get("GATE_BY_ACCOUNT_LABEL", ""),
+            "GATE_BY_MAIN_RU_LABEL": env.get("GATE_BY_MAIN_RU_LABEL", ""),
         })
         return cls(config, settings, token, owner, client_id)
 
@@ -165,7 +173,17 @@ class BySender:
         if recipient == "saved_messages":
             assert self.config.expected_owner_id is not None
             return self.config.expected_owner_id, 0
-        result = await client(functions.contacts.ResolveUsernameRequest(recipient[1:]))
+        main_ru_username = self.settings.gate_by_main_ru_username.get_secret_value()
+        main_ru_id = self.settings.gate_by_main_ru_user_id
+        username = recipient
+        if recipient == OWNER_MAIN_RU:
+            if not re.fullmatch(BY_USERNAME_PATTERN, main_ru_username) or main_ru_id is None:
+                raise CommandRuntimeError("by_sender_main_ru_not_configured")
+            username = main_ru_username
+        excluded = self.settings.gate_by_excluded_username.get_secret_value()
+        if username.casefold() == excluded.casefold():
+            raise CommandRuntimeError("by_sender_recipient_excluded")
+        result = await client(functions.contacts.ResolveUsernameRequest(username[1:]))
         for user in result.users:
             if (
                 isinstance(result.peer, types.PeerUser)
@@ -174,6 +192,13 @@ class BySender:
                 and type(user.access_hash) is int and user.access_hash
                 and not (user.deleted or user.is_self)
             ):
+                if user.id == self.settings.gate_by_excluded_user_id:
+                    raise CommandRuntimeError("by_sender_recipient_excluded")
+                if (
+                    main_ru_id is not None and username.casefold() == main_ru_username.casefold()
+                    and user.id != main_ru_id
+                ):
+                    raise CommandRuntimeError("by_sender_recipient_changed")
                 return user.id, user.access_hash
         raise CommandRuntimeError("by_sender_recipient_not_available")
 
@@ -196,10 +221,16 @@ class BySender:
         )
         state = self.store.public(row)
         if state["state"] == "prepared":
-            state.update(
-                preview={"account": "BY", "recipient": recipient, "text": query.text},
-                approval=self.store.approval(row),
-            )
+            preview = {"account": "BY", "recipient": recipient, "text": query.text}
+            if self.settings.gate_by_account_label:
+                preview["account_label"] = self.settings.gate_by_account_label
+            if recipient == OWNER_MAIN_RU:
+                preview["recipient_username"] = (
+                    self.settings.gate_by_main_ru_username.get_secret_value()
+                )
+                if self.settings.gate_by_main_ru_label:
+                    preview["recipient_label"] = self.settings.gate_by_main_ru_label
+            state.update(preview=preview, approval=self.store.approval(row))
         return state
 
     async def readback(
