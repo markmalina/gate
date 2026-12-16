@@ -58,5 +58,30 @@
     "application_state": "none",
     "zero_data_retention_eligible": true,
     "zero_data_retention_claimed": false
+  },
+  "owner_tasks": {
+    "status": "accepted",
+    "version": "gate-owner-tasks-v1",
+    "policy": "docs/policies/GATE_OWNER_TASKS.md",
+    "feature_default": false,
+    "provider": "openai",
+    "endpoint": "https://api.openai.com/v1/responses",
+    "model": "gpt-5.4-mini-2026-03-17",
+    "store": false,
+    "abuse_monitoring_days": 30,
+    "tools": [],
+    "timeout_seconds": 60,
+    "automatic_retry_count": 0,
+    "max_input_bytes": 24000,
+    "max_output_tokens": 4096,
+    "max_response_bytes": 262144,
+    "max_microusd": 50000,
+    "paid_microusd": 0,
+    "bonus_only": true,
+    "price_per_million_microusd": {
+      "input": 750000,
+      "cached": 75000,
+      "output": 4500000
+    }
   }
 }

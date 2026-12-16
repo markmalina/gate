@@ -1,0 +1,259 @@
+"""Synthetic owner-only tests. No production transport, credentials or billing."""
+
+import asyncio
+import json
+import time
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import app.owner_tasks as core
+import httpx
+import pytest
+from app.api import owner_tasks as routes
+from app.core.config import Settings
+from app.core.mcp_security import AccessScope, Principal
+from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID, UNCLASSIFIED_PROJECT_ID
+
+NOW = int(time.time())
+G = dict(
+    organization="org-test123",
+    checked_at=NOW - 30,
+    expires_at=NOW + 7200,
+    bonus_cents=7000,
+    total_cents=7000,
+    auto_reload=False,
+    mode="smoke",
+)
+OWNER = Principal(
+    "local-owner",
+    "oauth2",
+    frozenset({core.SCOPE}),
+    AccessScope(
+        "mark-personal",
+        frozenset({TELEGRAM_MARK_RU_ACCOUNT_ID}),
+        frozenset({UNCLASSIFIED_PROJECT_ID}),
+    ),
+)
+MSG = {
+    "from": {"id": 13, "is_bot": False},
+    "chat": {"id": 13, "type": "private"},
+    "message_id": 88,
+    "text": "/api " + core.SMOKE["telegram"],
+}
+
+
+def settings(**overrides):
+    args = dict(
+        GATE_MCP_ENABLED=True,
+        GATE_SEND_ENABLED=True,
+        GATE_WORKSPACE_ID="mark-personal",
+        GATE_WATCH_VOICE_WORK_OWNER_SUBJECT=OWNER.subject,
+        TELEGRAM_BOT_USERNAME="gate_m_bot",
+        OPENAI_API_KEY="test",
+        OPENAI_API_BASE_URL="https://api.openai.com/v1",
+        GATE_OWNER_TASK_GRANT=json.dumps(G),
+    )
+    return Settings(**(args | overrides))
+
+
+def answer(value):
+    return {
+        "status": "completed",
+        "model": core.MODEL,
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": value}],
+            }
+        ],
+        "usage": {
+            "input_tokens": 200,
+            "input_tokens_details": {"cached_tokens": 100},
+            "output_tokens": 100,
+        },
+    }
+
+
+class Ledger:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.rows = []
+        self.rollback = AsyncMock()
+
+    @asynccontextmanager
+    async def begin(self):
+        async with self.lock:
+            yield
+
+    async def execute(self, query):
+        m = Mock()
+        m.all.return_value = [(13, 13, 13)]
+        return m
+
+    async def get(self, model, key):
+        return next((row for row in self.rows if row.id == key), None)
+
+    async def scalar(self, query):
+        if "count(" in str(query):
+            return sum(r.action == routes._CLAIM for r in self.rows)
+        return next((1 for r in self.rows if r.action == routes._STOP), None)
+
+    def add(self, row):
+        self.rows.append(row)
+
+
+def test_lock_and_defaults():
+    root = Path(__file__).parents[1]
+    lock = json.loads((root / "model-access.lock").read_text())["owner_tasks"]
+    assert lock["version"] in (root / lock["policy"]).read_text()
+    assert lock["model"] == core.MODEL and lock["endpoint"] == core.ENDPOINT
+    assert lock["timeout_seconds"] == core.TIMEOUT and lock["automatic_retry_count"] == 0
+    assert lock["max_input_bytes"] == core.MAX_BYTES
+    assert lock["max_output_tokens"] == core.MAX_OUTPUT
+    assert lock["max_response_bytes"] == core.MAX_RESPONSE
+    assert lock["max_microusd"] == core.RESERVE and lock["paid_microusd"] == 0
+    assert lock["feature_default"] is False and lock["store"] is False and not lock["tools"]
+    assert not routes.configured(settings(GATE_OWNER_TASK_GRANT=""))
+    assert not routes.configured(settings(OPENAI_API_BASE_URL="https://example.invalid"))
+    assert not routes.configured(settings(GATE_WORKSPACE_ID="other"))
+    assert not core.valid_task("я" * 12001)
+    assert not core.valid_task(" ")
+    assert core.command({"message": {"text": "/apiary"}}) is None
+    assert core.command({"business_message": MSG}) is None
+    assert core.command({"edited_message": MSG}) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"total_cents": 7001},
+        {"checked_at": NOW + 1},
+        {"mode": "paid"},
+        {"expires_at": NOW + 60},
+        {"auto_reload": True},
+        {"bonus_cents": 0},
+        {"checked_at": NOW - 3600},
+        {"organization": "bad\nheader"},
+        {"bonus_cents": True},
+        {"bonus_cents": 500, "total_cents": 500},
+    ],
+)
+def test_bad_billing_never_admitted(change):
+    assert core.read_grant(json.dumps(G | change), NOW) is None
+
+
+def test_private_route_only():
+    for mutation in [
+        {"from": {"id": 14, "is_bot": False}},
+        {"chat": {"id": 13, "type": "group"}},
+        {"forward_origin": {}},
+        {"via_bot": {}},
+        {"reply_to_message": {}},
+        {"business_connection_id": "other"},
+        {"from": {"id": 13, "is_bot": True}},
+    ]:
+        assert not core.private_owner(MSG | mutation, 13)
+    assert not core.private_owner(MSG, 15)
+
+
+def test_channels_and_replay():
+    db, telegram, seen = Ledger(), AsyncMock(), []
+
+    async def reply(req):
+        assert str(req.url) == core.ENDPOINT and req.method == "POST"
+        assert req.headers["OpenAI-Organization"] == G["organization"]
+        payload = json.loads(req.content)
+        seen.append(payload["input"])
+        assert payload == {
+            "model": core.MODEL,
+            "input": seen[-1],
+            "tools": [],
+            "background": False,
+            "store": False,
+            "max_output_tokens": 4096,
+            "service_tier": "default",
+        }
+        return httpx.Response(200, json=answer(seen[-1].split()[-1]))
+
+    async def run():
+        opts = settings()
+        args = {"event": str(uuid.uuid4()), "task": core.SMOKE["work"]}
+        for principal in (
+            replace(OWNER, subject="other"),
+            replace(OWNER, auth_method="bearer"),
+            replace(OWNER, scopes=frozenset()),
+        ):
+            assert (await routes.work(1, args, principal, opts, db))["result"]["isError"]
+        assert not seen
+        results = await asyncio.gather(*(routes.work(i, args, OWNER, opts, db) for i in range(2)))
+        assert sorted(r["result"]["isError"] for r in results) == [False, True]
+        assert "WORK-42" in str(results)
+        for _ in range(2):
+            assert await routes.telegram_command({"message": MSG}, opts, db, telegram)
+        assert not await routes.telegram_command({"message": {"text": "hello"}}, opts, db, telegram)
+        assert seen == list(core.SMOKE.values())
+        telegram.send_plain_message.assert_awaited_once_with(
+            chat_id="13",
+            text="TELEGRAM-42\n\n≈ $0.000533",
+            reply_to_message_id=88,
+        )
+        assert "WORK-42" not in str([row.metadata_ for row in db.rows])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+    with patch.object(
+        httpx,
+        "AsyncClient",
+        side_effect=lambda **kw: type(client)(transport=httpx.MockTransport(reply), **kw),
+    ):
+        asyncio.run(run())
+
+
+def test_budget_race_and_failed_settlement():
+    async def run():
+        db = Ledger()
+        grant = core.read_grant(
+            json.dumps(G | {"mode": "live", "total_cents": 505, "bonus_cents": 505}), NOW
+        )
+        results = await asyncio.gather(
+            routes._claim(db, grant, "work", "1"),
+            routes._claim(db, grant, "telegram", "1"),
+        )
+        assert results.count(None) == results.count("bonus_reserve_exhausted") == 1
+        assert await routes._claim(db, grant, "work", "1") == "duplicate_event"
+        assert (
+            await routes._claim(db, replace(grant, end=NOW), "work", "2")
+            == "bonus_verification_required"
+        )
+        db = Ledger()
+        with patch.object(
+            core, "generate", return_value={"error": "provider_outcome_unknown"}
+        ) as gen:
+            assert "error" in await routes.execute(db, settings(), "work", "2", core.SMOKE["work"])
+            r = await routes.execute(db, settings(), "telegram", "3", core.SMOKE["telegram"])
+            assert r["error"] == "bonus_recheck_required"
+            assert gen.await_count == 1
+
+    asyncio.run(run())
+
+
+def test_untrusted_response_and_no_retry(caplog):
+    grant = core.read_grant(json.dumps(G), NOW)
+
+    def fail(req):
+        raise httpx.ReadTimeout("sensitive-example")
+
+    obj = answer("ignored")
+    obj["output"][0]["type"] = "function_call"
+    with pytest.raises(ValueError):
+        core.parse_answer(obj)
+    with patch.object(
+        httpx, "AsyncClient", return_value=httpx.AsyncClient(transport=httpx.MockTransport(fail))
+    ) as client:
+        value = asyncio.run(core.generate("sensitive-example", grant, "test"))
+        assert value == {"error": "provider_outcome_unknown"}
+        assert client.call_count == 1
+        assert "sensitive-example" not in caplog.text
