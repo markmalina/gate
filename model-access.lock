@@ -78,6 +78,13 @@
     "max_microusd": 50000,
     "paid_microusd": 0,
     "bonus_only": true,
+    "hourly": {
+      "policy": "gate-owner-hourly-v1",
+      "max_observation_lag": 600,
+      "ttl_seconds": 4200,
+      "minimum_residual_cents": 500,
+      "requires_owner_oauth": true
+    },
     "price_per_million_microusd": {
       "input": 750000,
       "cached": 75000,

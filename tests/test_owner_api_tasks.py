@@ -381,3 +381,108 @@ def test_work_discovery_and_dispatch_through_production_router():
         assert not result["result"]["isError"]
         assert auth.await_args.kwargs["required_scope"] == core.SCOPE
         run.assert_awaited_once_with(db, opts, "work", args["event"], args["task"])
+
+
+OBS_TIME = 1797555600  # 2026-12-17 UTC
+HOURLY = dict(
+    policy=routes.bonus.POLICY, mode="hourly", organization=G["organization"],
+    enabled_at=OBS_TIME - 1000,
+)
+OBS = dict(
+    organization=G["organization"], verified=True, auto_reload=False, linked_subscription=True,
+    grant_date="2026-12-11", expires="2027-01-11", issued_cents=10000, available_grants=1,
+    checked_at=OBS_TIME, bonus_cents=510, total_cents=510,
+)
+
+
+class HourlyLedger(Ledger):
+    async def scalar(self, query):
+        if query.column_descriptions[0]["expr"] is routes.AuditLog:
+            return next((r for r in reversed(self.rows) if r.action == routes.bonus.ACTION), None)
+        return await super().scalar(query)
+
+
+@pytest.mark.parametrize("change", [
+    {"total_cents": 511}, {"checked_at": OBS_TIME + 1}, {"checked_at": OBS_TIME - 601},
+    {"bonus_cents": 500, "total_cents": 500}, {"linked_subscription": False},
+    {"issued_cents": 9000}, {"auto_reload": True}, {"available_grants": True},
+    {"available_grants": 2}, {"organization": "org-other"}, {"verified": False},
+    {"grant_date": "2027-01-11", "expires": "2027-02-11"}, {"expires": "2027-02-11"},
+    {"expires": "2027-01-12"}, {"other": 1}, {"grant_date": None}, {"verified": 1},
+])
+def test_hourly_invalid_snapshot(change):
+    bonus = routes.bonus
+    target = bonus.binding(json.dumps(HOURLY))
+    assert target and bonus.observation(OBS, target, OBS_TIME)
+    assert not bonus.observation(OBS | change, target, OBS_TIME)
+    assert not bonus.binding(json.dumps(G))
+    assert not core.read_grant(json.dumps(HOURLY), OBS_TIME)
+
+
+def test_hourly_expiry_and_catalog():
+    from datetime import UTC, datetime
+
+    from app.api.mcp_routes import mcp_tool_catalog
+
+    bonus = routes.bonus
+    target = bonus.binding(json.dumps(HOURLY))
+    opts = settings(GATE_OWNER_TASK_GRANT=json.dumps(HOURLY), MCP_AUTH_MODE="oauth")
+    assert bonus.NAME in {t["name"] for t in mcp_tool_catalog(opts)}
+    assert bonus.NAME not in {t["name"] for t in mcp_tool_catalog(settings())}
+    snap = bonus.observation(OBS, target, OBS_TIME) | dict(ok=True, epoch=target.epoch)
+    assert bonus.current(snap, target, OBS_TIME + 4139)
+    assert not bonus.current(snap, target, OBS_TIME + 4140)
+    assert not bonus.current(snap, replace(target, epoch=target.epoch + 1), OBS_TIME)
+    limit = int(datetime(2027, 1, 10, tzinfo=UTC).timestamp())
+    assert not bonus.observation(OBS | {"checked_at": limit}, target, limit)
+    feb = int(datetime(2027, 2, 14, tzinfo=UTC).timestamp())
+    assert bonus.observation(
+        OBS | dict(checked_at=feb, grant_date="2027-02-11", expires="2027-03-11"), target, feb
+    )
+
+
+def test_hourly_serialization_stop_and_revocation():
+    db = HourlyLedger()
+    opts = settings(GATE_OWNER_TASK_GRANT=json.dumps(HOURLY))
+    target = routes.bonus.binding(json.dumps(HOURLY))
+
+    async def sync(data, who=OWNER, config=opts):
+        return (await routes.sync(1, data, who, config, db))["result"]
+
+    async def run(clock):
+        assert (await sync(OBS, replace(OWNER, subject="other")))["isError"]
+        assert (await sync(OBS, replace(OWNER, auth_method="bearer")))["isError"]
+        assert (await sync(OBS, config=settings()))["isError"]
+        assert not db.rows
+        denied = await routes.execute(db, opts, "work", "0", "test")
+        assert denied["error"] == "bonus_verification_required"
+        assert "verified" in str(await sync(OBS))
+        assert "unchanged" in str(await sync(OBS))
+        assert len(db.rows) == 1
+        grant = routes.bonus.current(await routes.bonus.latest(db), target, OBS_TIME)
+        assert grant.allowance == 2 * core.RESERVE
+        assert "suspended" in str(await sync({"verified": False}))
+        assert await routes._claim(db, grant, "work", "race", target)
+        clock.return_value += 1
+        raised = OBS | dict(checked_at=clock.return_value, total_cents=550, bonus_cents=550)
+        assert "suspended" in str(await sync(raised))
+        clock.return_value += 1
+        assert "verified" in str(await sync(OBS | dict(checked_at=clock.return_value)))
+        with patch.object(core, "generate", AsyncMock(return_value={"answer": "local"})) as gen:
+            results = await asyncio.gather(*(
+                routes.execute(db, opts, r, str(i), "test")
+                for i, r in enumerate(["work", "telegram", "work"])
+            ))
+            assert gen.await_count == 2
+            assert {"error": "bonus_reserve_exhausted"} in results
+            clock.return_value += 1
+            assert "verified" in str(await sync(OBS | dict(checked_at=clock.return_value)))
+            assert "error" in await routes.execute(db, opts, "work", "renew", "test")
+            assert gen.await_count == 2
+        db.add(routes.AuditLog(actor="gate.owner_api", action=routes._STOP))
+        clock.return_value += 1
+        assert "suspended" in str(await sync(OBS | dict(checked_at=clock.return_value)))
+        assert all("organization" not in (r.metadata_ or {}) for r in db.rows)
+
+    with patch("time.time", return_value=OBS_TIME) as clock:
+        asyncio.run(run(clock))
