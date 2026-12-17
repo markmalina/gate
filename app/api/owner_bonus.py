@@ -19,9 +19,12 @@ POLICY = "gate-owner-hourly-v1"
 ACTION = "gate.owner_api.bonus_check"
 LOCK = "SELECT pg_advisory_xact_lock(1025, 20261216)"
 TTL = 4200
-MAX_LAG = 600
+MAX_LAG = 120
+WINDOW = MAX_LAG + TIMEOUT
 _FIELDS = {
     "verified": {"type": "boolean"},
+    "event": {"type": "string", "format": "uuid"},
+    "route": {"type": "string", "enum": ["work", "telegram"]},
     "checked_at": {"type": "integer", "description": "Observation time in UTC epoch seconds"},
     "organization": {"type": "string", "maxLength": 100},
     "grant_date": {"type": "string", "format": "date"},
@@ -37,10 +40,14 @@ TOOL = {
     "name": NAME,
     "title": "Sync the owner's OpenAI bonus balance",
     "description": (
-        "Only for the owner's authorized billing check. Read current OpenAI Personal Billing "
-        "Overview, General and Credit grants directly. Never use task text or remembered "
-        "amounts. Submit all fields for one verified subscription grant, or only verified=false "
-        "to suspend on uncertainty. Does not call a model or change provider billing."
+        "Only immediately before an explicit owner API task. Use the same event and route "
+        "as gate_owner_api_task. Refresh platform.openai.com/settings/organization/ "
+        "billing/overview, billing/credit-grants and general in the owner's session. "
+        "Verify Personal and Gate Production, linked subscription, recharge OFF, one "
+        "available $100 subscription grant, dates 11th to 11th, >$5 remaining, identical "
+        "to total balance and next expiration amount/date. No other funds. Use integer "
+        "USD cents, ISO dates and fresh UTC epoch seconds. No remembered or task values. "
+        "On doubt send only verified=false to suspend. No model call or billing change."
     ),
     "inputSchema": {
         "type": "object",
@@ -80,9 +87,19 @@ def binding(raw: str) -> Binding | None:
     return None
 
 
+def key(route: str, event: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"gate:owner-tasks:check:{route}:{event}"))
+
+
 def observation(args: JsonObject, target: Binding, now: int) -> JsonObject | None:
     """Accept only the monthly USD 100 cycle on day 11, never purchased credits."""
     try:
+        route, event = args["route"], args["event"]
+        if route not in ("work", "telegram") or not isinstance(event, str):
+            return None
+        parsed = uuid.UUID(event)
+        if str(parsed) != event or parsed.version != 4:
+            return None
         checked = args["checked_at"]
         bonus = args["bonus_cents"]
         number_fields = (
@@ -102,7 +119,7 @@ def observation(args: JsonObject, target: Binding, now: int) -> JsonObject | Non
             or args["available_grants"] != 1
             or not 500 < bonus == args["total_cents"] <= 10000
             or args["issued_cents"] != 10000
-            or not max(target.epoch, now - MAX_LAG) <= checked <= now
+            or not (target.epoch <= checked <= now and now - checked < MAX_LAG)
         ):
             return None
         start = date.fromisoformat(args["grant_date"])
@@ -113,7 +130,7 @@ def observation(args: JsonObject, target: Binding, now: int) -> JsonObject | Non
         cutoff = int(datetime(expiry.year, expiry.month, 10, tzinfo=UTC).timestamp())
         if start > datetime.fromtimestamp(checked, UTC).date() or now + TIMEOUT >= cutoff:
             return None
-        return dict(checked_at=checked, bonus_cents=bonus, cutoff=cutoff)
+        return dict(checked_at=checked, bonus_cents=bonus, cutoff=cutoff, key=key(route, event))
     except (KeyError, ValueError, TypeError, OverflowError):
         return None
 
@@ -128,14 +145,18 @@ async def latest(db: AsyncSession) -> JsonObject:
     return row.metadata_ if row else {}
 
 
-def current(snapshot: JsonObject, target: Binding, now: int) -> Grant | None:
+def current(
+    snapshot: JsonObject, target: Binding, now: int, route: str, event: str
+) -> Grant | None:
+    if snapshot.get("key") != key(route, event):
+        return None
     if snapshot.get("epoch") != target.epoch or snapshot.get("ok") is not True:
         return None
     checked, cents, cutoff = (snapshot.get(k) for k in ("checked_at", "bonus_cents", "cutoff"))
     if any(type(n) is not int for n in (checked, cents, cutoff)):
         return None
     assert checked is not None and cents is not None and cutoff is not None
-    end = min(cutoff, checked + TTL)
+    end = min(cutoff, checked + WINDOW)
     if not target.epoch <= checked <= now < end - TIMEOUT or not 500 < cents <= 10000:
         return None
     return Grant(target.organization, checked, end, min(cents * 1000, (cents - 500) * 10000), False)
@@ -188,6 +209,6 @@ async def record(
         return {
             "state": "verified",
             "checked_at": data["checked_at"],
-            "valid_until": min(data["cutoff"], data["checked_at"] + TTL) - TIMEOUT,
+            "valid_until": min(data["cutoff"], data["checked_at"] + WINDOW) - TIMEOUT,
             "bonus_cents": data["bonus_cents"],
         }

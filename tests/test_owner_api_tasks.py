@@ -7,6 +7,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -244,7 +245,7 @@ def test_budget_race_and_failed_settlement():
     async def run():
         db = Ledger()
         grant = core.read_grant(
-            json.dumps(G | {"mode": "live", "total_cents": 505, "bonus_cents": 505}), NOW
+            json.dumps(G | {"mode": "smoke", "total_cents": 505, "bonus_cents": 505}), NOW
         )
         results = await asyncio.gather(
             routes._claim(db, grant, "work", "1"),
@@ -389,6 +390,7 @@ HOURLY = dict(
     enabled_at=OBS_TIME - 1000,
 )
 OBS = dict(
+    route="work", event=str(uuid.uuid4()),
     organization=G["organization"], verified=True, auto_reload=False, linked_subscription=True,
     grant_date="2026-12-11", expires="2027-01-11", issued_cents=10000, available_grants=1,
     checked_at=OBS_TIME, bonus_cents=510, total_cents=510,
@@ -403,7 +405,8 @@ class HourlyLedger(Ledger):
 
 
 @pytest.mark.parametrize("change", [
-    {"total_cents": 511}, {"checked_at": OBS_TIME + 1}, {"checked_at": OBS_TIME - 601},
+    {"route": "other"}, {"event": "invalid"}, {"event": None},
+    {"checked_at": OBS_TIME - 121}, {"total_cents": 511}, {"checked_at": OBS_TIME + 1},
     {"bonus_cents": 500, "total_cents": 500}, {"linked_subscription": False},
     {"issued_cents": 9000}, {"auto_reload": True}, {"available_grants": True},
     {"available_grants": 2}, {"organization": "org-other"}, {"verified": False},
@@ -430,9 +433,15 @@ def test_hourly_expiry_and_catalog():
     assert bonus.NAME in {t["name"] for t in mcp_tool_catalog(opts)}
     assert bonus.NAME not in {t["name"] for t in mcp_tool_catalog(settings())}
     snap = bonus.observation(OBS, target, OBS_TIME) | dict(ok=True, epoch=target.epoch)
-    assert bonus.current(snap, target, OBS_TIME + 4139)
-    assert not bonus.current(snap, target, OBS_TIME + 4140)
-    assert not bonus.current(snap, replace(target, epoch=target.epoch + 1), OBS_TIME)
+    assert bonus.current(snap, target, OBS_TIME + 119, "work", OBS["event"])
+    assert not bonus.current(snap, target, OBS_TIME + 120, "work", OBS["event"])
+    assert not bonus.current(
+        snap, replace(target, epoch=target.epoch + 1), OBS_TIME, "work", OBS["event"]
+    )
+    assert not bonus.current(snap, target, OBS_TIME, "telegram", OBS["event"])
+    assert not bonus.current(snap, target, OBS_TIME, "work", str(uuid.uuid4()))
+    assert not bonus.current(snap | {"key": None}, target, OBS_TIME, "work", OBS["event"])
+    assert not core.read_grant(json.dumps(G | {"mode": "live"}), OBS_TIME)
     limit = int(datetime(2027, 1, 10, tzinfo=UTC).timestamp())
     assert not bonus.observation(OBS | {"checked_at": limit}, target, limit)
     feb = int(datetime(2027, 2, 14, tzinfo=UTC).timestamp())
@@ -459,25 +468,37 @@ def test_hourly_serialization_stop_and_revocation():
         assert "verified" in str(await sync(OBS))
         assert "unchanged" in str(await sync(OBS))
         assert len(db.rows) == 1
-        grant = routes.bonus.current(await routes.bonus.latest(db), target, OBS_TIME)
+        grant = routes.bonus.current(
+            await routes.bonus.latest(db), target, OBS_TIME, "work", OBS["event"]
+        )
         assert grant.allowance == 2 * core.RESERVE
         assert "suspended" in str(await sync({"verified": False}))
-        assert await routes._claim(db, grant, "work", "race", target)
+        assert await routes._claim(db, grant, "work", OBS["event"], target)
         clock.return_value += 1
         raised = OBS | dict(checked_at=clock.return_value, total_cents=550, bonus_cents=550)
         assert "suspended" in str(await sync(raised))
         clock.return_value += 1
         assert "verified" in str(await sync(OBS | dict(checked_at=clock.return_value)))
         with patch.object(core, "generate", AsyncMock(return_value={"answer": "local"})) as gen:
-            results = await asyncio.gather(*(
-                routes.execute(db, opts, r, str(i), "test")
-                for i, r in enumerate(["work", "telegram", "work"])
-            ))
-            assert gen.await_count == 2
-            assert {"error": "bonus_reserve_exhausted"} in results
+            async def submit(event):
+                return await routes.execute(db, opts, "work", event, "test")
+
+            results = await asyncio.gather(submit(OBS["event"]), submit(OBS["event"]))
+            assert gen.await_count == 1
+            assert {"error": "duplicate_event"} in results
+            new = str(uuid.uuid4())
+            assert (await submit(new))["error"] == "bonus_verification_required"
             clock.return_value += 1
-            assert "verified" in str(await sync(OBS | dict(checked_at=clock.return_value)))
-            assert "error" in await routes.execute(db, opts, "work", "renew", "test")
+            assert "verified" in str(await sync(
+                OBS | dict(checked_at=clock.return_value, event=new)
+            ))
+            assert "answer" in await submit(new)
+            clock.return_value += 1
+            last = str(uuid.uuid4())
+            assert "verified" in str(await sync(
+                OBS | dict(checked_at=clock.return_value, event=last)
+            ))
+            assert (await submit(last))["error"] == "bonus_reserve_exhausted"
             assert gen.await_count == 2
         db.add(routes.AuditLog(actor="gate.owner_api", action=routes._STOP))
         clock.return_value += 1
@@ -486,3 +507,154 @@ def test_hourly_serialization_stop_and_revocation():
 
     with patch("time.time", return_value=OBS_TIME) as clock:
         asyncio.run(run(clock))
+
+
+def test_ticket_does_not_spend_or_disclose_text_and_requires_matching_check():
+    opts = settings(GATE_OWNER_TASK_GRANT=json.dumps(HOURLY))
+    event = uuid.uuid4()
+    update = {"update_id": 45, "message": MSG}
+    receipt = routes.TelegramReceipt(
+        id=event, bot_key="telegram_business", update_id=45, payload=update,
+        received_at=datetime.fromtimestamp(OBS_TIME, UTC),
+    )
+
+    class Tickets(HourlyLedger):
+        async def scalar(self, query):
+            if query.column_descriptions[0]["expr"] is routes.TelegramReceipt:
+                return receipt
+            return await super().scalar(query)
+
+        async def get(self, model, key):
+            if model is routes.TelegramReceipt and key == event:
+                return receipt
+            return await super().get(model, key)
+
+    async def run(clock, gen):
+        db = Tickets()
+        bot = AsyncMock()
+        args = dict(event=str(event), telegram=True)
+
+        async def resume(**extra):
+            return (await routes.work(1, args | extra, OWNER, opts, db, bot))["result"]
+
+        for _ in range(2):
+            assert await routes.telegram_command(update, opts, db, bot)
+        assert bot.send_plain_message.await_count == 1
+        prompt = bot.send_plain_message.await_args.kwargs["text"]
+        assert str(event) in prompt and core.SMOKE["telegram"] not in prompt
+        assert (await resume())["isError"]
+        assert (await resume(task="substitute"))["isError"]
+        assert not gen.await_count
+        check = OBS | dict(route="telegram", event=str(event))
+        assert "verified" in str(await routes.sync(2, check, OWNER, opts, db))
+        assert (await resume(event=str(uuid.uuid4())))["isError"]
+        assert (await routes.work(1, args, replace(OWNER, subject="other"), opts, db, bot))[
+            "result"
+        ]["isError"]
+        assert not gen.await_count
+        reply = await resume()
+        assert not reply["isError"] and "private_result" not in str(reply)
+        assert gen.await_args.args[0] == core.SMOKE["telegram"]
+        assert bot.send_plain_message.await_count == 2
+        assert "private_result" in bot.send_plain_message.await_args.kwargs["text"]
+        assert (await resume())["isError"]
+        assert gen.await_count == 1
+        assert bot.send_plain_message.await_count == 2
+        clock.return_value += 901
+        assert "verified" in str(await routes.sync(
+            3, check | dict(checked_at=clock.return_value), OWNER, opts, db
+        ))
+        assert "ticket_unavailable" in str(await resume())
+        assert gen.await_count == 1
+        assert all(str(event) not in str(r.metadata_) for r in db.rows)
+
+    with (
+        patch("time.time", return_value=OBS_TIME) as clock,
+        patch.object(
+            core, "generate", return_value=core.parse_answer(answer("private_result"))
+        ) as gen,
+    ):
+        asyncio.run(run(clock, gen))
+
+
+def test_per_task_postgres_races():
+    from app.core.config import get_settings
+    from app.models.domain import Base
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    url = get_settings().database_url
+    if not url:
+        pytest.skip("DATABASE_URL needed for the PostgreSQL owner race")
+
+    async def exercise(factory):
+        opts = settings(GATE_OWNER_TASK_GRANT=json.dumps(HOURLY))
+        update = dict(message=MSG, update_id=45)
+        async with factory.begin() as s:
+            row = routes.TelegramReceipt(
+                bot_key="telegram_business", update_id=45, payload=update,
+                received_at=datetime.fromtimestamp(OBS_TIME, UTC),
+            )
+            s.add(row)
+
+        async def issue():
+            async with factory() as s:
+                return await routes._ticket(s, update)
+
+        async def check(data):
+            async with factory() as s:
+                result = await routes.sync(1, data, OWNER, opts, s)
+                assert result["result"]["structuredContent"]["state"] == "verified"
+
+        async def work():
+            async with factory() as s:
+                return await routes.execute(s, opts, "work", OBS["event"], "test")
+
+        bot = AsyncMock()
+
+        async def resume():
+            async with factory() as s:
+                return await routes._resume(row.id, opts, s, bot)
+
+        clock = Mock()
+        clock.time.return_value = OBS_TIME
+        with (
+            patch.object(routes, "time", clock),
+            patch.object(routes.bonus, "time", clock),
+            patch.object(routes, "_recipient", return_value=13),
+            patch.object(core, "generate", return_value=core.parse_answer(answer("local"))) as gen,
+        ):
+            assert (await asyncio.gather(*(issue() for _ in range(10)))).count(row.id) == 1
+            await check(OBS)
+            results = await asyncio.gather(*(work() for _ in range(20)))
+            assert sum(r.get("error") == "duplicate_event" for r in results) == 19
+            assert gen.await_count == 1
+            assert (await resume())["error"] == "bonus_verification_required"
+            clock.time.return_value += 1
+            await check(OBS | dict(
+                route="telegram", event=str(row.id), checked_at=clock.time.return_value
+            ))
+            replies = await asyncio.gather(*(resume() for _ in range(10)))
+            assert sum(r.get("delivered", False) for r in replies) == 1
+            assert gen.await_count == 2 and bot.send_plain_message.await_count == 1
+
+    async def run():
+        schema = "owner_check_" + uuid.uuid4().hex
+        admin = create_async_engine(url)
+        async with admin.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        engine = create_async_engine(
+            url, connect_args={"server_settings": {"search_path": schema}},
+            pool_size=4, max_overflow=0,
+        )
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            await exercise(async_sessionmaker(engine, expire_on_commit=False))
+        finally:
+            await engine.dispose()
+            async with admin.begin() as connection:
+                await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            await admin.dispose()
+
+    asyncio.run(run())

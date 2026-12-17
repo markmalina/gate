@@ -78,10 +78,13 @@
     "max_microusd": 50000,
     "paid_microusd": 0,
     "bonus_only": true,
-    "hourly": {
+    "on_demand": {
+      "event_bound": true,
+      "single_use": true,
+      "ticket_seconds": 900,
       "policy": "gate-owner-hourly-v1",
-      "max_observation_lag": 600,
-      "ttl_seconds": 4200,
+      "max_observation_lag": 120,
+      "rolling_reservation_seconds": 4200,
       "minimum_residual_cents": 500,
       "requires_owner_oauth": true
     },
