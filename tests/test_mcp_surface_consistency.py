@@ -219,10 +219,11 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
     ]
     assert len(expected_legacy_core) == 18
     assert mcp_routes.MCP_LEGACY_STATUS_TOOL_NAMES == expected_legacy_core
-    # The two opt-in tools are callable by name but absent from the default catalog.
+    # The three opt-in tools are callable by name but absent from the default catalog.
     assert mcp_routes.MCP_TOOL_SCOPES == expected_scopes | {
         "gate_watch_voice_submit": "gate:agents:manage",
         "gate_owner_api_task": "gate:agents:manage",
+        "gate_owner_bonus_sync": "gate:agents:manage",
     }
     assert set(MCP_TOOL_OUTPUT_SCHEMAS) == set(expected_names)
 
@@ -241,7 +242,7 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
 
     endpoint_tree = ast.parse(textwrap.dedent(inspect.getsource(mcp_routes.mcp_endpoint)))
     assert _handled_tool_names(endpoint_tree) == set(expected_names) | {
-        "gate_watch_voice_submit", "gate_owner_api_task",
+        "gate_watch_voice_submit", "gate_owner_api_task", "gate_owner_bonus_sync",
     }
     assert _status_uses_legacy_core_tool_names(endpoint_tree)
 
@@ -496,10 +497,10 @@ def _handled_tool_names(endpoint_tree: ast.AST) -> set[str]:
         elif (
             isinstance(comparator, ast.Attribute)
             and isinstance(comparator.value, ast.Name)
-            and comparator.value.id == "owner_tasks"
+            and comparator.value.id in {"owner_tasks", "owner_bonus"}
             and comparator.attr == "NAME"
         ):
-            name = mcp_routes.owner_tasks.NAME
+            name = getattr(mcp_routes, comparator.value.id).NAME
         else:
             continue
         assert any(

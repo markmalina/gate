@@ -23,7 +23,7 @@ USD per million tokens 0.75 input, 0.075 cached, 4.50 output. Reserve 50000
 microUSD before dispatch even on timeout. Never retry an unknown result.
 Paid ceiling zero. Disabled by default. No fallback to paid or unrelated accounts.
 
-## Operational admission
+## Static v2 admission
 
 Only a trusted operator may install GATE_OWNER_TASK_GRANT in the Gate backend.
 It is a short-lived attestation, never a request parameter. Recheck Personal
@@ -51,3 +51,33 @@ Remove the setting to disable. Release and rollback use Gate #751 only.
 [Retention](https://developers.openai.com/api/docs/guides/your-data) ·
 [Credits](https://help.openai.com/en/articles/20001626) ·
 [Prepaid delays](https://help.openai.com/en/articles/8264644)
+
+## Optional hourly admission
+
+The owner requested automatic reconciliation on 2026-12-17 in #1025.
+The separate gate-owner-hourly-v1 binding replaces the static grant. Its
+only fields are policy, mode (hourly), organization and enabled_at (UTC
+epoch seconds for this installation). This setting alone permits no spend.
+Remove it to disable. Never promote v2 smoke evidence to live evidence.
+
+Only the existing personal OAuth owner can submit gate_owner_bonus_sync.
+Use the freshly loaded official Personal Billing overview, General and Credit
+grants in the owner's session. Verify the project and subscription link, one
+available USD 100 monthly subscription grant from the 11th to the next 11th,
+exact agreement with the total remaining balance, no other funding in the
+balance and auto-recharge disabled. No private endpoints, stored browser
+cookies in Gate, admin key, payment changes or automatic model calls.
+The check trusts the owner's observation. It is not a signed provider receipt.
+Reject stale, future, mismatched and increasing same-cycle balances. Submit
+verified=false on uncertainty. Do not copy previous values forward.
+
+The maximum observation lag is ten minutes. The receipt expires after 70
+minutes or at 00:00 UTC on the 10th of the expiry month, whichever comes
+first. Stop admission 60 seconds before that deadline. Both routes recheck
+under the same database lock and count the full rolling 70 minutes of
+reservations. The shared ceiling is 10% of observed bonus, always leaving
+at least USD 5. A provider error stops the installation even after a new
+observation until an operator investigates. Billing outages, a lost session
+or a delayed scheduler cannot extend a receipt. A local reserve cannot
+prevent concurrent use by other projects or provider-side billing delays.
+Do not enable on an account that can overrun the reserve between checks.
