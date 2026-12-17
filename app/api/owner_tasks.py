@@ -14,12 +14,14 @@ from app.api import owner_bonus as bonus
 from app.api.mcp_results import JsonObject, tool_error_result, tool_result
 from app.core.config import Settings
 from app.core.mcp_security import Principal
+from app.core.telegram_connectors import TelegramConnectorKey
 from app.models.domain import (
     TELEGRAM_MARK_RU_ACCOUNT_ID,
     UNCLASSIFIED_PROJECT_ID,
     Account,
     AuditLog,
     TelegramBusinessConnection,
+    TelegramReceipt,
 )
 from app.services.telegram import TelegramClient
 
@@ -50,7 +52,9 @@ async def _claim(
         now = int(time.time())
         if not grant.checked_at <= now < grant.end - tasks.TIMEOUT:
             return "bonus_verification_required"
-        if target and bonus.current(await bonus.latest(session), target, now) != grant:
+        if target and bonus.current(
+            await bonus.latest(session), target, now, route, event
+        ) != grant:
             return "bonus_verification_required"
         identity = f"gate:owner-tasks:v1:{route}:{event}"
         uid = uuid.uuid5(uuid.NAMESPACE_URL, identity)
@@ -109,7 +113,9 @@ async def execute(
     if target:
         try:
             async with session.begin():
-                grant = bonus.current(await bonus.latest(session), target, int(time.time()))
+                grant = bonus.current(
+                    await bonus.latest(session), target, int(time.time()), route, event
+                )
         except Exception:
             return {"error": "bonus_verification_required"}
     else:
@@ -186,20 +192,29 @@ async def work(
     principal: Principal,
     settings: Settings,
     session: AsyncSession,
+    telegram: TelegramClient | None = None,
 ) -> JsonObject:
     if not _owner(principal, settings):
         return tool_error_result(request_id=request_id, code="owner_required", message="Denied")
     try:
-        if set(args) != {"task", "event"} or not isinstance(args["event"], str):
+        resume = set(args) == {"telegram", "event"} and args["telegram"] is True
+        if not resume and (set(args) != {"task", "event"} or not tasks.valid_task(args["task"])):
+            raise ValueError
+        if not isinstance(args["event"], str):
             raise ValueError
         event = uuid.UUID(args["event"])
-        if str(event) != args["event"] or event.version != 4 or not tasks.valid_task(args["task"]):
+        if str(event) != args["event"] or event.version != 4:
             raise ValueError
     except ValueError:
         return tool_error_result(request_id=request_id, code="bad_task", message="Invalid task")
     # Release the read-only workspace resolution transaction before the durable claim.
     await session.rollback()
-    result = await execute(session, settings, "work", str(event), args["task"])
+    if resume:
+        result = await _resume(event, settings, session, telegram)
+        if "error" not in result:
+            return tool_result(result, "Ответ отправлен в исходный диалог Telegram.", request_id)
+    else:
+        result = await execute(session, settings, "work", str(event), args["task"])
     if "error" in result:
         return tool_error_result(
             request_id=request_id,
@@ -209,20 +224,15 @@ async def work(
     return tool_result(result, tasks.display(result), request_id)
 
 
-async def telegram_command(
-    update: JsonObject,
-    settings: Settings,
-    session: AsyncSession,
-    telegram: TelegramClient,
-) -> bool:
-    task = tasks.command(update)
-    if task is None:
-        return False
-    if not configured(settings) or not settings.gate_send_enabled:
-        return True
-    msg = update["message"]
-    if settings.telegram_bot_username.lstrip("@").lower() != "gate_m_bot":
-        return True
+def _bot(settings: Settings) -> bool:
+    return (
+        configured(settings)
+        and settings.gate_send_enabled
+        and settings.telegram_bot_username.lstrip("@").lower() == "gate_m_bot"
+    )
+
+
+async def _recipient(session: AsyncSession, msg: JsonObject) -> int | None:
     conn = TelegramBusinessConnection
     async with session.begin():
         rows = (
@@ -241,7 +251,7 @@ async def telegram_command(
             )
         ).all()
     if len(rows) != 1:
-        return True
+        return None
     owner, chat, account = rows[0]
     if (
         owner is None
@@ -249,19 +259,119 @@ async def telegram_command(
         or chat != owner
         or account not in (None, owner)
     ):
-        return True
-    result = await execute(session, settings, "telegram", str(msg["message_id"]), task)
-    if result.get("error") in {"duplicate_event", "claim_unavailable"}:
-        return True
-    body = tasks.display(result)
+        return None
+    return int(owner)
+
+
+def _ticket_id(event: uuid.UUID) -> uuid.UUID:
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"gate:owner-tasks:ticket:{event}")
+
+
+def _fresh(row: TelegramReceipt, now: float) -> bool:
+    return (
+        row.bot_key == TelegramConnectorKey.BUSINESS.value
+        and 0 <= now - row.received_at.timestamp() < 900
+    )
+
+
+async def _ticket(session: AsyncSession, update: JsonObject) -> uuid.UUID | None:
+    # Only the existing immutable business receipt holds the original text.
+    if type(update.get("update_id")) is not int:
+        return None
+    async with session.begin():
+        await session.execute(text(_LOCK))
+        row = await session.scalar(
+            select(TelegramReceipt).where(
+                TelegramReceipt.bot_key == TelegramConnectorKey.BUSINESS.value,
+                TelegramReceipt.update_id == update["update_id"],
+            )
+        )
+        if row is None or not _fresh(row, time.time()) or row.payload != update:
+            return None
+        marker = _ticket_id(row.id)
+        if await session.get(AuditLog, marker) is not None:
+            return None
+        session.add(AuditLog(id=marker, actor="gate.owner_api", action="gate.owner_api.ticket"))
+        return row.id
+
+
+async def _reply(
+    telegram: TelegramClient, owner: int, msg: JsonObject, body: str
+) -> bool:
     try:
         for i in range(0, len(body), 4000):
             await telegram.send_plain_message(
-                chat_id=str(owner),
-                text=body[i : i + 4000],
-                reply_to_message_id=msg["message_id"],
+                chat_id=str(owner), text=body[i : i + 4000], reply_to_message_id=msg["message_id"]
             )
     except Exception:
-        # A delivery with unknown outcome must never replay the paid request or the send.
+        return False
+    return True
+
+
+async def _resume(
+    event: uuid.UUID,
+    settings: Settings,
+    session: AsyncSession,
+    telegram: TelegramClient | None,
+) -> JsonObject:
+    denied = {"error": "ticket_unavailable"}
+    if not telegram or not _bot(settings):
+        return denied
+    target = bonus.binding(settings.gate_owner_task_grant.get_secret_value())
+    if not target:
+        return denied
+    async with session.begin():
+        if not bonus.current(
+            await bonus.latest(session), target, int(time.time()), "telegram", str(event)
+        ):
+            return {"error": "bonus_verification_required"}
+        if await session.get(AuditLog, _ticket_id(event)) is None:
+            return denied
+        row = await session.get(TelegramReceipt, event)
+        if row is None or not _fresh(row, time.time()):
+            return denied
+        update = row.payload
+    task = tasks.command(update)
+    if task is None or not tasks.valid_task(task):
+        return denied
+    msg = update["message"]
+    owner = await _recipient(session, msg)
+    if owner is None:
+        return denied
+    result = await execute(session, settings, "telegram", str(event), task)
+    if "error" in result:
+        return result
+    if not await _reply(telegram, owner, msg, tasks.display(result)):
+        return {"error": "delivery_unknown"}
+    return {k: v for k, v in result.items() if k != "answer"} | {"delivered": True}
+
+
+async def telegram_command(
+    update: JsonObject,
+    settings: Settings,
+    session: AsyncSession,
+    telegram: TelegramClient,
+) -> bool:
+    task = tasks.command(update)
+    if task is None:
+        return False
+    if not _bot(settings) or not tasks.valid_task(task):
         return True
+    msg = update["message"]
+    owner = await _recipient(session, msg)
+    if owner is None:
+        return True
+    if bonus.binding(settings.gate_owner_task_grant.get_secret_value()):
+        ticket = await _ticket(session, update)
+        if ticket:
+            await _reply(
+                telegram, owner, msg,
+                "Запрос ещё не отправлен в API. В течение 15 минут передайте в Work:\n\n"
+                f"Gate M, проверь бонусы и выполни мою задачу Telegram {ticket} "
+                "только за бонусы. Ответь в исходном диалоге.",
+            )
+        return True
+    result = await execute(session, settings, "telegram", str(msg["message_id"]), task)
+    if result.get("error") not in {"duplicate_event", "claim_unavailable"}:
+        await _reply(telegram, owner, msg, tasks.display(result))
     return True

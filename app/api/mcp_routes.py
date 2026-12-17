@@ -401,7 +401,9 @@ async def mcp_endpoint(
         if tool_name == owner_bonus.NAME:
             return await owner_routes.sync(request_id, arguments, principal, settings, session)
         if tool_name == owner_tasks.NAME:
-            return await owner_routes.work(request_id, arguments, principal, settings, session)
+            return await owner_routes.work(
+                request_id, arguments, principal, settings, session, telegram
+            )
         if tool_name == "gate_get_status":
             snapshot, calls_reasons = await build_status_snapshot(
                 session=session,
