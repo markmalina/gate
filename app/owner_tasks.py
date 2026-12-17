@@ -6,10 +6,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
+from app.infrastructure.openai_transcription_wif import (
+    API_BASE_URL,
+    MTLS_RESPONSES,
+    transcription_workload_identity,
+)
 
 MODEL = "gpt-5.4-mini-2026-03-17"
-ENDPOINT = "https://api.openai.com/v1/responses"
+ENDPOINT = MTLS_RESPONSES
+POLICY = "gate-owner-tasks-v2"
 MAX_BYTES = 24_000
 MAX_OUTPUT = 4096
 MAX_RESPONSE = 262_144
@@ -17,9 +22,10 @@ TIMEOUT = 60
 RESERVE = 50_000
 SCOPE = "gate:agents:manage"
 NAME = "gate_owner_api_task"
-SMOKE = {"work": "Return only WORK-42", "telegram": "Return only TELEGRAM-42"}
+SMOKE = {"work": "Return only WORK-43", "telegram": "Return only TELEGRAM-43"}
 TOOL = {
     "name": NAME,
+    "title": "Run a private Gate API text task",
     "description": (
         "Only for an explicit owner request to use API credits. Send only the supplied "
         "task text to OpenAI. Use a fresh UUID per user event, unchanged on replay. "
@@ -59,7 +65,8 @@ def read_grant(raw: str, now: int) -> Grant | None:
         start, expiry = g["checked_at"], g["expires_at"]
         bonus, total = g["bonus_cents"], g["total_cents"]
         if (
-            g["auto_reload"] is not False
+            g["policy"] != POLICY
+            or g["auto_reload"] is not False
             or not isinstance(org, str)
             or not re.fullmatch(r"org-[A-Za-z0-9_-]{4,96}", org)
             or mode not in ("smoke", "live")
@@ -163,12 +170,11 @@ def display(result: dict[str, Any]) -> str:
     return str(result["answer"]) + "\n\n≈ $" + format(result["estimated_microusd"] / 1e6, ".6f")
 
 
-async def generate(task: str, grant: Grant, key: str) -> dict[str, Any]:
+async def generate(task: str, grant: Grant) -> dict[str, Any]:
     """Only invoked after the caller has committed an exclusive durable claim."""
-    if not valid_task(task) or not key.strip():
+    if not valid_task(task):
         return {"error": "task_invalid"}
-    headers = {"Authorization": f"Bearer {key}", "OpenAI-Organization": grant.organization}
-    payload = {
+    payload: dict[str, object] = {
         "model": MODEL,
         "input": task,
         "tools": [],
@@ -178,13 +184,17 @@ async def generate(task: str, grant: Grant, key: str) -> dict[str, Any]:
         "service_tier": "default",
     }
     try:
+        identity = transcription_workload_identity(API_BASE_URL)
+        if identity is None:
+            return {"error": "certificate_unavailable"}
         async with (
             asyncio.timeout(TIMEOUT),
-            httpx.AsyncClient(timeout=TIMEOUT, trust_env=False, follow_redirects=False) as client,
-            client.stream("POST", ENDPOINT, json=payload, headers=headers) as response,
+            identity.owner_response(payload, grant.organization, TIMEOUT) as response,
         ):
             if response.status_code != 200:
-                return {"error": "provider_rejected"}
+                return {"error": f"provider_rejected_{response.status_code}"}
+            if response.headers.get("content-encoding", "identity") != "identity":
+                return {"error": "response_invalid"}
             body = bytearray()
             async for chunk in response.aiter_bytes(8192):
                 if len(body) + len(chunk) > MAX_RESPONSE:
