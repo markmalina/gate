@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const repo = 'markmalina/gate';
-const branch = 'release/recovery-main';
 const sha = /^[a-f0-9]{40}$/;
 
 function api(path, body) {
@@ -18,12 +17,14 @@ function check(ok, message) {
   if (!ok) throw new Error(message);
 }
 
-export function promote(target, write = false, request = api) {
+export function promote(target, write = false, request = api, scope = 'main') {
+  check(scope === 'main' || scope === 'ru', 'Choose exactly one recovery service');
+  const branch = 'release/recovery-' + scope;
   check(typeof target === 'string' && sha.test(target), 'Supply the full reviewed main SHA');
   const head = name => request('git/ref/heads/' + name).object.sha;
   const previous = head(branch);
   check(sha.test(previous), 'Invalid release ref');
-  if (previous === target) return { status: 'already-promoted', target };
+  if (previous === target) return { status: 'already-promoted', branch, target };
   check(head('main') === target, 'Stale main');
   const runs = request('actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=' + target);
   check(runs.total_count === 1, 'Expected one push CI');
@@ -39,7 +40,7 @@ export function promote(target, write = false, request = api) {
   const diff = request('compare/' + previous + '...' + target + '?per_page=1');
   check(diff.status === 'ahead' && diff.merge_base_commit.sha === previous,
     'Refusing divergent history');
-  const proof = { previous, target, ci: ci.id };
+  const proof = { branch, previous, target, ci: ci.id };
   if (!write) return { status: 'ready', ...proof };
   check(head(branch) === previous && head('main') === target, 'Head changed during checks');
   // Never retry an ambiguous write. Observe the remote release ref and deployment first.
@@ -48,8 +49,16 @@ export function promote(target, write = false, request = api) {
   return { status: 'promoted', ...proof };
 }
 
+export function run(args, request = api) {
+  const [target, ...flags] = args;
+  const scopes = flags.filter(x => x.startsWith('--scope='));
+  check(flags.every(x => ['--scope=main', '--scope=ru', '--publish'].includes(x)) &&
+    scopes.length <= 1 && new Set(flags).size === flags.length, 'Invalid arguments');
+  // Keep the historical main-only CLI compatible.
+  const scope = scopes.length ? scopes[0].slice('--scope='.length) : 'main';
+  return promote(target, flags.includes('--publish'), request, scope);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [, , target, flag, ...extra] = process.argv;
-  check(extra.length === 0 && (flag === undefined || flag === '--publish'), 'Invalid arguments');
-  console.log(JSON.stringify(promote(target, flag === '--publish')));
+  console.log(JSON.stringify(run(process.argv.slice(2))));
 }
