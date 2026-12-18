@@ -323,6 +323,16 @@ class Drill(TestCase):
             cutoff=stamp,
             deleted_at="2026-12-18T10:52:01+00:00",
         )
+        auto = marker | dict(
+            disposition="gate_expired_14d_v1",
+            cutoff="2026-12-04T10:52:01+00:00",
+        )
+        self.assertTrue(expired_audio(auto, "1", 99, "d" * 64, received))
+        for bad in (dict(cutoff=stamp), dict(cutoff=""), dict(size_bytes=8), dict(row="9")):
+            with self.assertRaises(ValueError):
+                expired_audio(auto | bad, "1", 99, "d" * 64, received)
+        with self.assertRaises(ValueError):
+            expired_audio(auto, "1", 99, "d" * 64, datetime.fromisoformat(auto["cutoff"]))
         self.assertFalse(expired_audio({"file_id": "id:test"}, "1", 99, "d" * 64, received))
         for changes in (
             dict(row="2"),
@@ -366,7 +376,10 @@ class Drill(TestCase):
                             f"UPDATE {table} SET data=NULL, received_at=%s,"
                             " original_receipt=(%s::jsonb || "
                             "jsonb_build_object('sha256',sha256,'size_bytes',size_bytes))",
-                            (received, json.dumps(marker)),
+                            (
+                                received,
+                                json.dumps(auto if table == "phone_call_recordings" else marker),
+                            ),
                         )
                     db.execute("UPDATE phone_call_recordings SET transcript_text=NULL")
                 report = backup(store, "main", dsn, owner.to_public(), root)
