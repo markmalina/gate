@@ -89,10 +89,40 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["stream"])
         self.assertEqual(payload["input"], "hello")
         self.assertEqual(payload["agent"]["tools"], [])
+        self.assertEqual(payload["agent"]["reasoning"], {"effort": "low"})
         self.assertEqual(payload["agent"]["model"], "gpt-6.2-sol")
         self.assertEqual(payload["environment"], {"type": "none"})
         self.assertEqual(payload["spend_control"], {"limit": 5})
         self.assertEqual(payload["expires_after"], {"anchor": "last_active_at", "minutes": 15})
+
+    async def test_bounded_provider_codes(self):
+        for status, content, expected in [
+            (403, {"code": "insufficient_permissions", "message": "Missing scopes: SECRET"},
+             "agent_http_403_insufficient_permissions_missing_scope"),
+            (400, {"code": None, "type": "invalid_request_error",
+                   "param": "agent.reasoning.effort", "message": "SECRET"},
+             "agent_http_400_invalid_request_error_agent_reasoning_effort"),
+            (401, {"code": "SECRET", "param": "input.SECRET", "type": ["SECRET"]},
+             "agent_http_401"),
+            (429, {"code": "insufficient_quota", "message": "SECRET" * 1500}, "agent_http_429"),
+            (502, b"SECRET gateway body", "agent_http_502"),
+        ]:
+            body = (
+                content if isinstance(content, bytes) else json.dumps({"error": content}).encode()
+            )
+            identity = _Identity(_Resp(status, {}, [body[:3], body[3:]]))
+            with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+                self.assertEqual(await generate("hello", self.grant), {"error": expected})
+            self.assertEqual(len(identity.calls), 1)
+
+    async def test_wrong_model_rejected(self):
+        identity = _Identity(_Resp(
+            200, {"content-type": "text/event-stream"},
+            [_sse("created", session={"id": "s1", "agent": {"model": "other"}}),
+             _answer(), _done()],
+        ))
+        with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+            self.assertEqual(await generate("hello", self.grant), {"error": "mismatched_model"})
 
     async def test_fragmentation(self):
         resp = _Resp(

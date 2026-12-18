@@ -8,6 +8,8 @@ import os
 import re
 from typing import Any, Final
 
+import httpx
+
 from app.infrastructure.openai_transcription_wif import (
     API_BASE_URL,
     transcription_workload_identity,
@@ -35,6 +37,67 @@ def installed() -> bool:
 
 def _err(code: str) -> dict[str, str]:
     return {"error": code}
+
+
+_ERROR_TAGS = frozenset({
+    "invalid_request_error", "invalid_value", "unknown_parameter", "unsupported_parameter",
+    "unsupported_value", "missing_required_parameter", "invalid_type", "invalid_model",
+    "model_not_found", "model_not_available", "model_access_denied", "access_denied",
+    "insufficient_permissions", "permission_denied", "authentication_error", "invalid_api_key",
+    "unsupported_country_region_territory", "organization_not_verified", "invalid_organization",
+    "invalid_project", "insufficient_quota", "credit_balance_exhausted",
+    "billing_hard_limit_reached",
+    "rate_limit_exceeded", "server_error", "invalid_beta", "unsupported_model", "not_found",
+})
+_PARAMETERS = frozenset({
+    "agent", "model", "agent.model", "agent.tools", "agent.reasoning", "agent.reasoning.effort",
+    "agent.instructions", "input", "stream", "environment", "environment.type", "spend_control",
+    "spend_control.limit", "expires_after", "expires_after.anchor", "expires_after.minutes",
+})
+
+
+async def _rejection(response: httpx.Response) -> dict[str, str]:
+    """Only finite labels reach the owner and ledger, never upstream free text."""
+    result = f"agent_http_{response.status_code}"
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        return _err(result)
+    try:
+        body = bytearray()
+        async for part in response.aiter_bytes():
+            if len(body) + len(part) > 8192:
+                return _err(result)
+            body.extend(part)
+        payload = json.loads(body)
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict):
+            for field in ("code", "type"):
+                value = error.get(field)
+                if isinstance(value, str) and value in _ERROR_TAGS:
+                    result += "_" + value
+                    break
+            param = error.get("param")
+            if isinstance(param, str) and param in _PARAMETERS:
+                result += "_" + param.replace(".", "_")
+            message = error.get("message")
+            if isinstance(message, str):
+                lower = message.lower()
+                for phrase, label in (
+                    ("missing scopes", "missing_scope"),
+                    ("must be verified", "verification_required"),
+                    ("does not have access to model", "model_denied"),
+                    ("not supported for this model", "model_unsupported"),
+                    ("not authorized", "unauthorized"),
+                    ("workload identity", "workload_identity"),
+                    ("openai-beta", "beta_header"),
+                    ("organization must", "organization_requirement"),
+                    ("not available in your region", "region_unavailable"),
+                ):
+                    if phrase in lower:
+                        result += "_" + label
+                        break
+    except (ValueError, RecursionError, httpx.HTTPError):
+        pass
+    return _err(result)
 
 
 def _safe_id(value: object) -> str | None:
@@ -99,6 +162,7 @@ async def generate(task: str, grant: Grant) -> dict[str, Any]:
         "agent": {
             "model": MODEL,
             "instructions": "Return only concise plain text.",
+            "reasoning": {"effort": "low"},
             "tools": [],
         },
         "environment": {"type": "none"},
@@ -114,7 +178,7 @@ async def generate(task: str, grant: Grant) -> dict[str, Any]:
                 payload, grant.organization, REQUEST_TIMEOUT
             ) as response:
                 if response.status_code // 100 != 2:
-                    return _err("http_error")
+                    return await _rejection(response)
                 if (
                     response.headers.get("content-type", "").split(";", 1)[0].strip()
                     != "text/event-stream"
@@ -159,6 +223,9 @@ async def generate(task: str, grant: Grant) -> dict[str, Any]:
                             session = data.get("session")
                             if not isinstance(session, dict):
                                 return _err("invalid_response")
+                            agent = session.get("agent")
+                            if isinstance(agent, dict) and agent.get("model", MODEL) != MODEL:
+                                return _err("mismatched_model")
                             sid = session.get("id")
                         if sid is not None:
                             if _safe_id(sid) is None:
