@@ -183,6 +183,53 @@ class Drill(TestCase):
                 again["restore_seconds"],
             )
 
+    def test_frozen_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with fresh_cluster(root / "source") as env:
+                dsn = (
+                    f"host=127.0.0.1 port={env['PGPORT']} user=recovery "
+                    f"password={env['PGPASSWORD']} dbname=recovered sslmode=disable"
+                )
+                with inspect_target(env) as db:
+                    seed(db, "main")
+                    db.execute("CREATE SCHEMA aqub")
+                    db.execute("CREATE TABLE aqub.outside(id int primary key)")
+                    db.execute("CREATE TABLE public.cross_ref(k int REFERENCES aqub.outside)")
+                with self.assertRaisesRegex(ValueError, "cross-schema"), snapshot("main", dsn):
+                    pass
+                with inspect_target(env) as db:
+                    db.execute("DROP TABLE public.cross_ref")
+                    db.execute("CREATE VIEW public.outside_view AS SELECT id FROM aqub.outside")
+                with self.assertRaisesRegex(ValueError, "cross-schema"), snapshot("main", dsn):
+                    pass
+                with inspect_target(env) as db:
+                    db.execute("DROP VIEW public.outside_view")
+                    db.execute("CREATE SCHEMA unknown")
+                    db.execute("CREATE TABLE unknown.unexpected(id int)")
+                with self.assertRaisesRegex(ValueError, "unsupported table"), snapshot("main", dsn):
+                    pass
+                with inspect_target(env) as db:
+                    db.execute("DROP TABLE unknown.unexpected")
+                    db.execute("DROP SCHEMA unknown")
+                with self.assertRaisesRegex(ValueError, "unsupported table"), snapshot("ru", dsn):
+                    pass
+                with snapshot("main", dsn) as (meta, reader):
+                    self.assertEqual(meta["excluded_schemas"], ["aqub"])
+                    listing = subprocess.run(
+                        ["pg_restore", "--list"],
+                        input=reader.read(),
+                        capture_output=True,
+                        check=True,
+                        env=BASE,
+                    ).stdout
+                    self.assertIn(b"watch_voice_notes", listing)
+                    self.assertNotIn(b"aqub", listing)
+                report = backup(
+                    Memory(), "main", dsn, pyrage.x25519.Identity.generate().to_public(), root
+                )
+                self.assertEqual(report["transcripts"], 3)
+
     def test_roundtrip(self):
         for scope in ("main", "ru"):
             with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
