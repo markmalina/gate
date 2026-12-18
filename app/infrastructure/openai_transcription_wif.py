@@ -55,6 +55,33 @@ class TranscriptionWorkloadIdentity:
             ) as response:
                 yield response
 
+    @asynccontextmanager
+    async def agent_session(
+        self, payload: dict[str, object], organization: str, timeout: float
+    ) -> AsyncIterator[httpx.Response]:
+        """Only for the pinned Agents API adapter. No user-controlled destinations."""
+        async with httpx.AsyncClient(
+            verify=self._context,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=timeout,
+        ) as http:
+            token = await self._authorization(http)
+            async with http.stream(
+                "POST",
+                "https://mtls.api.openai.com/v1/agents/sessions",
+                headers={
+                    "OpenAI-Beta": "agents=v1",
+                    "Accept": "text/event-stream",
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                    "OpenAI-Organization": organization,
+                    "Accept-Encoding": "identity",
+                },
+                json=payload,
+            ) as response:
+                yield response
+
     async def post(
         self,
         *,

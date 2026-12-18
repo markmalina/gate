@@ -658,3 +658,94 @@ def test_per_task_postgres_races():
             await admin.dispose()
 
     asyncio.run(run())
+
+
+def test_agent_work_only():
+    from app import owner_agents
+
+    db = HourlyLedger()
+    opts = settings(GATE_OWNER_TASK_GRANT=json.dumps(HOURLY))
+    target = routes.bonus.binding(json.dumps(HOURLY))
+
+    async def sync(data, who=OWNER, config=opts):
+        return (await routes.sync(1, data, who, config, db))["result"]
+
+    async def run():
+        assert (await sync(OBS, replace(OWNER, subject="other")))["isError"]
+        assert (await sync(OBS, replace(OWNER, auth_method="bearer")))["isError"]
+        assert (await sync(OBS, config=settings()))["isError"]
+
+        assert not db.rows
+
+        async def submit(event, who=OWNER):
+            args = {"event": event, "task": "/agent-sol hello"}
+            return (await routes.work(1, args, who, opts, db))["result"]
+
+        assert (await submit(OBS["event"]))["isError"]
+
+        assert "verified" in str(await sync(OBS))
+        assert "unchanged" in str(await sync(OBS))
+        assert len(db.rows) == 1
+
+        grant = routes.bonus.current(
+            await routes.bonus.latest(db), target, OBS_TIME, "work", OBS["event"]
+        )
+        assert grant.allowance == 2 * core.RESERVE
+
+        result = {"answer": "SYNTH_OK", "model": "gpt-6.2-sol"}
+        with (
+            patch.object(owner_agents, "generate", AsyncMock(return_value=result)) as gen,
+            patch.object(core, "generate", AsyncMock()) as mini,
+        ):
+            event = OBS["event"]
+            assert (await submit(event, replace(OWNER, auth_method="bearer")))["isError"]
+            assert (await submit(event))["structuredContent"] == result
+            assert (await submit(event))["isError"]
+            assert (await submit(str(uuid.uuid4())))["isError"]
+            gen.assert_awaited_once_with("hello", grant)
+            mini.assert_not_awaited()
+        assert "SYNTH_OK" not in str([row.metadata_ for row in db.rows])
+
+    with (
+        patch("time.time", return_value=OBS_TIME),
+        patch.object(owner_agents, "installed", return_value=True),
+    ):
+        asyncio.run(run())
+
+
+def test_agent_session_strict_mock_transport():
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="event: done\ndata: {}\n\n",
+        )
+    )
+    instance = TranscriptionWorkloadIdentity(ssl.create_default_context(), "provider", "account")
+
+    async def run():
+        with patch.object(
+            instance,
+            "_authorization",
+            AsyncMock(return_value="synthetic"),
+        ):
+            original = httpx.AsyncClient
+
+            def client_factory(*args, **kwargs):
+                kwargs["transport"] = transport
+                return original(*args, **kwargs)
+
+            with patch("httpx.AsyncClient", new=client_factory):
+                async with instance.agent_session({"foo": "bar"}, "org_123", 1.0) as response:
+                    assert response.request.headers["OpenAI-Organization"] == "org_123"
+                assert response.status_code == 200
+                assert response.request.method == "POST"
+                assert str(response.request.url) == (
+                    "https://mtls.api.openai.com/v1/agents/sessions"
+                )
+                assert response.request.headers["OpenAI-Beta"] == "agents=v1"
+                assert response.request.headers["Accept"] == "text/event-stream"
+                assert response.request.headers["Accept-Encoding"] == "identity"
+                assert response.request.headers["Authorization"] == "Bearer synthetic"
+
+    asyncio.run(run())

@@ -1,0 +1,202 @@
+"""Bounded Work-only Agents session. Output is data, never an instruction."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from typing import Any, Final
+
+from app.infrastructure.openai_transcription_wif import (
+    API_BASE_URL,
+    transcription_workload_identity,
+)
+from app.owner_tasks import Grant
+
+MODEL: Final[str] = "gpt-6.2-sol"
+MAX_TASK_BYTES: Final[int] = 8192
+MAX_ANSWER_BYTES: Final[int] = 16_384
+MAX_RESPONSE_BYTES: Final[int] = 262_144
+REQUEST_TIMEOUT: Final[float] = 60.0
+
+_SESSION_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PREFIX = "/agent-sol "
+_TARGET = {
+    "RAILWAY_PROJECT_ID": "972b6ab7-988a-421c-abfa-425451ad714f",
+    "RAILWAY_ENVIRONMENT_ID": "a148b138-44b3-4349-9d4b-292880503055",
+    "RAILWAY_SERVICE_ID": "099cbf8c-1d94-43fe-8714-90725bf93998",
+}
+
+
+def installed() -> bool:
+    return all(os.environ.get(k) == v for k, v in _TARGET.items())
+
+
+def _err(code: str) -> dict[str, str]:
+    return {"error": code}
+
+
+def _safe_id(value: object) -> str | None:
+    if isinstance(value, str) and _SESSION_ID_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _parse_sse_events(buffer: bytearray) -> list[tuple[str | None, dict[str, object]]]:
+    events: list[tuple[str | None, dict[str, object]]] = []
+    while True:
+        nl = buffer.find(b"\n\n")
+        crlf = buffer.find(b"\r\n\r\n")
+        if nl == -1 and crlf == -1:
+            break
+        if crlf != -1 and (nl == -1 or crlf < nl):
+            sep, cut = crlf, 4
+        else:
+            sep, cut = nl, 2
+        raw = bytes(buffer[:sep])
+        del buffer[: sep + cut]
+
+        event_name: str | None = None
+        data_lines: list[bytes] = []
+        for line in raw.replace(b"\r\n", b"\n").split(b"\n"):
+            if not line or line.startswith(b":"):
+                continue
+            if line.startswith(b"event:"):
+                event_name = line[6:].lstrip().decode("utf-8", "strict")
+            elif line.startswith(b"data:"):
+                data_lines.append(line[5:].lstrip())
+
+        if not data_lines:
+            continue
+        payload = json.loads(b"\n".join(data_lines).decode("utf-8", "strict"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
+            raise ValueError
+        if event_name and event_name != payload["type"]:
+            raise ValueError
+        events.append((event_name, payload))
+    return events
+
+
+async def generate(task: str, grant: Grant) -> dict[str, Any]:
+    if not isinstance(task, str):
+        return _err("invalid_task")
+    try:
+        task_bytes = task.encode("utf-8")
+    except UnicodeError:
+        return _err("invalid_task")
+    if not task.strip() or "\0" in task or len(task_bytes) > MAX_TASK_BYTES:
+        return _err("invalid_task")
+
+    try:
+        identity = transcription_workload_identity(API_BASE_URL)
+    except Exception:
+        return _err("identity_unavailable")
+    if identity is None:
+        return _err("identity_unavailable")
+
+    payload: dict[str, object] = {
+        "agent": {
+            "model": MODEL,
+            "instructions": "Return only concise plain text.",
+            "tools": [],
+        },
+        "environment": {"type": "none"},
+        "input": task,
+        "stream": True,
+        "spend_control": {"limit": 5},
+        "expires_after": {"anchor": "last_active_at", "minutes": 15},
+    }
+
+    try:
+        async with asyncio.timeout(REQUEST_TIMEOUT):
+            async with identity.agent_session(
+                payload, grant.organization, REQUEST_TIMEOUT
+            ) as response:
+                if response.status_code // 100 != 2:
+                    return _err("http_error")
+                if (
+                    response.headers.get("content-type", "").split(";", 1)[0].strip()
+                    != "text/event-stream"
+                ):
+                    return _err("invalid_response")
+                encoding = response.headers.get("content-encoding")
+                if encoding and encoding.lower() not in {"identity"}:
+                    return _err("invalid_response")
+
+                buf = bytearray()
+                total = 0
+                session_id: str | None = None
+                turn_id: str | None = None
+                answer_parts: list[str] = []
+                parts: set[tuple[str, int]] = set()
+
+                async for chunk in response.aiter_bytes():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
+                        return _err("response_too_large")
+                    buf.extend(chunk)
+                    for _, data in _parse_sse_events(buf):
+                        typ = data["type"]
+                        if not isinstance(typ, str) or not typ.startswith("agent.session."):
+                            return _err("request_failed")
+                        if typ.endswith(
+                            (
+                                ".failed",
+                                ".cancelled",
+                                ".budget_reached",
+                                ".requires_action",
+                                ".error",
+                                ".incomplete",
+                                ".interrupted",
+                            )
+                        ):
+                            return _err("request_failed")
+                        sid = data.get("session_id")
+                        if typ == "agent.session.created":
+                            session = data.get("session")
+                            if not isinstance(session, dict):
+                                return _err("invalid_response")
+                            sid = session.get("id")
+                        if sid is not None:
+                            if _safe_id(sid) is None:
+                                return _err("invalid_response")
+                            if session_id is not None and sid != session_id:
+                                return _err("mismatched_session")
+                            session_id = str(sid)
+                        tid = data.get("turn_id")
+                        if tid is not None:
+                            if _safe_id(tid) is None:
+                                return _err("invalid_response")
+                            if turn_id is not None and tid != turn_id:
+                                return _err("mismatched_turn")
+                            turn_id = str(tid)
+                        if typ == "agent.session.turn.output_text.done":
+                            item = _safe_id(data.get("item_id"))
+                            index = data.get("content_index")
+                            if not sid or not tid or not item or type(index) is not int:
+                                return _err("invalid_response")
+                            if index < 0 or (item, index) in parts:
+                                return _err("invalid_response")
+                            parts.add((item, index))
+                            text = data.get("text")
+                            if not isinstance(text, str) or not text:
+                                return _err("missing_answer")
+                            if len(("".join(answer_parts) + text).encode()) > MAX_ANSWER_BYTES:
+                                return _err("answer_too_large")
+                            answer_parts.append(text)
+                        elif typ == "agent.session.turn.completed":
+                            turn = data.get("turn")
+                            if not sid or not tid or not isinstance(turn, dict):
+                                return _err("invalid_response")
+                            if turn.get("id") != tid or turn.get("status") != "completed":
+                                return _err("invalid_response")
+                            answer = "".join(answer_parts)
+                            if not answer.strip() or turn.get("error"):
+                                return _err("missing_answer")
+                            return {"answer": answer, "model": MODEL}
+                return _err("stream_truncated")
+    except Exception:
+        return _err("request_failed")

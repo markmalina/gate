@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.owner_agents as agents
 import app.owner_tasks as tasks
 from app.api import owner_bonus as bonus
 from app.api.mcp_results import JsonObject, tool_error_result, tool_result
@@ -110,6 +111,13 @@ async def execute(
         return {"error": "task_unavailable"}
     raw = settings.gate_owner_task_grant.get_secret_value()
     target = bonus.binding(raw)
+    use_agent = route == "work" and task.startswith(agents.PREFIX)
+    if use_agent:
+        task = task.removeprefix(agents.PREFIX)
+        if not target or not agents.installed() or not tasks.valid_task(task):
+            return {"error": "agent_unavailable"}
+        if len(task.encode()) > agents.MAX_TASK_BYTES:
+            return {"error": "invalid_task"}
     if target:
         try:
             async with session.begin():
@@ -132,7 +140,10 @@ async def execute(
         return {"error": "claim_unavailable"}
     if int(time.time()) >= grant.end - tasks.TIMEOUT:
         return {"error": "bonus_verification_required"}
-    result = await tasks.generate(task, grant)
+    if use_agent:
+        result = await agents.generate(task, grant)
+    else:
+        result = await tasks.generate(task, grant)
     if grant.smoke and "answer" in result and result["answer"] != tasks.SMOKE[route].split()[-1]:
         result = {"error": "smoke_mismatch"}
     try:
@@ -221,6 +232,8 @@ async def work(
             code=result["error"],
             message=tasks.display(result),
         )
+    if result.get("model") == agents.MODEL:
+        return tool_result(result, str(result["answer"]), request_id)
     return tool_result(result, tasks.display(result), request_id)
 
 

@@ -97,5 +97,36 @@
     "auth": "x509_required",
     "accepted_at": "2026-12-16T20:20:00Z",
     "accepted_by": "owner"
+  },
+  "owner_agents": {
+    "status": "accepted",
+    "version": "gate-owner-agents-v1",
+    "policy": "docs/policies/GATE_OWNER_AGENTS.md",
+    "accepted_at": "2026-12-18T17:34:00Z",
+    "accepted_by": "owner",
+    "feature_default": false,
+    "provider": "openai",
+    "endpoint": "https://mtls.api.openai.com/v1/agents/sessions",
+    "token_endpoint": "https://mtls.auth.openai.com/oauth/token",
+    "model": "gpt-6.2-sol",
+    "beta": "agents=v1",
+    "route": "work",
+    "prefix": "/agent-sol ",
+    "tools": [],
+    "environment": "none",
+    "retention": {
+      "region": "US",
+      "idle_minutes": 15,
+      "zdr": false
+    },
+    "max_input_bytes": 8192,
+    "max_answer_bytes": 16384,
+    "max_response_bytes": 262144,
+    "automatic_retry_count": 0,
+    "timeout_seconds": 60,
+    "max_provider_calls": 1,
+    "spend_control_cents": 5,
+    "spend_control_best_effort": true,
+    "paid_microusd": 0
   }
 }
