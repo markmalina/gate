@@ -1,0 +1,8 @@
+# Explicit Railway config path ONLY for a one-off recovery service.
+# Keeps the app Dockerfile, migrations and scheduled runs out of the drill.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "ops/recovery/Dockerfile"
+
+[deploy]
+restartPolicyType = "NEVER"
