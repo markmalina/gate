@@ -749,3 +749,62 @@ def test_agent_session_strict_mock_transport():
                 assert response.request.headers["Authorization"] == "Bearer synthetic"
 
     asyncio.run(run())
+
+
+def test_sol_rejection_stops_both_routes_until_investigated():
+    from app import owner_agents
+
+    class DatedLedger(HourlyLedger):
+        async def scalar(self, query):
+            params = query.compile().params
+            if routes._STOP in params.values():
+                since = next(v for v in params.values() if isinstance(v, datetime))
+                return next(
+                    (r.id for r in self.rows if r.action == routes._STOP and r.created_at >= since),
+                    None,
+                )
+            return await super().scalar(query)
+
+        def add(self, row):
+            row.id = row.id or uuid.uuid4()
+            row.created_at = datetime.fromtimestamp(int(time.time()), UTC)
+            super().add(row)
+
+    opts = settings(GATE_OWNER_TASK_GRANT=json.dumps(HOURLY))
+    db = DatedLedger()
+
+    async def verify(config, event):
+        data = OBS | dict(checked_at=int(time.time()), event=event)
+        return (await routes.sync(1, data, OWNER, config, db))["result"]["structuredContent"]
+
+    async def run(clock):
+        original = OBS["event"]
+        new = str(uuid.uuid4())
+        assert (await verify(opts, original))["state"] == "verified"
+        result = await routes.work(
+            1, {"event": original, "task": "/agent-sol PRIVATE"}, OWNER, opts, db
+        )
+        assert result["result"]["structuredContent"]["error"] == "agent_http_403"
+        clock.return_value += 1
+        assert (await verify(opts, new))["provider_stop"] is True
+        renewed = settings(GATE_OWNER_TASK_GRANT=json.dumps(HOURLY | {"enabled_at": OBS_TIME + 1}))
+        assert "error" in await routes.execute(db, renewed, "work", new, "PRIVATE")
+        clock.return_value += 1
+        assert (await verify(renewed, original))["state"] == "verified"
+        replay = await routes.execute(db, renewed, "work", original, "/agent-sol PRIVATE")
+        assert replay["error"] == "duplicate_event"
+        clock.return_value += 1
+        assert (await verify(renewed, new))["state"] == "verified"
+        assert "answer" in await routes.execute(db, renewed, "work", new, "PRIVATE")
+        assert sum(r.action == routes._CLAIM for r in db.rows) == 2
+        assert "PRIVATE" not in str([row.metadata_ for row in db.rows])
+
+    with (
+        patch("time.time", return_value=OBS_TIME) as clock,
+        patch.object(owner_agents, "installed", return_value=True),
+        patch.object(owner_agents, "generate", return_value={"error": "agent_http_403"}) as sol,
+        patch.object(core, "generate", return_value={"answer": "PRIVATE"}) as mini,
+    ):
+        asyncio.run(run(clock))
+        sol.assert_awaited_once()
+        mini.assert_awaited_once()

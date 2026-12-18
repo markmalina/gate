@@ -33,8 +33,14 @@ subscription grant, no other balance or auto-reload, at least USD 5 reserve
 and no concurrent risk of depletion. The billing observation is not atomic.
 A timeout can leave a turn running. Never repeat an uncertain request.
 Require matching completed turn and output. Provider errors stop the shared
-owner route for investigation. Release through #751 only. One synthetic Sol
-acceptance, no other live test or message. Stop on drift or error.
+owner route for investigation. Release through #751 only. The original synthetic
+acceptance stopped at a non-2xx response. On 2026-12-18 the owner authorized
+restoring mini and one separate synthetic Sol recovery check under #1040.
+After investigating the stop, renew the installation epoch, retaining the
+same identity, rolling reserves, deduplication and fresh per-event checks.
+Use low reasoning effort. Retain only HTTP status and fixed diagnostic tags
+on rejection. No raw error body, request IDs, automatic retry or fallback.
+Stop on drift or error. No other live check or message.
 
 [Sessions](https://developers.openai.com/api/docs/guides/agents-api/overview)
 · [Create](https://developers.openai.com/api/reference/resources/beta/subresources/agents/subresources/sessions/methods/create)
