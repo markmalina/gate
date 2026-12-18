@@ -59,7 +59,9 @@ Unknown delivery is not retried. Expired tickets require a new explicit task.
 Same advisory lock for Work, Telegram and sync. Reserve the full USD 0.05 per
 attempt for 70 minutes, capped at 10% of observed funds with at least USD 5
 left. This accounting window does not authorize reuse of an observation.
-A provider error stops future claims until investigated. Source is a trusted
+Access rejection (HTTP 401/403) stops the affected project until investigated.
+Tagged billing failures, uncertain outcomes and legacy stops block both
+projects. See [Work Sol](GATE_OWNER_AGENTS.md) for the separate US project. Source is a trusted
 owner billing observation, not a provider-side allocation. Billing may lag,
 and other projects can spend concurrently. Do not admit if these conditions
 can exhaust the reserve. Release and rollback through Gate #751 only.

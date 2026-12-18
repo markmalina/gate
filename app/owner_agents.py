@@ -6,14 +6,12 @@ import asyncio
 import json
 import os
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Final
 
 import httpx
 
-from app.infrastructure.openai_transcription_wif import (
-    API_BASE_URL,
-    transcription_workload_identity,
-)
 from app.owner_tasks import Grant
 
 MODEL: Final[str] = "gpt-6.2-sol"
@@ -31,8 +29,49 @@ _TARGET = {
 }
 
 
+ENDPOINT: Final[str] = "https://us.api.openai.com/v1/agents/sessions"
+PROJECT: Final[str] = "proj_ko2zTu8zFyxcWUjQtQksoxsP"
+
+
+class _AgentIdentity:
+    def __init__(self, key: str) -> None:
+        self._key = key
+
+    @asynccontextmanager
+    async def agent_session(
+        self, payload: dict[str, object], organization: str, timeout: float
+    ) -> AsyncIterator[httpx.Response]:
+        """Only for the pinned Agents API adapter. No user-controlled destinations."""
+        async with httpx.AsyncClient(
+            trust_env=False,
+            follow_redirects=False,
+            timeout=timeout,
+        ) as http:
+            async with http.stream(
+                "POST",
+                ENDPOINT,
+                headers={
+                    "OpenAI-Beta": "agents=v1",
+                    "Accept": "text/event-stream",
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self._key}",
+                    "OpenAI-Project": PROJECT,
+                    "OpenAI-Organization": organization,
+                    "Accept-Encoding": "identity",
+                },
+                json=payload,
+            ) as response:
+                yield response
+
+def _identity() -> _AgentIdentity | None:
+    key = os.environ.get("GATE_AGENTS_API_KEY", "")
+    if not re.fullmatch(r"sk-proj-[A-Za-z0-9_-]{32,512}", key):
+        return None
+    return _AgentIdentity(key)
+
+
 def installed() -> bool:
-    return all(os.environ.get(k) == v for k, v in _TARGET.items())
+    return all(os.environ.get(k) == v for k, v in _TARGET.items()) and _identity() is not None
 
 
 def _err(code: str) -> dict[str, str]:
@@ -152,7 +191,7 @@ async def generate(task: str, grant: Grant) -> dict[str, Any]:
         return _err("invalid_task")
 
     try:
-        identity = transcription_workload_identity(API_BASE_URL)
+        identity = _identity()
     except Exception:
         return _err("identity_unavailable")
     if identity is None:
