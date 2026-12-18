@@ -67,6 +67,32 @@ NO_FINDINGS covers only fetched Git refs under its scanner rules; it cannot clea
 unreachable objects, LFS payloads or runtime data. Publication remains a separate
 owner action after review. See `docs/operations/GATE-PUBLIC-PREP.md`.
 
+### GitHub releases for gate-recovery-main only (#1032)
+
+Railway production service `gate-recovery-main` follows
+[`release/recovery-main`](https://github.com/markmalina/gate/tree/release/recovery-main)
+with root `/ops/recovery`. Keep that source and branch unpinned. For a requested
+code release, Work advances the branch after CI. Do not edit the Railway source,
+change settings, apply staged changes or redeploy manually for a code release.
+The application, RU worker and recovery schedule have separate controls.
+
+1. Check service, environment, source, start mode, pending changes and latest run.
+   Coordinate with [#988](https://github.com/markmalina/gate/issues/988).
+   A push starts the configured command. Do not promote during a backup, with
+   unknown changes, or if the command would export data without a current grant.
+2. Review the delta from the release branch. Use the full current main SHA after
+   merge. Run `node ops/recovery/promote.mjs <SHA>` with authenticated GitHub
+   CLI to check, then append `--publish` to promote. Alternatively, in Work use
+   the GitHub connector to verify the same main SHA, successful push CI and
+   backend job, ancestry and unchanged refs, then update only
+   `release/recovery-main` with expected old SHA and force=false.
+   The promotion is part of the assigned release. No new Railway token is needed.
+3. Confirm the new Railway deployment has that branch and commit, then check
+   the actual job outcome. On timeout, first read back GitHub and Railway.
+   A matching branch alone proves no runtime result. Never replay a batch to
+   get a receipt. On regression stop promotion, revert by reviewed PR and CI,
+   and advance to the fixed commit without rewriting branch history.
+
 ### Production deploy route
 
 The registered Gate-only route is operational. See the
@@ -193,4 +219,3 @@ mutation requires an explicit owner decision or accepted project-to-project
 handoff. If the local pointer conflicts with Center's registry, stop
 cross-repository mutation and reconcile the pointers first.
 <!-- WORK-HIERARCHY:END -->
-
