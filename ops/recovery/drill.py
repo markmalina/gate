@@ -10,6 +10,7 @@ import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import TestCase, main, skipUnless
+from unittest.mock import patch
 
 import pyrage
 from database import AUDIO, BASE, STATE, fresh_cluster, inspect_target, snapshot
@@ -229,6 +230,86 @@ class Drill(TestCase):
                     Memory(), "main", dsn, pyrage.x25519.Identity.generate().to_public(), root
                 )
                 self.assertEqual(report["transcripts"], 3)
+
+    def test_ru_journal_mixed_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Memory()
+            owner = pyrage.x25519.Identity.generate()
+            with fresh_cluster(root / "source") as env:
+                dsn = (
+                    f"host=127.0.0.1 port={env['PGPORT']} user=recovery "
+                    f"password={env['PGPASSWORD']} dbname=recovered sslmode=disable"
+                )
+                with inspect_target(env) as db:
+                    seed(db, "ru")
+                    major = db.info.server_version // 10000
+                    db.execute("""
+                        CREATE TABLE personal_command_grants(
+                            id int primary key, binding int references personal_command_bindings);
+                        INSERT INTO personal_command_grants VALUES(1,1);
+                        CREATE TABLE alembic_version(version_num text primary key);
+                        INSERT INTO alembic_version VALUES ('0128_gate_personal_readback');
+                        CREATE TABLE watch_voice_notes(id int PRIMARY KEY, extra text);
+                        INSERT INTO watch_voice_notes VALUES(1,'excluded');
+                        CREATE TABLE other_items(id int PRIMARY KEY);
+                    """)
+                with self.assertRaisesRegex(ValueError, "session boundary"), snapshot("ru", dsn):
+                    pass
+                target = ("127.0.0.1", "recovered", "recovery", major, env["PGPORT"])
+                with patch("database.RU_SOURCE", target):
+                    with self.assertRaisesRegex(ValueError, "RU source"), snapshot("main", dsn):
+                        pass
+                    report = backup(store, "ru", dsn, owner.to_public(), root)
+                    self.assertEqual((report["tables"], report["rows"]), (4, 4))
+                    pin = {k: report[k] for k in ("key", "manifest", "scope")}
+                    meta = read_small(store, pin["key"] + ".manifest.age", pin["manifest"], owner)
+                    self.assertEqual(meta["ru_journal_migration"], "0128_gate_personal_readback")
+                    self.assertEqual(
+                        set(meta["proof"]["tables"]),
+                        {
+                            "personal_command_bindings",
+                            "personal_command_operations",
+                            "personal_command_attempts",
+                            "personal_command_grants",
+                        },
+                    )
+                    for statement, reason in [
+                        ("UPDATE alembic_version SET version_num='unknown'", "RU migration"),
+                        ("CREATE TABLE personal_ru_event_deliveries(id int)", "journal layout"),
+                        ("CREATE TABLE personal_command_extra(id int)", "journal layout"),
+                        (
+                            "ALTER TABLE other_items ADD FOREIGN KEY (id)"
+                            " REFERENCES personal_command_operations(id)",
+                            "journal dependency",
+                        ),
+                        (
+                            "ALTER TABLE personal_command_grants ADD FOREIGN KEY (id)"
+                            " REFERENCES watch_voice_notes(id)",
+                            "journal dependency",
+                        ),
+                    ]:
+                        with self.subTest(statement=statement), inspect_target(env) as db:
+                            db.execute(statement)
+                            db.commit()
+                            try:
+                                with (
+                                    self.assertRaisesRegex(ValueError, reason),
+                                    snapshot("ru", dsn),
+                                ):
+                                    pass
+                            finally:
+                                if statement.startswith("UPDATE"):
+                                    db.execute(
+                                        "UPDATE alembic_version "
+                                        "SET version_num='0128_gate_personal_readback'"
+                                    )
+                                elif statement.startswith("CREATE"):
+                                    db.execute("DROP TABLE " + statement.split()[2].split("(")[0])
+                                else:
+                                    name = statement.split()[2]
+                                    db.execute(f"ALTER TABLE {name} DROP CONSTRAINT {name}_id_fkey")
+            self.assertEqual(recover(store, pin, owner, root / "owner", root)["rows"], 4)
 
     def test_roundtrip(self):
         for scope in ("main", "ru"):
