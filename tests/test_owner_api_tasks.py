@@ -721,46 +721,52 @@ def test_agent_session_strict_mock_transport():
             text="event: done\ndata: {}\n\n",
         )
     )
-    instance = TranscriptionWorkloadIdentity(ssl.create_default_context(), "provider", "account")
+    from app import owner_agents
+
+    key = "sk-" + "proj-" + "x" * 50
+    with patch.dict("os.environ", GATE_AGENTS_API_KEY=key):
+        instance = owner_agents._identity()
+    assert instance is not None and key not in repr(instance)
 
     async def run():
-        with patch.object(
-            instance,
-            "_authorization",
-            AsyncMock(return_value="synthetic"),
-        ):
-            original = httpx.AsyncClient
+        original = httpx.AsyncClient
 
-            def client_factory(*args, **kwargs):
-                kwargs["transport"] = transport
-                return original(*args, **kwargs)
+        def client_factory(**kwargs):
+            assert kwargs == dict(trust_env=False, follow_redirects=False, timeout=1.0)
+            return original(transport=transport, **kwargs)
 
-            with patch("httpx.AsyncClient", new=client_factory):
-                async with instance.agent_session({"foo": "bar"}, "org_123", 1.0) as response:
-                    assert response.request.headers["OpenAI-Organization"] == "org_123"
-                assert response.status_code == 200
-                assert response.request.method == "POST"
-                assert str(response.request.url) == (
-                    "https://mtls.api.openai.com/v1/agents/sessions"
-                )
+        with patch("httpx.AsyncClient", new=client_factory):
+            async with instance.agent_session({"foo": "bar"}, "org_123", 1.0) as response:
+                assert response.request.headers["OpenAI-Organization"] == "org_123"
+                assert response.request.headers["OpenAI-Project"] == owner_agents.PROJECT
+                assert response.status_code == 200 and response.request.method == "POST"
+                assert str(response.request.url) == "https://us.api.openai.com/v1/agents/sessions"
                 assert response.request.headers["OpenAI-Beta"] == "agents=v1"
                 assert response.request.headers["Accept"] == "text/event-stream"
                 assert response.request.headers["Accept-Encoding"] == "identity"
-                assert response.request.headers["Authorization"] == "Bearer synthetic"
+                assert response.request.headers["Authorization"] == f"Bearer {key}"
 
     asyncio.run(run())
 
 
-def test_sol_rejection_stops_both_routes_until_investigated():
+def test_stop_boundaries():
+    assert routes._settlement("provider_rejected_403", False) == routes._MINI_STOP
+    assert routes._settlement("agent_http_403_insufficient_quota", True) == routes._STOP
+    assert routes._settlement("agent_http_429", True) == routes._STOP
+    assert routes._settlement("provider_outcome_unknown", False) == routes._STOP
+
+
+def test_sol_rejection_stops_sol_but_keeps_mini_with_fresh_grant():
     from app import owner_agents
 
     class DatedLedger(HourlyLedger):
         async def scalar(self, query):
             params = query.compile().params
-            if routes._STOP in params.values():
+            actions = next((v for v in params.values() if isinstance(v, list)), [])
+            if routes._STOP in actions:
                 since = next(v for v in params.values() if isinstance(v, datetime))
                 return next(
-                    (r.id for r in self.rows if r.action == routes._STOP and r.created_at >= since),
+                    (r.id for r in self.rows if r.action in actions and r.created_at >= since),
                     None,
                 )
             return await super().scalar(query)
@@ -786,16 +792,16 @@ def test_sol_rejection_stops_both_routes_until_investigated():
         )
         assert result["result"]["structuredContent"]["error"] == "agent_http_403"
         clock.return_value += 1
-        assert (await verify(opts, new))["provider_stop"] is True
-        renewed = settings(GATE_OWNER_TASK_GRANT=json.dumps(HOURLY | {"enabled_at": OBS_TIME + 1}))
-        assert "error" in await routes.execute(db, renewed, "work", new, "PRIVATE")
+        assert (await verify(opts, new))["state"] == "verified"
+        blocked = await routes.execute(db, opts, "work", new, "/agent-sol PRIVATE")
+        assert blocked["error"] == "bonus_recheck_required"
         clock.return_value += 1
-        assert (await verify(renewed, original))["state"] == "verified"
-        replay = await routes.execute(db, renewed, "work", original, "/agent-sol PRIVATE")
+        assert (await verify(opts, original))["state"] == "verified"
+        replay = await routes.execute(db, opts, "work", original, "/agent-sol PRIVATE")
         assert replay["error"] == "duplicate_event"
         clock.return_value += 1
-        assert (await verify(renewed, new))["state"] == "verified"
-        assert "answer" in await routes.execute(db, renewed, "work", new, "PRIVATE")
+        assert (await verify(opts, new))["state"] == "verified"
+        assert "answer" in await routes.execute(db, opts, "work", new, "PRIVATE")
         assert sum(r.action == routes._CLAIM for r in db.rows) == 2
         assert "PRIVATE" not in str([row.metadata_ for row in db.rows])
 

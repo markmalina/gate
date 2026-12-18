@@ -28,6 +28,22 @@ from app.services.telegram import TelegramClient
 
 _CLAIM = "gate.owner_api.v1.reserve"
 _STOP = "gate.owner_api.v1.stop"
+_SOL_STOP = "gate.owner_api.v1.sol_stop"
+_MINI_STOP = "gate.owner_api.v1.mini_stop"
+
+
+def _settlement(error: str | None, use_agent: bool) -> str:
+    if error is None:
+        return "gate.owner_api.v1.done"
+    # Isolate access/configuration failures only. Financial and uncertain stops stay shared.
+    if any(tag in error for tag in ("quota", "billing", "credit_balance")):
+        return _STOP
+    if use_agent and error.startswith(("agent_http_401", "agent_http_403")):
+        return _SOL_STOP
+    if not use_agent and error in {"provider_rejected_401", "provider_rejected_403"}:
+        return _MINI_STOP
+    return _STOP
+
 _LOCK = bonus.LOCK
 
 
@@ -46,6 +62,8 @@ async def _claim(
     route: str,
     event: str,
     target: bonus.Binding | None = None,
+    *,
+    use_agent: bool = False,
 ) -> str | None:
     # Serialize both channels. All attempts (including uncertain ones) keep their reserve.
     async with session.begin():
@@ -75,7 +93,7 @@ async def _claim(
                 select(AuditLog.id)
                 .where(
                     AuditLog.created_at >= stop_since,
-                    AuditLog.action == _STOP,
+                    AuditLog.action.in_((_STOP, _SOL_STOP if use_agent else _MINI_STOP)),
                 )
                 .limit(1)
             )
@@ -133,7 +151,7 @@ async def execute(
     if grant.smoke and task != tasks.SMOKE[route]:
         return {"error": "smoke_only"}
     try:
-        error = await _claim(session, grant, route, event, target)
+        error = await _claim(session, grant, route, event, target, use_agent=use_agent)
         if error:
             return {"error": error}
     except Exception:
@@ -151,7 +169,7 @@ async def execute(
             session.add(
                 AuditLog(
                     actor="gate.owner_api",
-                    action=_STOP if "error" in result else "gate.owner_api.v1.done",
+                    action=_settlement(result.get("error"), use_agent),
                     metadata_={
                         "route": route,
                         **{k: v for k, v in result.items() if k != "answer"},

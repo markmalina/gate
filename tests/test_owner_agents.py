@@ -79,7 +79,7 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         identity = _Identity(resp)
-        with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+        with patch("app.owner_agents._identity", return_value=identity):
             out = await generate("hello", self.grant)
         self.assertEqual(out, {"answer": "ok", "model": "gpt-6.2-sol"})
         self.assertEqual(len(identity.calls), 1)
@@ -111,7 +111,7 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
                 content if isinstance(content, bytes) else json.dumps({"error": content}).encode()
             )
             identity = _Identity(_Resp(status, {}, [body[:3], body[3:]]))
-            with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+            with patch("app.owner_agents._identity", return_value=identity):
                 self.assertEqual(await generate("hello", self.grant), {"error": expected})
             self.assertEqual(len(identity.calls), 1)
 
@@ -121,7 +121,7 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             [_sse("created", session={"id": "s1", "agent": {"model": "other"}}),
              _answer(), _done()],
         ))
-        with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+        with patch("app.owner_agents._identity", return_value=identity):
             self.assertEqual(await generate("hello", self.grant), {"error": "mismatched_model"})
 
     async def test_fragmentation(self):
@@ -134,7 +134,7 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         identity = _Identity(resp)
-        with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+        with patch("app.owner_agents._identity", return_value=identity):
             out = await generate("hello", self.grant)
         self.assertEqual(out["answer"], "hello")
 
@@ -145,7 +145,7 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             [_answer()],
         )
         identity = _Identity(resp)
-        with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+        with patch("app.owner_agents._identity", return_value=identity):
             self.assertEqual(await generate("hello", self.grant), {"error": "stream_truncated"})
 
     async def test_mismatched_ids(self):
@@ -158,7 +158,7 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         identity = _Identity(resp)
-        with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+        with patch("app.owner_agents._identity", return_value=identity):
             self.assertEqual(await generate("hello", self.grant), {"error": "mismatched_session"})
 
     async def test_error_leak_and_limits(self):
@@ -168,11 +168,11 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             [b'data: {"type":"error","message":"boom"}\n\n'],
         )
         identity = _Identity(resp)
-        with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+        with patch("app.owner_agents._identity", return_value=identity):
             self.assertEqual(await generate("hello", self.grant), {"error": "request_failed"})
 
         big = "x" * 9000
-        with patch("app.owner_agents.transcription_workload_identity", return_value=Mock()):
+        with patch("app.owner_agents._identity", return_value=Mock()):
             self.assertEqual(await generate(big, self.grant), {"error": "invalid_task"})
 
     async def test_fail_closed(self):
@@ -195,7 +195,7 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             ],
         ]:
             identity = _Identity(_Resp(200, {"content-type": "text/event-stream"}, body))
-            with patch("app.owner_agents.transcription_workload_identity", return_value=identity):
+            with patch("app.owner_agents._identity", return_value=identity):
                 self.assertIn("error", await generate("ok", self.grant))
                 self.assertEqual(len(identity.calls), 1)
 
@@ -217,7 +217,14 @@ def test_agent_policy_and_installation():
     assert lock["feature_default"] is False and not lock["tools"]
     with patch.dict("os.environ", {}, clear=True):
         assert not agents.installed()
-    with patch.dict("os.environ", agents._TARGET, clear=True):
+    assert lock["endpoint"] == agents.ENDPOINT and "token_endpoint" not in lock
+    assert lock["project_monthly_limit_cents"] == 500
+    key = "sk-" + "proj-" + "a" * 50
+    for invalid in ("", "malformed", key + " ", key + "\n"):
+        with patch.dict("os.environ", agents._TARGET, clear=True, GATE_AGENTS_API_KEY=invalid):
+            assert not agents.installed()
+            assert agents._identity() is None
+    with patch.dict("os.environ", agents._TARGET, clear=True, GATE_AGENTS_API_KEY=key):
         assert agents.installed()
         with patch.dict("os.environ", RAILWAY_SERVICE_ID="unregistered"):
             assert not agents.installed()
