@@ -12,6 +12,11 @@ from psycopg import sql
 from storage import require
 
 BINDING = "personal_command_bindings"
+RU_TABLES = frozenset(
+    (BINDING, "personal_command_operations", "personal_command_attempts", "personal_command_grants")
+)
+RU_MIGRATION = "0128_gate_personal_readback"
+RU_SOURCE = ("gate-ru-store.railway.internal", "gate_s2_ru", "gate_s2", 17, "5432")
 STATE = {
     "main": {
         "phone_call_recordings": "transcription_status",
@@ -42,7 +47,46 @@ def role_config(dsn):
     return fields
 
 
-def evidence(conn, scope, *, source=False):
+def journal_tables(conn, tables):
+    """Approved S2 migration includes application tables outside the journal."""
+    public = {name for ns, name, kind in tables if ns == "public" and kind == "r"}
+    require(
+        "alembic_version" in public
+        and "watch_voice_notes" in public
+        and RU_TABLES <= public
+        and {
+            (ns, name, kind)
+            for ns, name, kind in tables
+            if name.startswith(("personal_command_", "personal_ru_event_"))
+        }
+        == {("public", name, "r") for name in RU_TABLES},
+        "unexpected RU journal layout",
+    )
+    require(
+        conn.execute("SELECT version_num FROM public.alembic_version").fetchall()
+        == [(RU_MIGRATION,)],
+        "unexpected RU migration",
+    )
+    oids = [f"public.{name}" for name in sorted(RU_TABLES)]
+    cross = conn.execute(
+        """
+        SELECT EXISTS (
+            SELECT FROM pg_constraint WHERE contype='f'
+            AND (conrelid = ANY(%s::regclass[])) <> (confrelid = ANY(%s::regclass[]))
+        ) OR EXISTS (
+            SELECT FROM pg_inherits WHERE inhrelid = ANY(%s::regclass[])
+            OR inhparent = ANY(%s::regclass[])
+        ) OR EXISTS (
+            SELECT FROM pg_trigger WHERE NOT tgisinternal AND tgrelid = ANY(%s::regclass[])
+        )
+        """,
+        (oids,) * 5,
+    ).fetchone()[0]
+    require(not cross, "RU journal dependency")
+    return [t for t in tables if t[0] == "public" and t[1] in RU_TABLES]
+
+
+def evidence(conn, scope, *, source=False, journal=False):
     # No server sort of the payload. Reduce each bytea to its actual digest first.
     conn.execute("SET LOCAL search_path = pg_catalog, public")
     conn.execute("SET LOCAL TIME ZONE 'UTC'")
@@ -53,6 +97,9 @@ def evidence(conn, scope, *, source=False):
         WHERE c.relkind IN ('r','p','f','m') AND n.nspname !~ '^pg_'
           AND n.nspname <> 'information_schema' ORDER BY 1,2
     """).fetchall()
+    if journal:
+        require(source and scope == "ru", "journal source only")
+        tables = journal_tables(conn, tables)
     # Only the main source can contain the independent frozen schema. Never
     # read its rows, include it in pg_dump, or accept it in a restored target.
     if source and scope == "main":
@@ -92,24 +139,33 @@ def evidence(conn, scope, *, source=False):
     ]
     # CHECK expressions can change equivalent cast syntax on dump/reparse.
     # Require validated named checks, exact FK/PK/unique definitions, and valid indexes.
+    restriction = (journal, [f"public.{n}" for n in sorted(RU_TABLES)] if journal else [])
     result["constraints"] = sorted(
         [
             list(r)
-            for r in conn.execute("""
+            for r in conn.execute(
+                """
         SELECT conrelid::regclass::text,conname,
             CASE WHEN contype='c' THEN 'CHECK' ELSE pg_get_constraintdef(oid) END,convalidated
-        FROM pg_constraint WHERE connamespace='public'::regnamespace ORDER BY 1,2,3
-    """)
+        FROM pg_constraint WHERE connamespace='public'::regnamespace
+          AND (NOT %s OR conrelid = ANY(%s::regclass[])) ORDER BY 1,2,3
+    """,
+                restriction,
+            )
         ]
     )
     result["indexes"] = sorted(
         [
             list(r)
-            for r in conn.execute("""
+            for r in conn.execute(
+                """
         SELECT c.relname,i.indisunique,i.indisvalid,i.indisready
         FROM pg_index i JOIN pg_class c ON i.indexrelid=c.oid
         WHERE c.relnamespace='public'::regnamespace
-    """)
+          AND (NOT %s OR i.indrelid = ANY(%s::regclass[]))
+    """,
+                restriction,
+            )
         ]
     )
     require(all(row[-1] and row[-2] for row in result["indexes"]), "index")
@@ -196,6 +252,16 @@ def snapshot(scope, dsn):
         version = sp.check_output(["pg_dump", "--version"], env=BASE).decode().split()[2]
         require(int(version.split(".")[0]) == major, "client major")
         require(conn.execute("SELECT pg_try_advisory_lock(988, 1)").fetchone()[0], "busy")
+        journal = fields["host"] == RU_SOURCE[0]
+        if journal:
+            require(
+                scope == "ru"
+                and (fields["host"], fields["dbname"], fields["user"], major) == RU_SOURCE[:4]
+                and str(fields.get("port", 5432)) == RU_SOURCE[4]
+                and conn.execute("SELECT current_database(), session_user").fetchone()
+                == RU_SOURCE[1:3],
+                "unexpected RU source",
+            )
         meta = dict(
             scope=scope,
             cut=cut.isoformat(),
@@ -204,12 +270,15 @@ def snapshot(scope, dsn):
                 0
             ],
             version=conn.info.server_version,
-            proof=evidence(conn, scope, source=True),
+            proof=evidence(conn, scope, source=True, journal=journal),
         )
         meta["owners"] = [
             r[0]
-            for r in conn.execute("""
-            SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname='public' ORDER BY 1""")
+            for r in conn.execute(
+                """SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname='public'
+                   AND (NOT %s OR tablename = ANY(%s::text[])) ORDER BY 1""",
+                (journal, sorted(RU_TABLES)),
+            )
         ]
         args = [
             "pg_dump",
@@ -223,6 +292,10 @@ def snapshot(scope, dsn):
             "--snapshot",
             snap,
         ]
+        if journal:
+            args.append("--strict-names")
+            args.extend("--table=public." + name for name in sorted(RU_TABLES))
+            meta["ru_journal_migration"] = RU_MIGRATION
         if scope == "main":
             args.append("--exclude-schema=aqub")
             meta["excluded_schemas"] = ["aqub"]
