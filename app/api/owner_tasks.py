@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.owner_agents as agents
@@ -30,6 +30,8 @@ _CLAIM = "gate.owner_api.v1.reserve"
 _STOP = "gate.owner_api.v1.stop"
 _SOL_STOP = "gate.owner_api.v1.sol_stop"
 _MINI_STOP = "gate.owner_api.v1.mini_stop"
+# #1040: only this reviewed v2 access refusal is settled. Never advance the shared epoch.
+_ACK_WORK_401 = datetime.fromisoformat("2026-12-18T20:48:21.554402+00:00")
 
 
 def _settlement(error: str | None, use_agent: bool) -> str:
@@ -88,17 +90,18 @@ async def _claim(
         since = datetime.fromtimestamp(start, UTC)
         stop_since = datetime.fromtimestamp(target.epoch, UTC) if target else since
         recent = AuditLog.created_at >= since
-        if (
-            await session.scalar(
-                select(AuditLog.id)
-                .where(
-                    AuditLog.created_at >= stop_since,
-                    AuditLog.action.in_((_STOP, _SOL_STOP if use_agent else _MINI_STOP)),
-                )
-                .limit(1)
-            )
-            is not None
-        ):
+        stops = select(AuditLog.id).where(
+            AuditLog.created_at >= stop_since,
+            AuditLog.action.in_((_STOP, _SOL_STOP if use_agent else _MINI_STOP)),
+        )
+        if use_agent and target and route == "work":
+            stops = stops.where(~and_(
+                AuditLog.actor == "gate.owner_api",
+                AuditLog.action == _SOL_STOP,
+                AuditLog.created_at == _ACK_WORK_401,
+                AuditLog.metadata_ == {"route": "work", "error": "agent_http_401"},
+            ))
+        if await session.scalar(stops.limit(1)) is not None:
             return "bonus_recheck_required"
         count = await session.scalar(
             select(func.count()).select_from(AuditLog).where(recent, AuditLog.action == _CLAIM)

@@ -30,7 +30,6 @@ _TARGET = {
 
 
 ENDPOINT: Final[str] = "https://us.api.openai.com/v1/agents/sessions"
-PROJECT: Final[str] = "proj_ko2zTu8zFyxcWUjQtQksoxsP"
 
 
 class _AgentIdentity:
@@ -39,7 +38,7 @@ class _AgentIdentity:
 
     @asynccontextmanager
     async def agent_session(
-        self, payload: dict[str, object], organization: str, timeout: float
+        self, payload: dict[str, object], timeout: float
     ) -> AsyncIterator[httpx.Response]:
         """Only for the pinned Agents API adapter. No user-controlled destinations."""
         async with httpx.AsyncClient(
@@ -55,13 +54,12 @@ class _AgentIdentity:
                     "Accept": "text/event-stream",
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {self._key}",
-                    "OpenAI-Project": PROJECT,
-                    "OpenAI-Organization": organization,
                     "Accept-Encoding": "identity",
                 },
                 json=payload,
             ) as response:
                 yield response
+
 
 def _identity() -> _AgentIdentity | None:
     key = os.environ.get("GATE_AGENTS_API_KEY", "")
@@ -85,7 +83,9 @@ _ERROR_TAGS = frozenset({
     "insufficient_permissions", "permission_denied", "authentication_error", "invalid_api_key",
     "unsupported_country_region_territory", "organization_not_verified", "invalid_organization",
     "invalid_project", "insufficient_quota", "credit_balance_exhausted",
-    "billing_hard_limit_reached",
+    "billing_hard_limit_reached", "invalid_authentication", "invalid_token",
+    "invalid_organization_id", "invalid_project_id", "ip_not_allowed", "unauthorized",
+    "account_deactivated", "organization_deactivated", "invalid_api_key_scope",
     "rate_limit_exceeded", "server_error", "invalid_beta", "unsupported_model", "not_found",
 })
 _PARAMETERS = frozenset({
@@ -99,15 +99,19 @@ async def _rejection(response: httpx.Response) -> dict[str, str]:
     """Only finite labels reach the owner and ledger, never upstream free text."""
     result = f"agent_http_{response.status_code}"
     if response.headers.get("content-encoding", "identity").lower() != "identity":
-        return _err(result)
+        return _err(result + "_encoded" if response.status_code == 401 else result)
     try:
         body = bytearray()
         async for part in response.aiter_bytes():
             if len(body) + len(part) > 8192:
                 return _err(result)
             body.extend(part)
+        if not body and response.status_code == 401:
+            return _err(result + "_empty")
         payload = json.loads(body)
-        error = payload.get("error") if isinstance(payload, dict) else None
+        error = payload.get("error", payload) if isinstance(payload, dict) else None
+        if isinstance(error, str):
+            error = {"message": error}
         if isinstance(error, dict):
             for field in ("code", "type"):
                 value = error.get(field)
@@ -121,6 +125,16 @@ async def _rejection(response: httpx.Response) -> dict[str, str]:
             if isinstance(message, str):
                 lower = message.lower()
                 for phrase, label in (
+                    ("openai-organization", "organization_header"),
+                    ("openai-project", "project_header"),
+                    ("incorrect api key", "key_rejected"),
+                    ("invalid api key", "key_rejected"),
+                    ("missing bearer", "bearer_missing"),
+                    ("authentication token", "token_error"),
+                    ("ip address", "ip_policy"),
+                    ("data residency", "residency"),
+                    ("mutual tls", "mtls_required"),
+                    ("client certificate", "client_certificate"),
                     ("missing scopes", "missing_scope"),
                     ("must be verified", "verification_required"),
                     ("does not have access to model", "model_denied"),
@@ -134,8 +148,11 @@ async def _rejection(response: httpx.Response) -> dict[str, str]:
                     if phrase in lower:
                         result += "_" + label
                         break
+        if response.status_code == 401 and result == "agent_http_401":
+            result += "_unclassified_json"
     except (ValueError, RecursionError, httpx.HTTPError):
-        pass
+        if response.status_code == 401:
+            return _err(result + "_unreadable")
     return _err(result)
 
 
@@ -181,6 +198,8 @@ def _parse_sse_events(buffer: bytearray) -> list[tuple[str | None, dict[str, obj
 
 
 async def generate(task: str, grant: Grant) -> dict[str, Any]:
+    if not re.fullmatch(r"org-[A-Za-z0-9_-]{4,96}", grant.organization):
+        return _err("identity_unavailable")
     if not isinstance(task, str):
         return _err("invalid_task")
     try:
@@ -214,7 +233,7 @@ async def generate(task: str, grant: Grant) -> dict[str, Any]:
     try:
         async with asyncio.timeout(REQUEST_TIMEOUT):
             async with identity.agent_session(
-                payload, grant.organization, REQUEST_TIMEOUT
+                payload, REQUEST_TIMEOUT
             ) as response:
                 if response.status_code // 100 != 2:
                     return await _rejection(response)

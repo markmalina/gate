@@ -602,6 +602,7 @@ def test_per_task_postgres_races():
                 return await routes._ticket(s, update)
 
         async def check(data):
+            data = data | dict(total_cents=5000, bonus_cents=5000)
             async with factory() as s:
                 result = await routes.sync(1, data, OWNER, opts, s)
                 assert result["result"]["structuredContent"]["state"] == "verified"
@@ -637,6 +638,45 @@ def test_per_task_postgres_races():
             replies = await asyncio.gather(*(resume() for _ in range(10)))
             assert sum(r.get("delivered", False) for r in replies) == 1
             assert gen.await_count == 2 and bot.send_plain_message.await_count == 1
+
+            # Only the reviewed Sol refusal is acknowledged. An identical later
+            # refusal and financial stops still block a fresh Work event.
+            async def add_stop(action, at):
+                async with factory.begin() as s:
+                    s.add(routes.AuditLog(
+                        actor="gate.owner_api", action=action, created_at=at,
+                        metadata_={"route": "work", "error": "agent_http_401"},
+                    ))
+
+            async def sol_claim():
+                clock.time.return_value += 1
+                event = str(uuid.uuid4())
+                await check(OBS | dict(
+                    event=event, checked_at=clock.time.return_value,
+                ))
+                target = routes.bonus.binding(json.dumps(HOURLY))
+                async with factory() as s:
+                    async with s.begin():
+                        grant = routes.bonus.current(
+                            await routes.bonus.latest(s), target, clock.time.return_value,
+                            "work", event,
+                        )
+                    assert grant
+                    return await routes._claim(s, grant, "work", event, target, use_agent=True)
+
+            at = routes._ACK_WORK_401
+            clock.time.return_value = int(at.timestamp()) + 2
+            await add_stop(routes._SOL_STOP, at)
+            assert await sol_claim() is None
+            await add_stop(routes._SOL_STOP, at.replace(microsecond=at.microsecond + 1))
+            assert await sol_claim() == "bonus_recheck_required"
+            await add_stop(routes._STOP, at)
+            clock.time.return_value += 1
+            async with factory() as s:
+                data = OBS | dict(checked_at=clock.time.return_value, event=str(uuid.uuid4()))
+                result = await routes.sync(1, data, OWNER, opts, s)
+                assert result["result"]["structuredContent"]["provider_stop"] is True
+            assert gen.await_count == 2
 
     async def run():
         schema = "owner_check_" + uuid.uuid4().hex
@@ -736,9 +776,9 @@ def test_agent_session_strict_mock_transport():
             return original(transport=transport, **kwargs)
 
         with patch("httpx.AsyncClient", new=client_factory):
-            async with instance.agent_session({"foo": "bar"}, "org_123", 1.0) as response:
-                assert response.request.headers["OpenAI-Organization"] == "org_123"
-                assert response.request.headers["OpenAI-Project"] == owner_agents.PROJECT
+            async with instance.agent_session({"foo": "bar"}, 1.0) as response:
+                assert "OpenAI-Organization" not in response.request.headers
+                assert "OpenAI-Project" not in response.request.headers
                 assert response.status_code == 200 and response.request.method == "POST"
                 assert str(response.request.url) == "https://us.api.openai.com/v1/agents/sessions"
                 assert response.request.headers["OpenAI-Beta"] == "agents=v1"
@@ -750,6 +790,9 @@ def test_agent_session_strict_mock_transport():
 
 
 def test_stop_boundaries():
+    lock = json.loads((Path(__file__).parents[1] / "model-access.lock").read_text())
+    assert routes._ACK_WORK_401.isoformat() == lock["owner_agents"]["acknowledged_work_401_at"]
+    assert routes._settlement("agent_http_401_key_rejected", True) == routes._SOL_STOP
     assert routes._settlement("provider_rejected_403", False) == routes._MINI_STOP
     assert routes._settlement("agent_http_403_insufficient_quota", True) == routes._STOP
     assert routes._settlement("agent_http_429", True) == routes._STOP

@@ -37,8 +37,8 @@ class _Identity:
         self.resp = resp
         self.calls = []
 
-    def agent_session(self, payload, org, timeout):
-        self.calls.append((payload, org, timeout))
+    def agent_session(self, payload, timeout):
+        self.calls.append((payload, timeout))
         return _CM(self.resp)
 
 
@@ -83,8 +83,7 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             out = await generate("hello", self.grant)
         self.assertEqual(out, {"answer": "ok", "model": "gpt-6.2-sol"})
         self.assertEqual(len(identity.calls), 1)
-        payload, org, timeout = identity.calls[0]
-        self.assertEqual(org, "org-test")
+        payload, timeout = identity.calls[0]
         self.assertEqual(timeout, 60.0)
         self.assertTrue(payload["stream"])
         self.assertEqual(payload["input"], "hello")
@@ -103,7 +102,13 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
                    "param": "agent.reasoning.effort", "message": "SECRET"},
              "agent_http_400_invalid_request_error_agent_reasoning_effort"),
             (401, {"code": "SECRET", "param": "input.SECRET", "type": ["SECRET"]},
-             "agent_http_401"),
+             "agent_http_401_unclassified_json"),
+            (401, {"message": "Incorrect API key provided: SECRET"},
+             "agent_http_401_key_rejected"),
+            (401, {"message": "SECRET OpenAI-Project mismatch"},
+             "agent_http_401_project_header"),
+            (401, b"PRIVATE gateway body", "agent_http_401_unreadable"),
+            (401, b"", "agent_http_401_empty"),
             (429, {"code": "insufficient_quota", "message": "SECRET" * 1500}, "agent_http_429"),
             (502, b"SECRET gateway body", "agent_http_502"),
         ]:
@@ -219,6 +224,7 @@ def test_agent_policy_and_installation():
         assert not agents.installed()
     assert lock["endpoint"] == agents.ENDPOINT and "token_endpoint" not in lock
     assert lock["project_monthly_limit_cents"] == 500
+    assert lock["routing_headers"] is False and lock["auth"] == "restricted_project_key"
     key = "sk-" + "proj-" + "a" * 50
     for invalid in ("", "malformed", key + " ", key + "\n"):
         with patch.dict("os.environ", agents._TARGET, clear=True, GATE_AGENTS_API_KEY=invalid):
