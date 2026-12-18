@@ -2,10 +2,12 @@
 
 import hashlib
 import os
+import re
 import secrets
 import socket
 import subprocess as sp
 from contextlib import contextmanager
+from datetime import datetime
 
 import psycopg
 from psycopg import sql
@@ -408,6 +410,40 @@ def inspect_target(env):
     )
 
 
+def expired_audio(receipt, row, size, digest, received):
+    """Only the fixed owner-directed #989 cohort can omit a remote original."""
+    if not isinstance(receipt, dict) or "disposition" not in receipt:
+        return False
+    deleted = receipt.get("deleted_at")
+    require(
+        isinstance(deleted, str)
+        and isinstance(digest, str)
+        and re.fullmatch(r"[a-f0-9]{64}", digest)
+        and size > 0
+        and receipt
+        == dict(
+            disposition="gate_expired_60d_v1",
+            reason="Удалён как неактуальный для очистки базы",
+            row=row,
+            sha256=digest,
+            size_bytes=size,
+            cutoff="2026-10-19T13:52:00+03:00",
+            deleted_at=deleted,
+        ),
+        "invalid expiry receipt",
+    )
+    cut = datetime.fromisoformat(receipt["cutoff"])
+    when = datetime.fromisoformat(deleted)
+    require(
+        received is not None
+        and received < cut
+        and when.tzinfo is not None
+        and (when - cut).total_seconds() >= 60 * 86400,
+        "invalid expiry window",
+    )
+    return True
+
+
 def external_refs(db, proof):
     refs = []
     for table, (_, missing, _) in proof["audio"].items():
@@ -421,7 +457,7 @@ def external_refs(db, proof):
             "telegram_voice_archives": "NULL,NULL,NULL,NULL,NULL",
         }[table]
         query = sql.SQL(
-            "SELECT id::text, original_receipt, size_bytes, sha256,"
+            "SELECT id::text, original_receipt, size_bytes, sha256, received_at,"
             " length(trim({}))>0, {} FROM {} WHERE data IS NULL"
         )
         rows = db.execute(
@@ -430,7 +466,9 @@ def external_refs(db, proof):
             )
         ).fetchall()
         require(len(rows) == missing, "missing references")
-        for row, receipt, size, digest, text_ok, fid, rev, acct, ws, path in rows:
+        for row, receipt, size, digest, received, text_ok, fid, rev, acct, ws, path in rows:
+            if expired_audio(receipt, row, size, digest, received):
+                continue
             require(
                 text_ok
                 and isinstance(receipt, dict)
