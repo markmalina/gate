@@ -42,7 +42,7 @@ def role_config(dsn):
     return fields
 
 
-def evidence(conn, scope):
+def evidence(conn, scope, *, source=False):
     # No server sort of the payload. Reduce each bytea to its actual digest first.
     conn.execute("SET LOCAL search_path = pg_catalog, public")
     conn.execute("SET LOCAL TIME ZONE 'UTC'")
@@ -53,6 +53,30 @@ def evidence(conn, scope):
         WHERE c.relkind IN ('r','p','f','m') AND n.nspname !~ '^pg_'
           AND n.nspname <> 'information_schema' ORDER BY 1,2
     """).fetchall()
+    # Only the main source can contain the independent frozen schema. Never
+    # read its rows, include it in pg_dump, or accept it in a restored target.
+    if source and scope == "main":
+        tables = [row for row in tables if row[0] != "aqub"]
+        cross = conn.execute("""
+            SELECT EXISTS (
+                SELECT FROM pg_constraint c
+                JOIN pg_class a ON a.oid=c.conrelid
+                JOIN pg_class b ON b.oid=c.confrelid
+                WHERE a.relnamespace<>b.relnamespace
+                  AND 'public'::regnamespace IN (a.relnamespace,b.relnamespace)
+            ) OR EXISTS (
+                SELECT FROM pg_depend d
+                JOIN pg_class a ON a.oid=d.refobjid AND d.refclassid='pg_class'::regclass
+                JOIN pg_rewrite r ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
+                JOIN pg_class b ON b.oid=r.ev_class
+                WHERE a.relnamespace=to_regnamespace('aqub')
+                  AND b.relnamespace='public'::regnamespace
+            ) OR EXISTS (
+                SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace
+                  AND lower(prosrc) LIKE '%aqub.%'
+            )
+        """).fetchone()[0]
+        require(not cross, "cross-schema dependency")
     require(
         all(ns == "public" and kind == "r" for ns, _, kind in tables), "unsupported table layout"
     )
@@ -180,7 +204,7 @@ def snapshot(scope, dsn):
                 0
             ],
             version=conn.info.server_version,
-            proof=evidence(conn, scope),
+            proof=evidence(conn, scope, source=True),
         )
         meta["owners"] = [
             r[0]
@@ -199,6 +223,9 @@ def snapshot(scope, dsn):
             "--snapshot",
             snap,
         ]
+        if scope == "main":
+            args.append("--exclude-schema=aqub")
+            meta["excluded_schemas"] = ["aqub"]
         if BINDING in meta["proof"]["tables"]:
             args.append("--exclude-table-data=public." + BINDING)
             meta["bindings"] = [
