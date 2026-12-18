@@ -13,7 +13,7 @@ from unittest import TestCase, main, skipUnless
 from unittest.mock import patch
 
 import pyrage
-from database import AUDIO, BASE, STATE, fresh_cluster, inspect_target, snapshot
+from database import AUDIO, BASE, STATE, expired_audio, fresh_cluster, inspect_target, snapshot
 from run import backup, read_small, recover
 from storage import BLOCK, CHUNK, Dropbox, Upload, freshness, rotation_plan, verify_stream
 
@@ -310,6 +310,72 @@ class Drill(TestCase):
                                     name = statement.split()[2]
                                     db.execute(f"ALTER TABLE {name} DROP CONSTRAINT {name}_id_fkey")
             self.assertEqual(recover(store, pin, owner, root / "owner", root)["rows"], 4)
+
+    def test_owner_expired_audio(self):
+        stamp = "2026-10-19T13:52:00+03:00"
+        received = datetime.fromisoformat(stamp) - timedelta(seconds=1)
+        marker = dict(
+            disposition="gate_expired_60d_v1",
+            reason="Удалён как неактуальный для очистки базы",
+            row="1",
+            size_bytes=99,
+            sha256="d" * 64,
+            cutoff=stamp,
+            deleted_at="2026-12-18T10:52:01+00:00",
+        )
+        self.assertFalse(expired_audio({"file_id": "id:test"}, "1", 99, "d" * 64, received))
+        for changes in (
+            dict(row="2"),
+            dict(sha256="e" * 64),
+            dict(size_bytes=8),
+            dict(file_id="id:test"),
+            dict(reason=""),
+            dict(disposition="wrong"),
+            dict(cutoff="2026-10-21"),
+            dict(deleted_at="2026-12-18T10:51:59+00:00"),
+        ):
+            with self.assertRaises(ValueError):
+                expired_audio(marker | changes, "1", 99, "d" * 64, received)
+        with self.assertRaises(ValueError):
+            expired_audio(marker, "1", 99, "d" * 64, datetime.fromisoformat(stamp))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = pyrage.x25519.Identity.generate()
+            store = Memory()
+            with fresh_cluster(root / "source") as env:
+                dsn = (
+                    f"host=127.0.0.1 port={env['PGPORT']} user=recovery "
+                    f"password={env['PGPASSWORD']} dbname=recovered sslmode=disable"
+                )
+                with inspect_target(env) as db:
+                    seed(db, "main")
+                    for table in AUDIO:
+                        db.execute(
+                            f"ALTER TABLE {table} ADD COLUMN received_at timestamptz,"
+                            " ADD COLUMN original_receipt jsonb"
+                        )
+                        if table != "telegram_voice_archives":
+                            names = (
+                                "source_file_id,source_revision,source_account_id,workspace_key,source_path"
+                                if table == "phone_call_recordings"
+                                else "file_id,revision,account_id,workspace_key,source_path"
+                            )
+                            for name in names.split(","):
+                                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} text")
+                        db.execute(
+                            f"UPDATE {table} SET data=NULL, received_at=%s,"
+                            " original_receipt=(%s::jsonb || "
+                            "jsonb_build_object('sha256',sha256,'size_bytes',size_bytes))",
+                            (received, json.dumps(marker)),
+                        )
+                    db.execute("UPDATE phone_call_recordings SET transcript_text=NULL")
+                report = backup(store, "main", dsn, owner.to_public(), root)
+                self.assertEqual(
+                    (report["expired_audio"], report["external_only"], report["transcripts"]),
+                    (3, 0, 2),
+                )
+            pin = {k: report[k] for k in ("key", "manifest", "scope")}
+            self.assertEqual(recover(store, pin, owner, root / "offline", root)["expired_audio"], 3)
 
     def test_roundtrip(self):
         for scope in ("main", "ru"):

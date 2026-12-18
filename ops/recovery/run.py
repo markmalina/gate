@@ -77,7 +77,8 @@ def recover(store, pin, identity, target, scratch, access=None):
         actual_age_seconds=round(
             (datetime.now(UTC) - datetime.fromisoformat(meta["cut"])).total_seconds(), 3
         ),
-        external_only=sum(v[1] for v in proof["audio"].values()),
+        external_only=len(refs),
+        expired_audio=sum(v[1] for v in proof["audio"].values()) - len(refs),
         checked_originals=len(set(refs)),
         mode="database_only_offline",
         verified_at=datetime.now(UTC).isoformat(),
