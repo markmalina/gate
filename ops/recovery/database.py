@@ -411,23 +411,27 @@ def inspect_target(env):
 
 
 def expired_audio(receipt, row, size, digest, received):
-    """Only the fixed owner-directed #989 cohort can omit a remote original."""
+    """Validate the two owner policies separately from external-original receipts."""
     if not isinstance(receipt, dict) or "disposition" not in receipt:
         return False
     deleted = receipt.get("deleted_at")
+    kind = receipt["disposition"]
+    periodic = kind == "gate_expired_14d_v1"
+    cutoff = receipt.get("cutoff") if periodic else "2026-10-19T13:52:00+03:00"
     require(
-        isinstance(deleted, str)
+        isinstance(cutoff, str)
+        and isinstance(deleted, str)
         and isinstance(digest, str)
         and re.fullmatch(r"[a-f0-9]{64}", digest)
         and size > 0
         and receipt
         == dict(
-            disposition="gate_expired_60d_v1",
+            disposition="gate_expired_14d_v1" if periodic else "gate_expired_60d_v1",
             reason="Удалён как неактуальный для очистки базы",
             row=row,
             sha256=digest,
             size_bytes=size,
-            cutoff="2026-10-19T13:52:00+03:00",
+            cutoff=cutoff,
             deleted_at=deleted,
         ),
         "invalid expiry receipt",
@@ -436,9 +440,14 @@ def expired_audio(receipt, row, size, digest, received):
     when = datetime.fromisoformat(deleted)
     require(
         received is not None
+        and received.tzinfo is not None
+        and cut.tzinfo is not None
         and received < cut
         and when.tzinfo is not None
-        and (when - cut).total_seconds() >= 60 * 86400,
+        and (
+            (when - cut).total_seconds() == 14 * 86400
+            if periodic else (when - cut).total_seconds() >= 60 * 86400
+        ),
         "invalid expiry window",
     )
     return True
