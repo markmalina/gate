@@ -402,10 +402,11 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
         tools.append({
             "name": ATTACHMENT_TOOL,
             "description": (
-                "Find the original attachment in one exact Telegram RU group message. "
-                "Pass a Telegram message link, a history message_ref, "
-                "or a dialog (peer_ref or marked peer_id) "
-                "and message_id. Uses current group access and Telegram content restrictions. "
+                "Find an original attachment in one exact Telegram RU message. "
+                "In a private person-to-person chat, select an incoming document with "
+                "a history message_ref or a dialog peer_ref and message_id. "
+                "For a group, a Telegram message link or marked peer_id is also supported. "
+                "Uses current dialog access and Telegram content restrictions. "
                 "Returns metadata and a download reference for the owner-authenticated "
                 "HTTP range endpoint. Does not read attachment bytes or send messages."
             ),
@@ -424,7 +425,7 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
             "name": ATTACHMENT_PART_TOOL,
             "description": (
                 "Read one 128 KiB block (or the final shorter block) of a selected original "
-                "Telegram RU group attachment. Use attachment_ref from "
+                "Telegram RU attachment or incoming private document. Use attachment_ref from "
                 "gate_personal_ru_group_attachment. Start at offset zero and advance "
                 "by the decoded byte count until size. Exposes original bytes as base64 "
                 "with their offset, total size and version. Access and content protection "
@@ -1424,7 +1425,7 @@ async def dialog_product_call(
             except ValidationError:
                 return _failure(request_id, "group_attachment_response_invalid")
             return tool_result(
-                media.model_dump(mode="json"), "Доступно вложение из группы Telegram RU.",
+                media.model_dump(mode="json"), "Доступен оригинал вложения Telegram RU.",
                 request_id,
             )
     if is_catalog:

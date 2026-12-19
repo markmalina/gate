@@ -1,4 +1,4 @@
-"""Read an exact original from a group the connected RU account can access."""
+"""Read exact group attachments and incoming private documents in Telegram RU."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ ATTACHMENT_PROTECTION_MESSAGES = {
 }
 ATTACHMENT_FAILURE_MESSAGES = {
     **ATTACHMENT_PROTECTION_MESSAGES,
-    _ACCESS_DENIED: "У аккаунта Telegram RU нет доступа к сообщению или группе.",
+    _ACCESS_DENIED: "У аккаунта Telegram RU нет доступа к выбранному вложению.",
     "group_attachment_message_not_found": "Telegram не вернул выбранное сообщение.",
     _UNAVAILABLE: "Gate не подтвердил наличие доступного оригинала вложения.",
     "group_attachment_select_dialog": "Выберите диалог в каталоге Telegram RU.",
@@ -172,19 +172,24 @@ async def read_group_attachment(
             else:
                 assert query.peer_id is not None
                 target = await resolve_group_target(client, query.peer_id)
-        if target.entry.kind not in _GROUP_KINDS:
+        private_dialog = target.entry.kind == "person"
+        if not private_dialog and target.entry.kind not in _GROUP_KINDS:
             raise CommandRuntimeError(_ACCESS_DENIED)
         dialog = await resolve_history_target(
             client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id, owner_view=True,
         )
         message = await exact_message(client, dialog, message_id)
+        if private_dialog and getattr(message, "out", False):
+            raise CommandRuntimeError(_ACCESS_DENIED)
         protection = message_protection_reason(dialog, message)
         if protection is not None:
             raise CommandRuntimeError(f"{_PROTECTED}_{protection}")
         attachment = _file(message)
         if attachment is None:
             raise CommandRuntimeError(_UNAVAILABLE)
-        _, metadata, location = attachment
+        kind, metadata, location = attachment
+        if private_dialog and kind != "document":
+            raise CommandRuntimeError(_UNAVAILABLE)
         size = metadata["size"]
         if type(size) is not int or not 0 < size <= MAX_ATTACHMENT_SIZE:
             raise CommandRuntimeError(_UNAVAILABLE)

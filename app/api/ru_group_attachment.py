@@ -1,4 +1,4 @@
-"""Owner-authenticated HTTP byte ranges for Telegram RU group attachments."""
+"""Owner-authenticated HTTP byte ranges for Telegram RU attachments."""
 
 from __future__ import annotations
 
