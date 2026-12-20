@@ -21,7 +21,9 @@ class TelegramRichReadbackError(ValueError):
     """The whole text cannot be projected safely from this RichMessage."""
 
 
-def project_telegram_rich_text(value: object) -> str | None:
+def project_telegram_rich_text(
+    value: object, *, emoji_marks: list[str] | None = None,
+) -> str | None:
     """Preserve visible text and block order, excluding transport metadata."""
     if not isinstance(value, dict):
         raise TelegramRichReadbackError("invalid_rich_message")
@@ -42,6 +44,8 @@ def project_telegram_rich_text(value: object) -> str | None:
             remaining_chars -= len(node)
             if remaining_chars < 0:
                 raise TelegramRichReadbackError("rich_message_text_too_long")
+            if emoji_marks is not None and "\x00" in node:
+                raise TelegramRichReadbackError("invalid_rich_text")
             yield node
         elif isinstance(node, list):
             for part in node:
@@ -50,7 +54,17 @@ def project_telegram_rich_text(value: object) -> str | None:
             if kind in _INLINE_TEXT_TYPES:
                 yield from inline(node.get("text"), depth + 1)
             elif kind == "custom_emoji":
+                if emoji_marks is not None:
+                    key = node.get("custom_emoji_id")
+                    if not isinstance(key, str) or not isinstance(
+                        node.get("alternative_text"), str
+                    ):
+                        raise TelegramRichReadbackError("invalid_custom_emoji")
+                    emoji_marks.append(key)
+                    yield "\x00"
                 yield from inline(node.get("alternative_text"), depth + 1)
+                if emoji_marks is not None:
+                    yield "\x00"
             elif kind == "mathematical_expression":
                 yield from inline(node.get("expression"), depth + 1)
             elif kind == "button" and isinstance(button := node.get("button"), dict):

@@ -494,6 +494,14 @@ class TelegramClient:
             payload={"chat_id": chat_id},
         )
 
+    async def get_sticker_set(self, name: str) -> dict[str, Any]:
+        if not self._credential:
+            raise RuntimeError("Telegram credential is required")
+        return await self._post_telegram_json(
+            url=f"{self._api_base_url}/bot{self._credential}/getStickerSet",
+            payload={"name": name},
+        )
+
     async def get_business_connection(
         self,
         *,

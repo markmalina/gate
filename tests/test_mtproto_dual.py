@@ -73,7 +73,8 @@ def test_parity_and_schema():
 
 
 @pytest.mark.anyio
-async def test_two_workers_one_work_interface(tmp_path, monkeypatch, journal):
+@pytest.mark.parametrize("emoji", [False, True])
+async def test_two_workers_one_work_interface(tmp_path, monkeypatch, journal, emoji):
     config = settings()
     providers = {"RU": Telegram(), "BY": Telegram()}
     by_config = Config(
@@ -130,7 +131,17 @@ async def test_two_workers_one_work_interface(tmp_path, monkeypatch, journal):
     work.include_router(mcp_routes.router)
     work.dependency_overrides[get_settings] = lambda: config
     work.dependency_overrides[mcp_routes.get_db_session] = object
-    work.dependency_overrides[mcp_routes.get_telegram_client] = object
+    class PublicSet:
+        async def get_sticker_set(self, name):
+            assert emoji and name == "MurMalinaHeart"
+            return {"ok": True, "result": {
+                "name": name, "sticker_type": "custom_emoji", "stickers": [
+                    {"emoji": "💚", "custom_emoji_id": "9007199254740993"},
+                    {"emoji": "💌", "custom_emoji_id": "9007199254740995"},
+                ],
+            }}
+
+    work.dependency_overrides[mcp_routes.get_telegram_client] = PublicSet
 
     async def route(request):
         app = {BY_SENDER_ORIGIN: worker, mtproto_mcp.BRIDGE_ORIGIN: ru}[
@@ -162,8 +173,11 @@ async def test_two_workers_one_work_interface(tmp_path, monkeypatch, journal):
             bad = await call("text_prepare", account=other, peer_ref=peer,
                              request_key="wrong", text="denied")
             assert "error" in bad
+            source = "**synthetic**"
+            if emoji:
+                source += " :murmalina_heart: :murmalina_signature:"
             draft = await call("text_prepare", account=account, peer_ref=peer, request_key="one",
-                               text_format="markdown", text="**synthetic**")
+                               text_format="markdown", text=source)
             assert draft["account"] == account and draft["entities"][0]["type"] == "bold"
             assert "error" in await call("text_execute", account=other, approval=draft["approval"])
             sent = await call("text_execute", account=account, approval=draft["approval"])
@@ -177,7 +191,12 @@ async def test_two_workers_one_work_interface(tmp_path, monkeypatch, journal):
                                          operation_id=receipts[account])
             page = await call("messages", account=account, message_ref=sent["message_ref"],
                               owner_view=True)
-            assert page["items"][0]["text"] == "synthetic"
+            assert page["items"][0]["text"] == ("synthetic 💚 💌" if emoji else "synthetic")
+            if emoji:
+                expected = [("9007199254740993", 10), ("9007199254740995", 13)]
+                for record in [draft, page["items"][0]]:
+                    assert [(e["custom_emoji_id"], e["offset"]) for e in record["entities"]
+                            if e["type"] == "custom_emoji"] == expected
             assert page["items"][0]["author"] == account.lower()
         assert receipts["RU"] != receipts["BY"]
         assert b"synthetic" not in (tmp_path / "by-operations.sqlite3").read_bytes()

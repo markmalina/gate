@@ -6,10 +6,13 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from app.api.emoji_catalog import for_markdown
 from app.api.mcp_results import tool_error_result, tool_result
 from app.api.personal_command_mcp import personal_oauth_error
 from app.api.personal_product_mcp import BRIDGE_HEADER, BRIDGE_ORIGIN, work_file_tool
 from app.api.personal_sender_mcp import sender_available
+from app.application.telegram_emoji import HINT, NAME
+from app.application.telegram_formatting import FormattingError, compile_text
 from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
@@ -22,6 +25,7 @@ from app.personal_telegram.ru_history import HistoryPage, InboxPage
 from app.personal_telegram.rx_contract import valid_work_file_host
 from app.personal_telegram.saved_messages_history import SavedHistoryResult
 from app.personal_telegram.sender_contract import BY_SENDER_HEADER, BY_SENDER_ORIGIN, OWNER_SCOPE
+from app.services.telegram import TelegramClient
 
 DETAILS = {
     "saved": "Select your Saved Messages directly. Use peer_ref for reading, search or writing.",
@@ -29,7 +33,7 @@ DETAILS = {
     "saved_get": "Read one exact Saved Message. Use saved + attachment to download by ID.",
     "dialogs": "Search chats by name, username, folder or kind. Use owner_view=true for names.",
     "messages": "Read or search 1–3 selected chats. Use owner_view=true for visible text and "
-                "captions. Select by peer_ref, peer_refs, message_ref or group link.",
+                "captions and custom_emoji IDs. Use peer_ref, peer_refs, message_ref or link.",
     "inbox": "New incoming messages from one to three selected dialogs, by date or boundary.",
     "members": "Read group participants with enrolled owner labels only.",
     "common_groups": "List groups shared with a selected person.",
@@ -40,7 +44,9 @@ DETAILS = {
     "attachment_part": "Download one 128 KiB base64 block at offset, starting at zero. "
                        "Check version, size and offset on every part.",
     "text_prepare": "Prepare plain, markdown, entities or rich_text. Use message_ref for reply_to "
-                    "or topic_ref. People, bots, groups or Saved Messages.",
+                    "or topic_ref. People, bots, groups or Saved Messages. "
+                    "For entities/rich_text runs set custom_emoji_id to a decimal string "
+                    "over one matching fallback emoji. " + HINT,
     "forward_prepare": "Preview a native forward of selected messages. Use text_execute/result.",
     "document_prepare": "Prepare 1–10 separate documents to a bot. For other dialogs use media.",
     "video_prepare": "Prepare a playable MP4 to a person. For other dialogs use media.",
@@ -98,7 +104,8 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
 
 
 async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
-               authorization: str | None) -> dict[str, Any]:
+               authorization: str | None, telegram: TelegramClient | None = None,
+               ) -> dict[str, Any]:
     op = TOOLS[tool]
     execute = op.endswith("_execute")
 
@@ -118,10 +125,6 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
     params = arguments.copy()
     account = params.pop("account")
     try:
-        query = INPUTS[op].model_validate(params)
-    except ValidationError:
-        return fail("invalid_arguments")
-    try:
         principal = await authenticate_mcp_oauth(
             authorization=authorization, settings=settings, required_scope=OWNER_SCOPE,
         )
@@ -134,6 +137,25 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
         allowed.intersection(principal.access_scope.account_ids)
     ):
         return fail("mtproto_scope_denied")
+    try:
+        if (op == "text_prepare" and params.get("text_format") == "markdown"
+                and isinstance(params.get("text"), str) and NAME.search(params["text"])):
+            # Send resolved, checked entities across the bridge. Neither the worker nor
+            # later execution can pick another document after an approval.
+            symbols = await for_markdown(params, telegram)
+            preview = compile_text(params["text"], "markdown", emojis=symbols)
+            if params.get("entities") is not None or params.get("rich_text") is not None:
+                return fail("invalid_arguments")
+            if preview.entities:
+                params.update(text=preview.text, text_format="entities",
+                              entities=list(preview.entities))
+            else:
+                params.update(text=preview.text, text_format="plain")
+        query = INPUTS[op].model_validate(params)
+    except FormattingError as exc:
+        return fail(exc.code)
+    except ValidationError:
+        return fail("invalid_arguments")
     if account == "BY":
         origin, header = BY_SENDER_ORIGIN, BY_SENDER_HEADER
         token = settings.gate_personal_by_sender_bridge_token

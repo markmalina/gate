@@ -18,7 +18,11 @@ from app.application.telegram_attachments import (
     validated_telegram_receipt_payload,
 )
 from app.application.telegram_contacts import extract_scoped_telegram_contact
-from app.application.telegram_message_content import read_telegram_message_text
+from app.application.telegram_message_content import (
+    outgoing_emoji,
+    read_telegram_emoji,
+    read_telegram_message_text,
+)
 from app.application.telegram_replies import extract_scoped_telegram_reply
 from app.core.mcp_security import AccessScope
 from app.infrastructure.dialog_snapshots import (
@@ -478,8 +482,17 @@ async def get_reply_context(
             gate_event.payload if gate_event is not None else None,
             receipt_payload,
         )
+        emojis = read_telegram_emoji(
+            message, text,
+            telegram_update.payload if telegram_update is not None else None,
+            gate_event.payload if gate_event is not None else None,
+            receipt_payload,
+        )
+        if text and not emojis and getattr(message, "source", None) == "gate-approved-draft":
+            text, emojis = outgoing_emoji(message, text)
         serialized = {
             **_serialize_message(message),
+            **({"entities": emojis} if emojis else {}),
             "message_type": ("contact" if contact else "attachment" if attachments else "text"),
             "text_preview": (
                 "Получен контакт" if contact else _truncate_text(text or "", 240)

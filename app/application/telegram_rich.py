@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, NoReturn
 
+from app.application.telegram_emoji import valid_alt, valid_id
 from app.application.telegram_formatting import FormattingError, FormattingPreview, _unicode, _url
 
 SCHEMA_VERSION = "gate.rich.v1"
@@ -101,6 +102,15 @@ class _Inline:
                 for v in _array(value, LIMITS["inline_nodes"])
             ]
             return [p[0] for p in parts], "".join(p[1] for p in parts)
+        if isinstance(value, dict) and value.get("type") == "custom_emoji":
+            obj = _object(value, {"type", "custom_emoji_id", "alternative_text"})
+            alt = obj["alternative_text"]
+            if in_code or in_url or not valid_id(obj["custom_emoji_id"]) or not valid_alt(alt):
+                _fail("Invalid custom emoji")
+            self.units += len(alt.encode("utf-16-le")) // 2
+            if self.units > LIMITS["text_units"]:
+                _fail("Rich total text exceeds its application limit")
+            return dict(obj), alt
         obj = _object(value, {"type", "text"}, {"url"})
         kind = obj["type"]
         if (
@@ -357,7 +367,12 @@ def rich_content_schema() -> dict[str, Any]:
 
     def inline(depth: int) -> dict[str, Any]:
         alternatives: list[dict[str, Any]] = [
-            {"type": "string", "minLength": 1, "maxLength": LIMITS["text_units"]}
+            {"type": "string", "minLength": 1, "maxLength": LIMITS["text_units"]},
+            object_schema({
+                "type": {"const": "custom_emoji"},
+                "custom_emoji_id": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+                "alternative_text": {"type": "string", "minLength": 1, "maxLength": 32},
+            }, ["type", "custom_emoji_id", "alternative_text"]),
         ]
         if depth:
             child = inline(depth - 1)

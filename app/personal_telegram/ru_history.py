@@ -715,7 +715,14 @@ def _project(
     author_ref = None if sender_id is None else tokens.encode({
         "purpose": "ru-history-author-v1", "peer": target.peer_id, "sender": sender_id,
     })
+    emojis = None
+    if dialog.owner_view and grant is None and content and content == raw:
+        visible = [TextEntity.model_validate(e) for e in observed(row)
+                   if e["type"] == "custom_emoji"]
+        if 0 < len(visible) <= 100:
+            emojis = visible
     return HistoryItem(
+        entities=emojis,
         message_ref=message_reference(tokens, target, row.id), message_id=row.id, chat=target.entry,
         sent_at=row.date.astimezone(UTC), edited_at=getattr(row, "edit_date", None),
         direction="outgoing" if row.out or owned_saved else "incoming", author=author,

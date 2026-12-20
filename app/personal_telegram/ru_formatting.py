@@ -11,13 +11,15 @@ from app.personal_telegram.rx_telegram import _ENTITY_NAMES
 type TextFormat = Literal["plain", "markdown", "entities", "rich_text"]
 type Mark = Literal["bold", "italic", "underline", "strikethrough", "spoiler", "code"]
 type Entities = tuple[dict[str, Any], ...]
-_NAMES = {**_ENTITY_NAMES, "underline": "MessageEntityUnderline",
+_NAMES = {**_ENTITY_NAMES, "custom_emoji": "MessageEntityCustomEmoji",
+          "underline": "MessageEntityUnderline",
           "strikethrough": "MessageEntityStrike"}
 _KINDS = {name: kind for kind, name in _NAMES.items()}
 
 
 class TextEntity(RxInput):
-    type: Literal[Mark, "text_link", "pre", "blockquote"]
+    type: Literal[Mark, "text_link", "pre", "blockquote", "custom_emoji"]
+    custom_emoji_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,18}$")
     offset: StrictInt = Field(ge=0, le=4096, description="UTF-16 code units")
     length: StrictInt = Field(gt=0, le=4096, description="UTF-16 code units")
     url: str | None = Field(default=None, max_length=2048)
@@ -25,6 +27,7 @@ class TextEntity(RxInput):
 
 
 class RichRun(RxInput):
+    custom_emoji_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,18}$")
     text: str = Field(min_length=1, max_length=4096)
     marks: list[Mark] = Field(default_factory=list, max_length=6)
     url: str | None = Field(default=None, max_length=2048)
@@ -61,6 +64,10 @@ def _rich(blocks: list[RichBlock]) -> tuple[str, Entities]:
             at = offset
             append(run.text)
             span = {"offset": at, "length": offset - at}
+            if run.custom_emoji_id is not None:
+                entities.append({
+                    "type": "custom_emoji", **span, "custom_emoji_id": run.custom_emoji_id,
+                })
             for mark in run.marks:
                 if block.type != "heading" or mark != "bold":
                     entities.append({"type": mark, **span})
@@ -107,6 +114,8 @@ def native(spans: Entities) -> list[Any]:
     for span in spans:
         kind = span["type"]
         fields = {k: v for k, v in span.items() if k != "type"}
+        if kind == "custom_emoji":
+            fields["document_id"] = int(fields.pop("custom_emoji_id"))
         if kind == "pre":
             fields.setdefault("language", "")
         result.append(getattr(types, _NAMES[kind])(**fields))
@@ -120,6 +129,8 @@ def observed(row: Any) -> Entities:
         if not kind:
             continue  # Ignore Telegram's own detected URLs, mentions, phone numbers, etc.
         span = {"type": kind, "offset": entity.offset, "length": entity.length}
+        if kind == "custom_emoji":
+            span["custom_emoji_id"] = str(entity.document_id)
         if kind == "text_link":
             span["url"] = entity.url
         elif kind == "pre" and entity.language:
@@ -140,7 +151,7 @@ def format_error(exc: ValidationError) -> str | None:
         if loc and loc[0] in {"text_format", "entities", "rich_text", "text"}:
             path = ".".join(str(k) for k in loc if isinstance(k, int) or k in {
                 "text_format", "rich_text", "entities", "runs", "type", "marks",
-                "text", "offset", "length", "language", "url",
+                "text", "offset", "length", "language", "url", "custom_emoji_id",
             })
             if error["type"] == "extra_forbidden":
                 return f"{path}: unsupported field"

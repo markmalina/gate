@@ -81,6 +81,8 @@ from app.api.personal_command_mcp import (
     personal_command_tools,
 )
 from app.api import mtproto_mcp
+from app.api.emoji_catalog import for_markdown
+from app.application.telegram_emoji import HINT as EMOJI_HINT
 from app.api.personal_sender_mcp import sender_call, sender_tools
 from app.personal_telegram.by_reader_contract import BY_READER_INPUTS
 from app.personal_telegram.sender_contract import SENDER_INPUTS
@@ -353,7 +355,9 @@ async def mcp_endpoint(
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
         if isinstance(tool_name, str) and tool_name in mtproto_mcp.TOOLS:
-            return await mtproto_mcp.call(settings, request_id, tool_name, arguments, authorization)
+            return await mtproto_mcp.call(
+                settings, request_id, tool_name, arguments, authorization, telegram,
+            )
         if tool_name == ATTACHMENT_PART_TOOL:
             return await group_attachment_part_call(settings, request_id, arguments, authorization)
         if tool_name == SAVED_MEDIA_CHUNK_TOOL:
@@ -525,6 +529,7 @@ async def mcp_endpoint(
             )
         if tool_name == "gate_save_reply_draft":
             return await _save_reply_draft_tool_result(
+                telegram=telegram,
                 request_id=request_id,
                 arguments=arguments,
                 principal=principal,
@@ -1368,7 +1373,8 @@ def _gate_get_reply_context_tool(settings: Settings) -> JsonObject:
             "Use ru:chat:<chat_id> to find the newest pending reply task and read its context "
             "in one exact, granted RU Business chat. Use the returned task UUID for paging. "
             "Return one scoped RU/BY conversation as a chronological text, voice "
-            "and attachment timeline. Attachment metadata is listed without a "
+            "and attachment timeline. Visible custom_emoji IDs have UTF-16 offsets in entities. "
+            "Attachment metadata is listed without a "
             "provider call. Immediate same-chat reply snapshots and quoted excerpts "
             "identify the original text or document, even outside the history page. "
             "Unavailable reply sources are explicit. Attachment metadata needs no "
@@ -1537,6 +1543,8 @@ def _gate_save_reply_draft_tool(settings: Settings) -> JsonObject:
             "Save proposed text with text_format=plain, markdown, or rich. Rich requires rich_content (gate.rich.v1) and omitted or empty text; supports heading, paragraph, list, blockquote, pre, table. Rich is single-message only; no series/captions. "
             "Omitting text_format keeps the legacy literal contract without a formatting preview. "
             "Markdown supports bold, italic, strike, underline, spoiler, links, code, headings, lists and quotes; unsupported or malformed syntax is rejected. "
+            + EMOJI_HINT + " Rich inline custom_emoji uses custom_emoji_id and alternative_text. "
+            "Telegram may restrict Business sending. Never silently replace with plain text. "
             "Returns exact normalized text, UTF-16 entities and versioned formatting preview/hash. "
             "Show that result before confirmation and pass its payload_sha256 to send/queue. "
             "A reply must fit 4096 UTF-16 units after conversion; no automatic splitting. "
@@ -1828,6 +1836,7 @@ def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
 
 async def _save_reply_draft_tool_result(
     *,
+    telegram: TelegramClient | None = None,
     request_id: Any,
     arguments: JsonObject,
     principal: Principal,
@@ -1873,7 +1882,9 @@ async def _save_reply_draft_tool_result(
             message="task_id must be a UUID",
         )
 
-    service = SaveReplyDraftService(SqlReplyDraftWriter(session))
+    service = SaveReplyDraftService(
+        SqlReplyDraftWriter(session), emojis=await for_markdown(arguments, telegram),
+    )
     try:
         saved = await service.execute(
             SaveReplyDraftCommand(
