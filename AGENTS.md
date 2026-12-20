@@ -67,6 +67,45 @@ NO_FINDINGS covers only fetched Git refs under its scanner rules; it cannot clea
 unreachable objects, LFS payloads or runtime data. Publication remains a separate
 owner action after review. See `docs/operations/GATE-PUBLIC-PREP.md`.
 
+### GitHub releases for recovery jobs (#1032, #1035)
+
+| Railway project / environment | Service | GitHub release branch | CLI flag |
+| --- | --- | --- | --- |
+| gate-backend / production | gate-recovery-main | `release/recovery-main` | `--scope=main` |
+| gate-mtproto-s2 / staging | gate-recovery-ru | `release/recovery-ru` | `--scope=ru` |
+
+Both use `markmalina/gate`, root `/ops/recovery`. Select one row per release.
+Keep each branch unpinned in Railway. Work advances only that branch after CI.
+Do not reconnect the source, edit settings, apply staged changes or redeploy
+manually for code updates. Gate itself and the RU worker retain their separate
+release controls.
+
+For a new recovery job, plan a separate release branch from the first deployment.
+Before provisioning, check existing services and pending changes. Reuse an existing
+resource. Keep the first run free of data access until the intended mode is verified.
+Use the normal GitHub integration, with no fixed commit in Railway. Never subscribe
+a batch job to every main push. If an infrastructure change needs approval, review
+the entire affected environment first and combine only related authorized changes.
+Check whether the change has already landed before submitting anything again.
+Never bypass mandatory approvals. Do not retry a failed job by reapplying settings.
+
+1. Check service, environment, source, start mode, pending changes and latest run.
+   Coordinate with [#988](https://github.com/markmalina/gate/issues/988).
+   A push starts the configured command. Do not promote during a backup, with
+   unknown changes, or if the command would export data without a current grant.
+2. Review the delta from the release branch. Use the full current main SHA after
+   merge. Run `node ops/recovery/promote.mjs <SHA> --scope=<main|ru>` with authenticated GitHub
+   CLI to check, then append `--publish` to promote. Alternatively, in Work use
+   the GitHub connector to verify the same main SHA, successful push CI and
+   backend job, ancestry and unchanged refs, then update only
+   the selected release branch with expected old SHA and force=false.
+   The promotion is part of the assigned release. No new Railway token is needed.
+3. Confirm the new Railway deployment has that branch and commit, then check
+   the actual job outcome. On timeout, first read back GitHub and Railway.
+   A matching branch alone proves no runtime result. Never replay a batch to
+   get a receipt. On regression stop promotion, revert by reviewed PR and CI,
+   and advance to the fixed commit without rewriting branch history.
+
 ### Production deploy route
 
 The registered Gate-only route is operational. See the
@@ -193,4 +232,3 @@ mutation requires an explicit owner decision or accepted project-to-project
 handoff. If the local pointer conflicts with Center's registry, stop
 cross-repository mutation and reconcile the pointers first.
 <!-- WORK-HIERARCHY:END -->
-

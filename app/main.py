@@ -165,6 +165,13 @@ def _start_audio_workers(
         tasks["audio_retention"] = asyncio.create_task(
             process_approved_batch(settings, database_runtime.session_factory)
         )
+    else:
+        from app.worker.audio_expiry import enabled, expiry_loop
+
+        if enabled(getattr(settings, "gate_workspace_id", "")):
+            tasks["audio_expiry_14d"] = asyncio.create_task(
+                expiry_loop(database_runtime.session_factory)
+            )
     if getattr(settings, "gate_watch_voice_enabled", False):
         tasks["watch_voice"] = asyncio.create_task(
             run_watch_voice_worker_loop(
@@ -216,6 +223,7 @@ async def _stop_workers(tasks: dict[str, asyncio.Task[None]]) -> None:
         "beta_space",
         "alpha_transcription",
         "audio_retention",
+        "audio_expiry_14d",
         "watch_wake",
         "watch_mark",
         "watch_archive",
@@ -517,4 +525,3 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
-

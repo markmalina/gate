@@ -24,9 +24,18 @@ from app.application.personal_telegram_transport import PersonalTelegramTranspor
 from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram.by_reader_contract import (
+    BY_READER_INPUTS,
+    ByDialogsQuery,
+    ByMessagesQuery,
+)
 from app.personal_telegram.by_sender_store import BySenderStore
 from app.personal_telegram.command_scope import CommandRuntimeError, personal_client_namespace
+from app.personal_telegram.dialog_catalog import read_dialog_catalog
 from app.personal_telegram.local_runtime import _confirmed_message_id
+from app.personal_telegram.ru_history import read_dialog_history
+from app.personal_telegram.ru_read_admission import RuReadAdmission, RuReadLimited
+from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.s2_enrollment_web import Config, verify_owner
 from app.personal_telegram.s2_session_vault import read_session_envelope
 from app.personal_telegram.sender_contract import (
@@ -56,6 +65,7 @@ class BySender:
         self.client_id = client_id
         self.store = BySenderStore(config.vault / "by-text.sqlite3", config.cipher, token)
         self.connection_blocked = False
+        self.read_admission = RuReadAdmission(config.vault / ".by-read-cooldown")
 
     @classmethod
     def load(cls, config: Config, env: Mapping[str, str]) -> BySender:
@@ -166,6 +176,32 @@ class BySender:
                     self.connection_blocked = True
         finally:
             os.close(lock)
+
+    async def read(
+        self, namespace: str, query: ByDialogsQuery | ByMessagesQuery,
+    ) -> dict[str, Any]:
+        owner_id = self.config.expected_owner_id
+        assert owner_id is not None
+        tokens = RxTokens(
+            hmac.digest(self.token.encode(), b"gate-by-account-read-v1", "sha256"),
+            owner_id, namespace,
+        )
+
+        async def read_page() -> dict[str, Any]:
+            async with self.connected() as client:
+                if isinstance(query, ByDialogsQuery):
+                    catalog = await read_dialog_catalog(
+                        client, query, tokens, owner_id=owner_id, by_id=None, bot_id=None,
+                        include_channel_names=True,
+                    )
+                    return {"account": "BY", **catalog.model_dump(mode="json")}
+                history = await read_dialog_history(
+                    client, query.history_query(), tokens, owner_id=owner_id,
+                    by_id=self.settings.gate_by_main_ru_user_id, bot_id=None, owner_account="by",
+                )
+                return {"account": "BY", **history.model_dump(mode="json")}
+
+        return await self.read_admission.run(read_page)
 
     async def resolve(self, client: Any, recipient: str) -> tuple[int, int]:
         from telethon import functions, types
@@ -310,19 +346,31 @@ class BySender:
 
 
 @router.post(BY_SENDER_PATH, include_in_schema=False)
-async def outbound_text(request: Request) -> dict[str, Any]:
+async def by_account(request: Request) -> dict[str, Any]:
     runtime: BySender | None = getattr(request.app.state, "by_sender", None)
     if runtime is None:
         raise HTTPException(status_code=404)
     namespace = await runtime.authorize(request)
     body = await read_mcp_payload(request, limit=32768)
     name = body.get("tool")
-    if not isinstance(name, str) or name not in SENDER_INPUTS:
+    if not isinstance(name, str):
+        raise HTTPException(status_code=422)
+    model = BY_READER_INPUTS.get(name) or SENDER_INPUTS.get(name)
+    if model is None:
         raise HTTPException(status_code=422)
     try:
-        query = SENDER_INPUTS[name].model_validate(body.get("arguments"))
+        query = model.model_validate(body.get("arguments"))
     except ValidationError:
         raise HTTPException(status_code=422) from None
+    if isinstance(query, (ByDialogsQuery, ByMessagesQuery)):
+        try:
+            return await runtime.read(namespace, query)
+        except RuReadLimited as exc:
+            return {"error": "by_reader_rate_limited", "retry_after": exc.retry_after}
+        except CommandRuntimeError as exc:
+            return {"error": str(exc)}
+        except Exception:
+            return {"error": "by_reader_unavailable"}
     assert isinstance(query, (SenderPrepare, SenderExecute, SenderResult))
     if query.account != "BY":
         raise HTTPException(status_code=422)

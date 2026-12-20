@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+from app.api import personal_product_mcp as product_api
 from app.api import ru_group_attachment as group_api
 from app.api.deps import get_db_session
 from app.api.routes import get_telegram_client
@@ -31,6 +32,7 @@ from app.personal_telegram.ru_group_attachment import (
     ATTACHMENT_PART_TOOL,
     ATTACHMENT_PATH,
     ATTACHMENT_REF_HEADER,
+    ATTACHMENT_TOOL,
     GroupAttachment,
     GroupAttachmentQuery,
     GroupAttachmentRead,
@@ -52,6 +54,7 @@ from telethon.errors import (
 from telethon.tl import functions, types
 
 _GROUP = 86753
+_PERSON = 194
 _MESSAGE_ID = 63
 _NOW = datetime(2026, 12, 9, tzinfo=UTC)
 _SIZE = 101 * MEDIA_BLOCK + 17
@@ -142,6 +145,40 @@ class TelegramGroup:
         return TelegramBlocks(chunks, lambda: self.closed.append(offset))
 
 
+class TelegramPrivateDialog(TelegramGroup):
+    unavailable = False
+    outgoing = False
+    wrong_peer = False
+    interrupted_offset: int | None = None
+
+    async def __call__(self, request):
+        assert isinstance(request, functions.users.GetFullUserRequest)
+        assert request.id == types.InputUser(_PERSON, 919)
+        return SimpleNamespace(full_user=None if self.unavailable else types.UserFull(
+            _PERSON, types.PeerSettings(), types.PeerNotifySettings(), 0,
+            noforwards_peer_enabled=self.protected,
+        ))
+
+    async def get_messages(self, peer, *, ids):
+        assert peer == types.InputPeerUser(_PERSON, 919)
+        message = await super().get_messages(types.InputPeerChannel(_GROUP, 919), ids=ids)
+        if isinstance(message, types.Message):
+            message.peer_id = types.PeerUser(_PERSON + int(self.wrong_peer))
+            message.out = self.outgoing
+        return message
+
+    def iter_download(self, location, *, offset, request_size, limit):
+        if offset == self.interrupted_offset:
+            def interrupted():
+                yield b"partial block"
+                raise OSError("synthetic transport interruption")
+
+            return TelegramBlocks(interrupted(), lambda: None)
+        return super().iter_download(
+            location, offset=offset, request_size=request_size, limit=limit,
+        )
+
+
 def _tokens(subject: str = "owner") -> RxTokens:
     return RxTokens(b"q" * 32, 101, subject)
 
@@ -151,6 +188,121 @@ async def _read(telegram, query, tokens=None):
         telegram, query, tokens or _tokens(),
         owner_id=101, by_id=None, bot_id=None, group_peer_id=None,
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("padding", [0, 10_539_000, 11_367_000])
+async def test_work_reads_and_resumes_original_private_pdf(monkeypatch, padding):
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=96, height=96)
+    if padding:
+        pdf.add_attachment("synthetic.bin", (bytes(range(251)) * (padding // 251 + 1))[:padding])
+    stream = BytesIO()
+    pdf.write(stream)
+    expected = stream.getvalue()
+    telegram = TelegramPrivateDialog(expected)
+    entry = {"kind": "person", "folder": "archive", "label": None}
+    message_ref = _tokens().encode({
+        "purpose": "ru-history-message-v1", "target": [_PERSON, entry, 919], "id": _MESSAGE_ID,
+    })
+    peer_ref = _tokens().encode({
+        "purpose": "ru-dialog-peer-v1", "peer": _PERSON, "access_hash": 919, "entry": entry,
+        "as_of": int(datetime.now(UTC).timestamp()),
+    })
+
+    async def authorize(**request):
+        allowed = request["authorization"] == "Bearer owner"
+        return SimpleNamespace(access_scope=SimpleNamespace(
+            workspace_id="mark-personal",
+            account_ids=[TELEGRAM_MARK_RU_ACCOUNT_ID] if allowed else [],
+        ))
+
+    async def bridge(_client, _settings, authorization, path, tool, query, **_kwargs):
+        assert authorization == "Bearer owner" and path == group_api.HISTORY_PATH
+        assert tool in {ATTACHMENT_TOOL, group_api.ATTACHMENT_READ}
+        try:
+            original = await _read(telegram, query)
+        except CommandRuntimeError as exc:
+            return httpx.Response(200, json={"error": str(exc)})
+        return httpx.Response(200, json=original.model_dump(exclude_none=True))
+
+    for api in (product_api, group_api):
+        monkeypatch.setattr(api, "authenticate_mcp_oauth", authorize)
+        monkeypatch.setattr(api, "_dialog_bridge_response", bridge)
+    app = create_app()
+    settings = Settings(
+        GATE_ENV="production", GATE_MCP_ENABLED=True, MCP_AUTH_MODE="oauth",
+        MCP_PUBLIC_RESOURCE_URL="https://gate-production-bab1.up.railway.app/mcp",
+        MCP_AUTHORIZATION_SERVER="https://auth.example.test/",
+        MCP_OAUTH_JWKS_URL="https://auth.example.test/.well-known/jwks.json",
+        GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN=SecretStr("q" * 43),
+    )
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_db_session] = lambda: None
+    app.dependency_overrides[get_telegram_client] = lambda: None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://gate.example.test",
+    ) as client:
+        async def call(name, arguments, owner=True):
+            reply = await client.post("/mcp", headers={
+                "Authorization": "Bearer owner" if owner else "Bearer other",
+            }, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            })
+            assert reply.status_code == 200
+            return reply.json()["result"]
+
+        selectors = {"message_ref": message_ref}
+        metadata = (await call(ATTACHMENT_TOOL, selectors))["structuredContent"]
+        second = (await call(ATTACHMENT_TOOL, {
+            "peer_ref": peer_ref, "message_id": _MESSAGE_ID,
+        }))["structuredContent"]
+        assert metadata["filename"] == "Тест.pdf" and metadata["size"] == len(expected)
+        assert metadata["version"] == second["version"]
+        assert telegram.downloads == []
+
+        ref = {"attachment_ref": metadata["attachment_ref"]}
+        assert (await call(ATTACHMENT_PART_TOOL, ref, owner=False))["isError"]
+        for flag, error in (
+            ("outgoing", "group_attachment_access_denied"),
+            ("wrong_peer", "group_attachment_message_not_found"),
+            ("protected", "group_attachment_protected_chat"),
+            ("message_protected", "group_attachment_protected_message"),
+            ("temporary", "group_attachment_protected_temporary"),
+        ):
+            setattr(telegram, flag, True)
+            for name, args in ((ATTACHMENT_TOOL, selectors), (ATTACHMENT_PART_TOOL, ref)):
+                assert (await call(name, args))["structuredContent"]["error"] == error
+            setattr(telegram, flag, False)
+        assert telegram.downloads == []
+
+        received = bytearray()
+        for offset in range(0, len(expected), ATTACHMENT_PART_BYTES):
+            request = {**ref, "offset": offset}
+            if offset == ATTACHMENT_PART_BYTES:
+                telegram.interrupted_offset = offset
+                failure = await call(ATTACHMENT_PART_TOOL, request)
+                assert failure["structuredContent"]["error"] == "group_attachment_interrupted"
+                assert len(received) == offset
+                telegram.interrupted_offset = None
+                telegram.unavailable = True
+                denied = await call(ATTACHMENT_PART_TOOL, request)
+                assert denied["structuredContent"]["error"] == "group_attachment_access_denied"
+                assert offset not in telegram.downloads
+                telegram.unavailable = False
+            part = (await call(ATTACHMENT_PART_TOOL, request))["structuredContent"]
+            assert (part["offset"], part["size"], part["version"]) == (
+                len(received), len(expected), metadata["version"],
+            )
+            data = base64.b64decode(part["data"], validate=True)
+            assert len(data) == min(ATTACHMENT_PART_BYTES, len(expected) - offset)
+            received.extend(data)
+
+    assert len(received) == len(expected)
+    assert sha256(received).digest() == sha256(expected).digest()
+    assert len(PdfReader(BytesIO(received)).pages) == 1
+    assert telegram.downloads == list(range(0, len(expected), ATTACHMENT_PART_BYTES))
 
 
 @pytest.mark.anyio

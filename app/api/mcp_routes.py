@@ -16,6 +16,9 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.owner_tasks as owner_tasks
+from app.api import owner_tasks as owner_routes
+from app.api import owner_bonus
 from app.application.dialog_snapshots import (
     CONTEXT_CHANGED_REPLY_TEXT,
     REVISION_PATTERN,
@@ -78,6 +81,7 @@ from app.api.personal_command_mcp import (
     personal_command_tools,
 )
 from app.api.personal_sender_mcp import sender_call, sender_tools
+from app.personal_telegram.by_reader_contract import BY_READER_INPUTS
 from app.personal_telegram.sender_contract import SENDER_INPUTS
 from app.api.mcp_status import build_status_snapshot, format_status_text
 from app.api.mcp_watch_voice_work import (
@@ -209,6 +213,8 @@ MCP_LEGACY_STATUS_TOOL_NAMES = [
 MCP_AUTH_MODE_TEMPORARY_BEARER = "temporary_bearer"
 MCP_AUTH_MODE_OAUTH = "oauth"
 MCP_TOOL_SCOPES = {
+    owner_tasks.NAME: owner_tasks.SCOPE,
+    owner_bonus.NAME: owner_tasks.SCOPE,
     "gate_get_status": "gate:status:read",
     "gate_list_unanswered": "gate:inbox:read",
     "gate_get_reply_context": "gate:inbox:read",
@@ -349,7 +355,9 @@ async def mcp_endpoint(
             return await group_attachment_part_call(settings, request_id, arguments, authorization)
         if tool_name == SAVED_MEDIA_CHUNK_TOOL:
             return await saved_media_chunk_call(settings, request_id, arguments, authorization)
-        if isinstance(tool_name, str) and tool_name in SENDER_INPUTS:
+        if isinstance(tool_name, str) and (
+            tool_name in SENDER_INPUTS or tool_name in BY_READER_INPUTS
+        ):
             return await sender_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and (
             tool_name in RX_INPUTS or tool_name in BY_INPUTS or tool_name in GROUP_INPUTS
@@ -392,6 +400,12 @@ async def mcp_endpoint(
                 scope=MCP_TOOL_SCOPES[tool_name],
                 error=exc.error,
                 description=exc.description,
+            )
+        if tool_name == owner_bonus.NAME:
+            return await owner_routes.sync(request_id, arguments, principal, settings, session)
+        if tool_name == owner_tasks.NAME:
+            return await owner_routes.work(
+                request_id, arguments, principal, settings, session, telegram
             )
         if tool_name == "gate_get_status":
             snapshot, calls_reasons = await build_status_snapshot(
@@ -878,6 +892,21 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
         _gate_status_tool(settings),
         _gate_list_unanswered_tool(settings),
         _gate_get_reply_context_tool(settings),
+        *(
+            [_with_security_scheme(
+                tool=dict(owner_tasks.TOOL), settings=settings, scope=owner_tasks.SCOPE
+            )]
+            if settings.mcp_auth_mode == MCP_AUTH_MODE_OAUTH and owner_routes.configured(settings)
+            else []
+        ),
+        *(
+            [_with_security_scheme(
+                tool=dict(owner_bonus.TOOL), settings=settings, scope=owner_tasks.SCOPE
+            )]
+            if settings.mcp_auth_mode == MCP_AUTH_MODE_OAUTH and owner_routes.configured(settings)
+            and owner_bonus.binding(settings.gate_owner_task_grant.get_secret_value())
+            else []
+        ),
         *work_submit_tool(settings),
         _gate_owner_reply_readiness_tool(settings),
         _gate_save_reply_draft_tool(settings),

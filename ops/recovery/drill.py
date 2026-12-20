@@ -10,9 +10,10 @@ import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import TestCase, main, skipUnless
+from unittest.mock import patch
 
 import pyrage
-from database import AUDIO, BASE, STATE, fresh_cluster, inspect_target, snapshot
+from database import AUDIO, BASE, STATE, expired_audio, fresh_cluster, inspect_target, snapshot
 from run import backup, read_small, recover
 from storage import BLOCK, CHUNK, Dropbox, Upload, freshness, rotation_plan, verify_stream
 
@@ -182,6 +183,212 @@ class Drill(TestCase):
                 report["restore_seconds"],
                 again["restore_seconds"],
             )
+
+    def test_frozen_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with fresh_cluster(root / "source") as env:
+                dsn = (
+                    f"host=127.0.0.1 port={env['PGPORT']} user=recovery "
+                    f"password={env['PGPASSWORD']} dbname=recovered sslmode=disable"
+                )
+                with inspect_target(env) as db:
+                    seed(db, "main")
+                    db.execute("CREATE SCHEMA aqub")
+                    db.execute("CREATE TABLE aqub.outside(id int primary key)")
+                    db.execute("CREATE TABLE public.cross_ref(k int REFERENCES aqub.outside)")
+                with self.assertRaisesRegex(ValueError, "cross-schema"), snapshot("main", dsn):
+                    pass
+                with inspect_target(env) as db:
+                    db.execute("DROP TABLE public.cross_ref")
+                    db.execute("CREATE VIEW public.outside_view AS SELECT id FROM aqub.outside")
+                with self.assertRaisesRegex(ValueError, "cross-schema"), snapshot("main", dsn):
+                    pass
+                with inspect_target(env) as db:
+                    db.execute("DROP VIEW public.outside_view")
+                    db.execute("CREATE SCHEMA unknown")
+                    db.execute("CREATE TABLE unknown.unexpected(id int)")
+                with self.assertRaisesRegex(ValueError, "unsupported table"), snapshot("main", dsn):
+                    pass
+                with inspect_target(env) as db:
+                    db.execute("DROP TABLE unknown.unexpected")
+                    db.execute("DROP SCHEMA unknown")
+                with self.assertRaisesRegex(ValueError, "unsupported table"), snapshot("ru", dsn):
+                    pass
+                with snapshot("main", dsn) as (meta, reader):
+                    self.assertEqual(meta["excluded_schemas"], ["aqub"])
+                    listing = subprocess.run(
+                        ["pg_restore", "--list"],
+                        input=reader.read(),
+                        capture_output=True,
+                        check=True,
+                        env=BASE,
+                    ).stdout
+                    self.assertIn(b"watch_voice_notes", listing)
+                    self.assertNotIn(b"aqub", listing)
+                report = backup(
+                    Memory(), "main", dsn, pyrage.x25519.Identity.generate().to_public(), root
+                )
+                self.assertEqual(report["transcripts"], 3)
+
+    def test_ru_journal_mixed_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Memory()
+            owner = pyrage.x25519.Identity.generate()
+            with fresh_cluster(root / "source") as env:
+                dsn = (
+                    f"host=127.0.0.1 port={env['PGPORT']} user=recovery "
+                    f"password={env['PGPASSWORD']} dbname=recovered sslmode=disable"
+                )
+                with inspect_target(env) as db:
+                    seed(db, "ru")
+                    major = db.info.server_version // 10000
+                    db.execute("""
+                        CREATE TABLE personal_command_grants(
+                            id int primary key, binding int references personal_command_bindings);
+                        INSERT INTO personal_command_grants VALUES(1,1);
+                        CREATE TABLE alembic_version(version_num text primary key);
+                        INSERT INTO alembic_version VALUES ('0128_gate_personal_readback');
+                        CREATE TABLE watch_voice_notes(id int PRIMARY KEY, extra text);
+                        INSERT INTO watch_voice_notes VALUES(1,'excluded');
+                        CREATE TABLE other_items(id int PRIMARY KEY);
+                    """)
+                with self.assertRaisesRegex(ValueError, "session boundary"), snapshot("ru", dsn):
+                    pass
+                target = ("127.0.0.1", "recovered", "recovery", major, env["PGPORT"])
+                with patch("database.RU_SOURCE", target):
+                    with self.assertRaisesRegex(ValueError, "RU source"), snapshot("main", dsn):
+                        pass
+                    report = backup(store, "ru", dsn, owner.to_public(), root)
+                    self.assertEqual((report["tables"], report["rows"]), (4, 4))
+                    pin = {k: report[k] for k in ("key", "manifest", "scope")}
+                    meta = read_small(store, pin["key"] + ".manifest.age", pin["manifest"], owner)
+                    self.assertEqual(meta["ru_journal_migration"], "0128_gate_personal_readback")
+                    self.assertEqual(
+                        set(meta["proof"]["tables"]),
+                        {
+                            "personal_command_bindings",
+                            "personal_command_operations",
+                            "personal_command_attempts",
+                            "personal_command_grants",
+                        },
+                    )
+                    for statement, reason in [
+                        ("UPDATE alembic_version SET version_num='unknown'", "RU migration"),
+                        ("CREATE TABLE personal_ru_event_deliveries(id int)", "journal layout"),
+                        ("CREATE TABLE personal_command_extra(id int)", "journal layout"),
+                        (
+                            "ALTER TABLE other_items ADD FOREIGN KEY (id)"
+                            " REFERENCES personal_command_operations(id)",
+                            "journal dependency",
+                        ),
+                        (
+                            "ALTER TABLE personal_command_grants ADD FOREIGN KEY (id)"
+                            " REFERENCES watch_voice_notes(id)",
+                            "journal dependency",
+                        ),
+                    ]:
+                        with self.subTest(statement=statement), inspect_target(env) as db:
+                            db.execute(statement)
+                            db.commit()
+                            try:
+                                with (
+                                    self.assertRaisesRegex(ValueError, reason),
+                                    snapshot("ru", dsn),
+                                ):
+                                    pass
+                            finally:
+                                if statement.startswith("UPDATE"):
+                                    db.execute(
+                                        "UPDATE alembic_version "
+                                        "SET version_num='0128_gate_personal_readback'"
+                                    )
+                                elif statement.startswith("CREATE"):
+                                    db.execute("DROP TABLE " + statement.split()[2].split("(")[0])
+                                else:
+                                    name = statement.split()[2]
+                                    db.execute(f"ALTER TABLE {name} DROP CONSTRAINT {name}_id_fkey")
+            self.assertEqual(recover(store, pin, owner, root / "owner", root)["rows"], 4)
+
+    def test_owner_expired_audio(self):
+        stamp = "2026-10-19T13:52:00+03:00"
+        received = datetime.fromisoformat(stamp) - timedelta(seconds=1)
+        marker = dict(
+            disposition="gate_expired_60d_v1",
+            reason="Удалён как неактуальный для очистки базы",
+            row="1",
+            size_bytes=99,
+            sha256="d" * 64,
+            cutoff=stamp,
+            deleted_at="2026-12-18T10:52:01+00:00",
+        )
+        auto = marker | dict(
+            disposition="gate_expired_14d_v1",
+            cutoff="2026-12-04T10:52:01+00:00",
+        )
+        self.assertTrue(expired_audio(auto, "1", 99, "d" * 64, received))
+        for bad in (dict(cutoff=stamp), dict(cutoff=""), dict(size_bytes=8), dict(row="9")):
+            with self.assertRaises(ValueError):
+                expired_audio(auto | bad, "1", 99, "d" * 64, received)
+        with self.assertRaises(ValueError):
+            expired_audio(auto, "1", 99, "d" * 64, datetime.fromisoformat(auto["cutoff"]))
+        self.assertFalse(expired_audio({"file_id": "id:test"}, "1", 99, "d" * 64, received))
+        for changes in (
+            dict(row="2"),
+            dict(sha256="e" * 64),
+            dict(size_bytes=8),
+            dict(file_id="id:test"),
+            dict(reason=""),
+            dict(disposition="wrong"),
+            dict(cutoff="2026-10-21"),
+            dict(deleted_at="2026-12-18T10:51:59+00:00"),
+        ):
+            with self.assertRaises(ValueError):
+                expired_audio(marker | changes, "1", 99, "d" * 64, received)
+        with self.assertRaises(ValueError):
+            expired_audio(marker, "1", 99, "d" * 64, datetime.fromisoformat(stamp))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = pyrage.x25519.Identity.generate()
+            store = Memory()
+            with fresh_cluster(root / "source") as env:
+                dsn = (
+                    f"host=127.0.0.1 port={env['PGPORT']} user=recovery "
+                    f"password={env['PGPASSWORD']} dbname=recovered sslmode=disable"
+                )
+                with inspect_target(env) as db:
+                    seed(db, "main")
+                    for table in AUDIO:
+                        db.execute(
+                            f"ALTER TABLE {table} ADD COLUMN received_at timestamptz,"
+                            " ADD COLUMN original_receipt jsonb"
+                        )
+                        if table != "telegram_voice_archives":
+                            names = (
+                                "source_file_id,source_revision,source_account_id,workspace_key,source_path"
+                                if table == "phone_call_recordings"
+                                else "file_id,revision,account_id,workspace_key,source_path"
+                            )
+                            for name in names.split(","):
+                                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} text")
+                        db.execute(
+                            f"UPDATE {table} SET data=NULL, received_at=%s,"
+                            " original_receipt=(%s::jsonb || "
+                            "jsonb_build_object('sha256',sha256,'size_bytes',size_bytes))",
+                            (
+                                received,
+                                json.dumps(auto if table == "phone_call_recordings" else marker),
+                            ),
+                        )
+                    db.execute("UPDATE phone_call_recordings SET transcript_text=NULL")
+                report = backup(store, "main", dsn, owner.to_public(), root)
+                self.assertEqual(
+                    (report["expired_audio"], report["external_only"], report["transcripts"]),
+                    (3, 0, 2),
+                )
+            pin = {k: report[k] for k in ("key", "manifest", "scope")}
+            self.assertEqual(recover(store, pin, owner, root / "offline", root)["expired_audio"], 3)
 
     def test_roundtrip(self):
         for scope in ("main", "ru"):

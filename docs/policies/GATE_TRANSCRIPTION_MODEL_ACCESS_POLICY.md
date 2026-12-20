@@ -29,7 +29,9 @@ transcription adapters use `https://mtls.auth.openai.com/oauth/token` for
 identity exchange without audio and send audio only to
 `https://mtls.api.openai.com/v1/audio/transcriptions`. Both calls verify
 the OpenAI server and present the same Gate client certificate.
-The mapping is limited to the project service account and Audio API requests.
+The mapping is limited to the project service account. As of 2026-12-16 it
+also grants Responses Write for the separately approved Gate owner tasks
+policy (gate-owner-tasks-v2). Audio adapters remain audio-only.
 The service cannot fall back to an API key when certificate mode is enabled.
 
 Configure `OPENAI_TRANSCRIPTION_WIF_PROVIDER_ID` and
