@@ -1,0 +1,346 @@
+"""Both workers behind the real Work router, using only synthetic Telegram fixtures."""
+
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+from time import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from app.api import mcp_routes, mtproto_mcp
+from app.core.config import Settings, get_settings
+from app.core.mcp_security import AccessScope, Principal
+from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram import by_sender_worker, product_bridge
+from app.personal_telegram.by_sender_worker import BySender
+from app.personal_telegram.cloud_worker import TelegramApplication
+from app.personal_telegram.dialog_catalog import CatalogEntry, make_dialog_card
+from app.personal_telegram.mtproto import Session
+from app.personal_telegram.mtproto_contract import INPUTS, PREFIX, READS, TOOLS
+from app.personal_telegram.ru_read_admission import RuReadAdmission
+from app.personal_telegram.ru_text_telegram import TelegramRuText
+from app.personal_telegram.rx_operations import RxTokens
+from app.personal_telegram.s2_enrollment_web import Config
+from app.personal_telegram.sender_contract import BY_SENDER_ORIGIN, GATE_MCP_RESOURCE, OWNER_SCOPE
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from jsonschema import Draft202012Validator
+from pydantic import SecretStr
+
+from test_personal_by_dialog import journal as journal_fixture
+from test_personal_ru_history import BY, GROUP, OWNER
+from test_personal_ru_text import Telegram
+from test_ru_group_attachment import _MESSAGE_ID, _PERSON, TelegramPrivateDialog
+
+journal = journal_fixture
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+def settings():
+    return Settings.model_validate({
+        "GATE_ENV": "production", "GATE_MCP_ENABLED": True, "MCP_AUTH_MODE": "oauth",
+        "MCP_PUBLIC_RESOURCE_URL": GATE_MCP_RESOURCE,
+        "MCP_AUTHORIZATION_SERVER": "https://fixture.invalid",
+        "MCP_OAUTH_JWKS_URL": "https://fixture.invalid/jwks",
+        "GATE_PERSONAL_PRODUCT_BRIDGE_TOKEN": "A" * 43,
+        "GATE_PERSONAL_BY_SENDER_BRIDGE_TOKEN": "B" * 43,
+        "GATE_PERSONAL_OWNER_MEDIA_TOOLS_ENABLED": True, "GATE_SEND_ENABLED": True,
+    })
+
+
+def test_parity_and_schema():
+    tools = {item["name"]: item for item in mtproto_mcp.tools(settings())}
+    assert set(tools) == set(TOOLS)
+    assert set(READS) == set(mtproto_mcp.OUTPUTS)
+    legacy = mcp_routes.mcp_tool_catalog(settings())
+    for item in legacy:
+        name = item["name"]
+        if name.startswith("gate_personal_ru_"):
+            assert name.removeprefix("gate_personal_ru_").removeprefix("group_") in INPUTS
+    for name, tool in tools.items():
+        schema = tool["inputSchema"]
+        Draft202012Validator.check_schema(schema)
+        assert "account" in schema["required"]
+        assert schema["properties"]["account"]["enum"] == ["RU", "BY"]
+        assert tool["annotations"]["readOnlyHint"] == (not name.endswith("_execute"))
+        if "files" in schema["properties"]:
+            assert tool["_meta"]["openai/fileParams"] == ["files"]
+
+
+@pytest.mark.anyio
+async def test_two_workers_one_work_interface(tmp_path, monkeypatch, journal):
+    config = settings()
+    providers = {"RU": Telegram(), "BY": Telegram()}
+    by_config = Config(
+        TelegramApplication(17, "a" * 32), "", "A" * 43, Fernet(Fernet.generate_key()),
+        BY_SENDER_ORIGIN, tmp_path, account="BY", expected_owner_id=OWNER,
+    )
+
+    class ConnectedBy(BySender):
+        @asynccontextmanager
+        async def connected(self):
+            yield providers["BY"]
+
+    async def authorize(**kwargs):
+        assert kwargs["required_scope"] == OWNER_SCOPE
+        assert kwargs["authorization"] == "Bearer fixture"
+        return Principal(
+            "fixture-owner", "oauth2", frozenset({OWNER_SCOPE}),
+            AccessScope("mark-personal", frozenset({TELEGRAM_MARK_RU_ACCOUNT_ID}), frozenset()),
+            oauth_issuer="https://fixture.invalid", oauth_client_id="fixture-client",
+        )
+
+    for module in (mtproto_mcp, by_sender_worker, product_bridge):
+        monkeypatch.setattr(module, "authenticate_mcp_oauth", authorize)
+    worker = FastAPI()
+    worker.include_router(by_sender_worker.router)
+    worker.state.by_sender = ConnectedBy(
+        by_config, config, "B" * 43, "fixture-owner", "fixture-client",
+    )
+    ru = FastAPI()
+    ru.include_router(product_bridge.router)
+
+    async def verified():
+        return None
+
+    async def run(action, **kw):
+        return await providers["RU"].run(action)
+
+    monkeypatch.setattr(journal.store, "_principal", lambda *_: "owner")
+    ru.state.personal_product = product_bridge.ProductRuntime(
+        SimpleNamespace(
+            for_client=lambda _: None, store=journal.store, check_binding=verified,
+            _read_worker=lambda *_: SimpleNamespace(ru_text_once=run),
+        ),
+        SimpleNamespace(
+            bridge_token=SecretStr("A" * 43), dialog_catalog_enabled=True,
+            ru_text_enabled=True, ru_history_enabled=True, oauth_settings=lambda: None,
+            oauth_owner_subject=None, expected_provider_owner=OWNER, by_peer_id=BY,
+            rx_bot_id=None, ru_channel_grant=None, rx_file_hosts=(), group_peer_id=-GROUP,
+            key=lambda purpose: base64.urlsafe_b64encode(b"k" * 32),
+        ),
+        asyncio.Event(), {},
+    )
+    work = FastAPI()
+    work.include_router(mcp_routes.router)
+    work.dependency_overrides[get_settings] = lambda: config
+    work.dependency_overrides[mcp_routes.get_db_session] = object
+    work.dependency_overrides[mcp_routes.get_telegram_client] = object
+
+    async def route(request):
+        app = {BY_SENDER_ORIGIN: worker, mtproto_mcp.BRIDGE_ORIGIN: ru}[
+            "https://" + request.url.host
+        ]
+        return await httpx.ASGITransport(app=app).handle_async_request(request)
+
+    monkeypatch.setattr(mtproto_mcp, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(route), **kwargs,
+        ), HTTPError=httpx.HTTPError,
+    ))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=work), base_url="https://work.invalid",
+    ) as client:
+        async def call(op, **args):
+            response = await client.post("/mcp", json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": PREFIX + op, "arguments": args},
+            }, headers={"Authorization": "Bearer fixture"})
+            return response.json()["result"]["structuredContent"]
+
+        assert (await call("saved"))["error"] == "mtproto_account_required"
+        receipts = {}
+        for account, other in [("RU", "BY"), ("BY", "RU")]:
+            saved = await call("saved", account=account)
+            assert saved["account"] == account
+            peer = saved["peer_ref"]
+            bad = await call("text_prepare", account=other, peer_ref=peer,
+                             request_key="wrong", text="denied")
+            assert "error" in bad
+            draft = await call("text_prepare", account=account, peer_ref=peer, request_key="one",
+                               text_format="markdown", text="**synthetic**")
+            assert draft["account"] == account and draft["entities"][0]["type"] == "bold"
+            assert "error" in await call("text_execute", account=other, approval=draft["approval"])
+            sent = await call("text_execute", account=account, approval=draft["approval"])
+            assert sent["state"] == "succeeded", sent
+            assert await call("text_execute", account=account, approval=draft["approval"]) == sent
+            assert len(providers[account].sent) == 1
+            receipts[account] = draft["operation_id"]
+            assert await call("text_result", account=account,
+                              operation_id=receipts[account]) == sent
+            assert "error" in await call("text_result", account=other,
+                                         operation_id=receipts[account])
+            page = await call("messages", account=account, message_ref=sent["message_ref"],
+                              owner_view=True)
+            assert page["items"][0]["text"] == "synthetic"
+            assert page["items"][0]["author"] == account.lower()
+        assert receipts["RU"] != receipts["BY"]
+        assert b"synthetic" not in (tmp_path / "by-operations.sqlite3").read_bytes()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("account", ["RU", "BY"])
+async def test_download_original_rechecks_protection(account):
+    data = b"synthetic PDF"
+    tg = TelegramPrivateDialog(original=data)
+    tg.outgoing = True
+    refs = RxTokens(account.encode() * 16, OWNER, "test")
+    peer = make_dialog_card(_PERSON, CatalogEntry(kind="person", folder="main", label=None),
+                            refs, int(time()), access_hash=919)
+
+    async def connect(action):
+        return await action(TelegramRuText(tg, owner_id=OWNER, by_id=None, group_id=None))
+
+    session = Session(account, OWNER, "test", refs, None, connect, RuReadAdmission(), ())
+    query = INPUTS["attachment"](peer_ref=peer.peer_ref, message_id=_MESSAGE_ID)
+    meta = await session.run("attachment", query, None)
+    block = INPUTS["attachment_part"](attachment_ref=meta["attachment_ref"])
+    result = await session.run("attachment_part", block, None)
+    assert base64.b64decode(result["data"]) == data and result["version"] == meta["version"]
+    tg.protected = True
+    with pytest.raises(RuntimeError, match="protected"):
+        await session.run("attachment_part", block, None)
+    assert tg.downloads == [0]
+
+
+@asynccontextmanager
+async def store_for(account, tmp_path, journal):
+    from uuid import uuid4
+
+    from app.personal_telegram.by_journal import ByScope, by_store
+
+    if account == "BY":
+        async with by_store(tmp_path / "ops", ByScope(uuid4(), "owner"),
+                            Fernet.generate_key()) as store:
+            yield store
+    else:
+        yield journal.store
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("account", ["RU", "BY"])
+async def test_forward_and_reply(account, journal, tmp_path):
+    from telethon.tl import types
+
+    from test_personal_ru_forward import BY_PEER, SOURCE, ForwardTelegram
+    from test_personal_ru_history import NOW, target, tokens
+
+    class Groups(ForwardTelegram):
+        async def get_entity(self, peer):
+            if isinstance(peer, types.InputPeerChat):
+                return types.Chat(GROUP, "Synthetic", types.ChatPhotoEmpty(), 2, NOW, 1)
+            return await super().get_entity(peer)
+
+    tg = Groups()
+    session = Session(account, OWNER, "test", tokens(), lambda _: b"s" * 32, tg.run,
+                      RuReadAdmission(), ())
+    async with store_for(account, tmp_path, journal) as store:
+        async def run(name, **args):
+            return await session.run(name, INPUTS[name](**args), store)
+
+        source = target(SOURCE, "group")
+        peer = target(BY_PEER, "person")
+        page = await run("messages", peer_ref=source, owner_view=True)
+        reference = next(item["message_ref"] for item in page["items"]
+                         if item["message_id"] == 13)
+        preview = await run("forward_prepare", peer_ref=peer, message_refs=[reference],
+                            request_key="one")
+        assert preview["account"] == account
+        receipt = await run("text_execute", approval=preview["approval"])
+        assert receipt["state"] == "succeeded", receipt
+        assert await run("text_execute", approval=preview["approval"]) == receipt
+        assert len(tg.forwards) == 1
+        draft = await run("text_prepare", peer_ref=source, text="reply", reply_to=reference,
+                          request_key="two", require_owner_pair=True)
+        assert draft["reply_to"] == 13 and draft["account"] == account
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("account", ["RU", "BY"])
+@pytest.mark.parametrize("lost", [False, True])
+async def test_media_admission_and_replay(account, lost, tmp_path, journal, monkeypatch):
+    from hashlib import sha256
+
+    from app.personal_telegram import mtproto_media
+    from app.personal_telegram.rx_telegram import Upload
+    from telethon.tl import functions, types
+
+    from test_personal_ru_history import NOW, message, target, tokens
+
+    class Files(Telegram):
+        async def upload_file(self, data, *, file_name):
+            assert data == b"original"
+            return types.InputFile(1, 1, file_name, "fixture")
+
+        async def __call__(self, request):
+            if not isinstance(request, functions.messages.SendMediaRequest):
+                return await super().__call__(request)
+            self.sent.append(request)
+            if lost:
+                raise TimeoutError
+            self.rows.append(message(200, types.PeerUser(BY), out=True, text=request.message,
+                                     media=types.MessageMediaDocument()))
+            return types.UpdateShortSentMessage(200, 1, 1, NOW)
+
+    body = b"original"
+
+    async def files(query, hosts):
+        return [Upload("test.pdf", "application/pdf", sha256(body).hexdigest(), body)]
+
+    monkeypatch.setattr(mtproto_media, "download_work_files", files)
+    tg = Files()
+    session = Session(account, OWNER, "test", tokens(), lambda _: b"r" * 32, tg.run,
+                      RuReadAdmission(), ())
+    async with store_for(account, tmp_path, journal) as store:
+        async def run(name, **args):
+            return await session.run(name, INPUTS[name](**args), store)
+
+        params = dict(
+            peer_ref=target(types.PeerUser(BY), "person"), request_key="media-test",
+            payload={"kind": "document", "text": "test"},
+            files=[{"download_url": "https://files.oaiusercontent.com/fixture?key=1",
+                    "file_id": "file_fixture", "file_name": "test.pdf"}],
+        )
+        draft = await run("media_prepare", **params)
+        assert draft["files"][0]["size"] == len(body)
+        params["approval"] = draft["approval"]
+        body = b"changed"
+        with pytest.raises(RuntimeError, match="approval_changed"):
+            await run("media_execute", **params)
+        assert tg.sent == []
+        body = b"original"
+        receipt = await run("media_execute", **params)
+        assert receipt["state"] == ("unknown" if lost else "succeeded"), receipt
+        assert await run("media_execute", **params) == receipt
+        assert await run("media_result", operation_id=draft["operation_id"]) == receipt
+        assert len(tg.sent) == 1
+
+
+def test_no_new_single_account_personal_commands():
+    # Keep backwards-compatible fixed contracts. New personal operations must
+    # use the shared registry even if both adapters use different storage.
+    import ast
+    from pathlib import Path
+
+    existing = {
+        "by_dialogs", "by_messages", "by_prepare", "by_read", "by_execute", "by_result",
+        "ru_messages", "ru_dialogs", "ru_inbox", "ru_members", "ru_common_groups",
+        "ru_group_attachment", "ru_group_attachment_read", "ru_group_attachment_part",
+        "ru_channel_posts", "ru_channel_summary", "ru_text_prepare", "ru_text_execute",
+        "ru_text_result", "ru_forward_prepare", "ru_document_prepare", "ru_document_execute",
+        "ru_document_result", "ru_video_prepare", "ru_video_execute", "ru_video_result",
+    }
+    names = {
+        node.value.removeprefix("gate_personal_")
+        for path in Path("app").rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        and node.value.startswith(("gate_personal_ru_", "gate_personal_by_"))
+        and node.value.isidentifier() and not node.value.endswith("_")
+    }
+    assert names <= existing

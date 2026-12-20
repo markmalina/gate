@@ -987,7 +987,9 @@ async def _read_history(
                 raise CommandRuntimeError("inbox_boundary_outside_selection")
             boundary_dialog = await resolve_history_target(
                 client, selected_target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
+                owner_view=query.owner_view,
             )
+            boundary_dialog = replace(boundary_dialog, owner_account=owner_account)
             anchor = _project(
                 boundary_dialog, await exact_message(client, boundary_dialog, message_id), tokens,
             )
@@ -1213,19 +1215,22 @@ read_ru_history = read_dialog_history
 async def read_ru_inbox(
     client: Any, requested: InboxQuery, tokens: RxTokens, *, owner_id: int,
     by_id: int | None, bot_id: int | None, group_peer_id: int | None = None,
+    owner_account: OwnerAccount = "ru", owner_view: bool = False,
 ) -> InboxPage:
     from telethon.errors import RPCError
 
     snapshot_at = datetime.now(UTC)
     try:
         query = requested.history_query(snapshot_at)
+        if owner_view and not query.cursor:
+            query = query.model_copy(update={"owner_view": True})
     except ValueError:
         raise CommandRuntimeError("inbox_period_invalid") from None
     inbox = InboxScan(snapshot_at, requested.timezone, requested.after_message_ref)
     try:
         history = await _read_history(
             client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
-            group_peer_id=group_peer_id, inbox=inbox,
+            group_peer_id=group_peer_id, inbox=inbox, owner_account=owner_account,
         )
     except RPCError as error:
         if _is_access_error(error):

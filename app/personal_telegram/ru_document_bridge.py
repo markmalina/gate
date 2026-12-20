@@ -125,7 +125,8 @@ class RuDocumentBridge:
                     for file, caption in zip(manifest, captions, strict=True)
                 ],
                 "receipt": {
-                    "action": self.action, "account": "RU", "target_ref": query.peer_ref,
+                    "action": self.action, "account": self.journal.account,
+                    "target_ref": query.peer_ref,
                     "peer_kind": self.peer_kind, "recipient": recipient,
                 },
             })

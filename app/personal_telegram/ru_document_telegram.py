@@ -28,6 +28,8 @@ class TelegramRuDocuments:
         from telethon.tl import types  # type: ignore[import-untyped]
 
         kind = "person" if self.video else "bot"
+        if target.peer_id == self.telegram.excluded_id:
+            raise CommandRuntimeError("by_sender_recipient_excluded")
         if target.entry.kind != kind:
             raise CommandRuntimeError(
                 "ru_video_person_required" if self.video else "ru_document_bot_required"
@@ -39,6 +41,10 @@ class TelegramRuDocuments:
             or user.deleted or user.id != target.peer_id
         ):
             raise CommandRuntimeError("ru_text_peer_unavailable")
+        if self.telegram.excluded_username and (
+            "@" + (user.username or "").casefold()
+        ) == self.telegram.excluded_username.casefold():
+            raise CommandRuntimeError("by_sender_recipient_excluded")
         return dialog, {
             "username": user.username,
             "display_name": " ".join(

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RU_RELEASE, TARGETS } from "./gate-deploy.mjs";
+import { BY_RELEASE, RU_RELEASE, TARGETS } from "./gate-deploy.mjs";
 
 const SHA = /^[0-9a-f]{40}$/u;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -45,8 +45,10 @@ export function verifySource(context) {
 export function verifyReleaseReceipt({ receiptBytes, digestBytes, outputDigest, outputResult, context }) {
   const approved = verifySource(context);
   const target = context.target ?? "gate";
-  requireCheck(target === "gate" || target === RU_RELEASE.target);
-  const service = target === "gate" ? TARGETS.gate : RU_RELEASE;
+  requireCheck(target === "gate" || target === RU_RELEASE.target || target === BY_RELEASE.target);
+  const deployed = target === BY_RELEASE.target ? context.packageSha : approved;
+  requireCheck(SHA.test(deployed ?? ""));
+  const service = target === "gate" ? TARGETS.gate : target === BY_RELEASE.target ? BY_RELEASE : RU_RELEASE;
   const environment = target === "gate" ? "production" : RU_RELEASE.environment;
   requireCheck(typeof context.runId === "string" && RUN_ID.test(context.runId));
   requireCheck(Buffer.isBuffer(receiptBytes) && receiptBytes.length > 0
@@ -82,7 +84,7 @@ export function verifyReleaseReceipt({ receiptBytes, digestBytes, outputDigest, 
   requireCheck(exactKeys(deployment, DEPLOYMENT_KEYS)
     && deployment.name === target && deployment.repository === "markmalina/gate"
     && deployment.serviceId === service.serviceId
-    && deployment.sha === approved && deployment.status === "SUCCESS"
+    && deployment.sha === deployed && deployment.status === "SUCCESS"
     && typeof deployment.deploymentId === "string" && UUID.test(deployment.deploymentId));
   return receipt;
 }
@@ -114,6 +116,7 @@ export function verifyReceiptFiles(environment = process.env) {
       checkedOutSha: environment.CHECKED_OUT_SHA,
       runId: environment.RUN_ID,
       target: environment.APPROVED_TARGET,
+      packageSha: environment.GATE_BY_PACKAGE_SHA,
     },
   });
 }

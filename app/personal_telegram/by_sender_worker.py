@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import json
 import os
 import re
 import secrets
 import sqlite3
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, HTTPException, Request
@@ -24,6 +26,7 @@ from app.application.personal_telegram_transport import PersonalTelegramTranspor
 from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram.by_journal import ByScope, by_store
 from app.personal_telegram.by_reader_contract import (
     BY_READER_INPUTS,
     ByDialogsQuery,
@@ -33,8 +36,15 @@ from app.personal_telegram.by_sender_store import BySenderStore
 from app.personal_telegram.command_scope import CommandRuntimeError, personal_client_namespace
 from app.personal_telegram.dialog_catalog import read_dialog_catalog
 from app.personal_telegram.local_runtime import _confirmed_message_id
+from app.personal_telegram.mtproto import Session as MtSession
+from app.personal_telegram.mtproto_contract import INPUTS as MT_INPUTS
+from app.personal_telegram.mtproto_contract import PATH as MT_PATH
+from app.personal_telegram.mtproto_contract import READS
 from app.personal_telegram.ru_history import read_dialog_history
 from app.personal_telegram.ru_read_admission import RuReadAdmission, RuReadLimited
+from app.personal_telegram.ru_text_telegram import TelegramRuText
+from app.personal_telegram.rx_bridge import safe_code
+from app.personal_telegram.rx_contract import valid_work_file_host
 from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.s2_enrollment_web import Config, verify_owner
 from app.personal_telegram.s2_session_vault import read_session_envelope
@@ -203,6 +213,41 @@ class BySender:
 
         return await self.read_admission.run(read_page)
 
+    async def shared(
+        self, namespace: str, name: str, arguments: Any, file_hosts: tuple[str, ...],
+    ) -> dict[str, Any]:
+        owner = self.config.expected_owner_id
+        assert owner is not None
+        query = MT_INPUTS[name].model_validate(arguments)
+
+        def key(purpose: str) -> bytes:
+            return hmac.digest(self.token.encode(), ("mtproto-by-v1/" + purpose).encode(), "sha256")
+
+        async def use_by[T](action: Callable[[TelegramRuText], Awaitable[T]]) -> T:
+            async with self.connected() as client:
+                tg = TelegramRuText(
+                    client, owner_id=owner, by_id=self.settings.gate_by_main_ru_user_id,
+                    group_id=None,
+                )
+                tg.excluded_id = self.settings.gate_by_excluded_user_id
+                tg.excluded_username = self.settings.gate_by_excluded_username.get_secret_value()
+                return await action(tg)
+
+        session = MtSession(
+            "BY", owner, namespace,
+            RxTokens(hmac.digest(self.token.encode(), b"gate-by-account-read-v1", "sha256"),
+                     owner, namespace),
+            key, use_by, self.read_admission,
+            file_hosts,
+        )
+        if name in READS:
+            return await session.run(name, query, None)
+        scope = ByScope(uuid5(NAMESPACE_URL, f"gate/mtproto/by/{owner}"),
+                        sha256(self.owner.encode()).hexdigest())
+        async with by_store(self.config.vault / "by-operations.sqlite3", scope,
+                            base64.urlsafe_b64encode(key("journal"))) as store:
+            return await session.run(name, query, store)
+
     async def resolve(self, client: Any, recipient: str) -> tuple[int, int]:
         from telethon import functions, types
 
@@ -343,6 +388,32 @@ class BySender:
             except Exception:
                 pass
         return self.store.public(row)
+
+
+@router.post(MT_PATH, include_in_schema=False)
+async def mtproto_by(request: Request) -> dict[str, Any]:
+    runtime: BySender | None = getattr(request.app.state, "by_sender", None)
+    if runtime is None:
+        raise HTTPException(status_code=404)
+    namespace = await runtime.authorize(request)
+    body = await read_mcp_payload(request, limit=512 * 1024)
+    name = body.get("tool")
+    if not isinstance(name, str) or name not in MT_INPUTS or set(body) != {"tool", "arguments"}:
+        raise HTTPException(status_code=422)
+    try:
+        async with asyncio.timeout(44):
+            hosts = tuple(request.headers.get("X-Gate-Work-Hosts", "").split(","))
+            if isinstance(body["arguments"], dict) and body["arguments"].get("files"):
+                if not all(valid_work_file_host(host) for host in hosts):
+                    raise HTTPException(422)
+            value = await runtime.shared(namespace, name, body["arguments"], hosts)
+            return {**value, "account": "BY"}
+    except RuReadLimited as limited:
+        return {"error": "mtproto_rate_limited", "retry_after": limited.retry_after}
+    except CommandRuntimeError as exc:
+        return {"error": safe_code(exc)}
+    except Exception:
+        return {"error": "mtproto_unavailable"}
 
 
 @router.post(BY_SENDER_PATH, include_in_schema=False)

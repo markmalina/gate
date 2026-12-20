@@ -13,7 +13,7 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -217,11 +217,16 @@ class ClaimedCommand:
     permit: OperationPermit | None
 
 
+class PayloadScope(Protocol):
+    @property
+    def binding_id(self) -> UUID: ...
+
+
 class CommandPayloadCipher:
     def __init__(self, key: bytes) -> None:
         self._fernet = Fernet(key)
 
-    def seal(self, scope: RuCommandScope, operation_id: UUID, payload: dict[str, Any]) -> bytes:
+    def seal(self, scope: PayloadScope, operation_id: UUID, payload: dict[str, Any]) -> bytes:
         return self._fernet.encrypt(
             json.dumps(
                 {
@@ -237,7 +242,7 @@ class CommandPayloadCipher:
         )
 
     def unseal(
-        self, scope: RuCommandScope, operation_id: UUID, ciphertext: bytes
+        self, scope: PayloadScope, operation_id: UUID, ciphertext: bytes
     ) -> dict[str, Any]:
         try:
             data = json.loads(self._fernet.decrypt(ciphertext))

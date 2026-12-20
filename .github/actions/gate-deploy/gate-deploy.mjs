@@ -43,7 +43,15 @@ export const RU_RELEASE = Object.freeze({
   workflowFile: "ru-worker-release.yml",
 });
 
+export const BY_RELEASE = Object.freeze({
+  ...RU_RELEASE,
+  target: "gate-by",
+  serviceId: "e0e0f983-25b1-40f6-8822-fc29e63f5420",
+  workflowFile: "by-worker-release.yml",
+});
+
 function releaseTarget(value) {
+  if (value === BY_RELEASE.target) return BY_RELEASE;
   return value === RU_RELEASE.target ? RU_RELEASE : TARGETS[exactTarget(value)];
 }
 
@@ -90,21 +98,24 @@ export function selectedTargets(value) {
 
 export function validateRuntime(environment) {
   const target = releaseTarget(environment.AGENT_OPS_DEPLOY_TARGET);
-  const ru = target === RU_RELEASE;
-  const workflowFile = ru ? RU_RELEASE.workflowFile : "ops-deploy.yml";
+  const worker = target === RU_RELEASE || target === BY_RELEASE;
+  if (target === BY_RELEASE && !SHA_RE.test(environment.GATE_BY_PACKAGE_SHA ?? "")) {
+    fail("E_SOURCE_SHA", "trusted-trigger");
+  }
+  const workflowFile = worker ? target.workflowFile : "ops-deploy.yml";
   const expected = {
     AGENT_OPS_CALLER_REPOSITORY: "markmalina/gate",
     AGENT_OPS_REF: "refs/heads/main",
     AGENT_OPS_WORKFLOW_REF: `markmalina/gate/.github/workflows/${workflowFile}@refs/heads/main`,
     AGENT_OPS_RUN_ATTEMPT: "1",
-    ...(ru ? {} : { AGENT_OPS_ACTOR: "markmalina", AGENT_OPS_ACTOR_ID: "23397294" }),
+    ...(worker ? {} : { AGENT_OPS_ACTOR: "markmalina", AGENT_OPS_ACTOR_ID: "23397294" }),
     AGENT_OPS_EXECUTOR_REPOSITORY: "markmalina/gate",
     AGENT_OPS_CALLER_REPOSITORY_ID: "1293746267",
   };
   for (const [name, value] of Object.entries(expected)) {
     if (environment[name] !== value) fail("E_TRUSTED_TRIGGER", "trusted-trigger");
   }
-  if (ru ? environment.AGENT_OPS_EVENT_NAME !== "workflow_run"
+  if (worker ? environment.AGENT_OPS_EVENT_NAME !== "workflow_run"
     : !new Set(["issue_comment", "workflow_dispatch"]).has(environment.AGENT_OPS_EVENT_NAME)) {
     fail("E_TRUSTED_TRIGGER", "trusted-trigger");
   }
@@ -115,10 +126,11 @@ export function validateRuntime(environment) {
   }
   if (!NUMERIC_RE.test(environment.AGENT_OPS_RUN_ID ?? "")) fail("E_TRANSACTION", "trusted-trigger");
   if (!SHA_RE.test(environment.AGENT_OPS_EXPECTED_SOURCE_SHA ?? "")) fail("E_SOURCE_SHA", "trusted-trigger");
-  if (ru && environment.AGENT_OPS_EXPECTED_SOURCE_SHA !== environment.AGENT_OPS_EXECUTOR_SOURCE_SHA) {
+  if (worker && environment.AGENT_OPS_EXPECTED_SOURCE_SHA !== environment.AGENT_OPS_EXECUTOR_SOURCE_SHA) {
     fail("E_SOURCE_DRIFT", "trusted-trigger");
   }
   return {
+    ...(target === BY_RELEASE ? { packageSha: environment.GATE_BY_PACKAGE_SHA } : {}),
     expectedSourceSha: environment.AGENT_OPS_EXPECTED_SOURCE_SHA,
     target: environment.AGENT_OPS_DEPLOY_TARGET,
     actor: environment.AGENT_OPS_ACTOR,
@@ -208,7 +220,7 @@ export function makeRailway({
   target = "gate",
 }) {
   const service = releaseTarget(target);
-  const railway = service === RU_RELEASE ? RU_RELEASE : RAILWAY;
+  const railway = service === RU_RELEASE || service === BY_RELEASE ? service : RAILWAY;
   const endpoint = "https://backboard.railway.com/graphql/v2";
   let authenticated = false;
   async function gql(query, variables, stage, timeoutMs = API_TIMEOUT_MS) {
@@ -304,7 +316,7 @@ function baseReceipt(request, now) {
   return {
     schemaVersion: "gate.local-deploy/v1",
     operation: "DEPLOY_CURRENT_MAIN",
-    environment: request.target === RU_RELEASE.target ? RU_RELEASE.environment : "production",
+    environment: [RU_RELEASE.target, BY_RELEASE.target].includes(request.target) ? RU_RELEASE.environment : "production",
     target: request.target ?? null,
     expectedSourceSha: SHA_RE.test(request.expectedSourceSha ?? "") ? request.expectedSourceSha : null,
     runId: NUMERIC_RE.test(request.runId ?? "") ? request.runId : null,
@@ -332,8 +344,10 @@ export async function fastDeploy(dependencies, request) {
       const name = request.target;
       const target = releaseTarget(name);
       stage = `resolve-${name}`;
-      const sha = await dependencies.github.resolveMain(target.repository);
-      if (sha !== request.expectedSourceSha) fail("E_SOURCE_DRIFT", "github-main");
+      const main = await dependencies.github.resolveMain(target.repository);
+      if (main !== request.expectedSourceSha) fail("E_SOURCE_DRIFT", "github-main");
+      const sha = target === BY_RELEASE ? request.packageSha : main;
+      if (!SHA_RE.test(sha ?? "")) fail("E_SOURCE_SHA", "github-main");
       const entry = { name, repository: target.repository, serviceId: target.serviceId, sha, deploymentId: null, status: "REQUESTED" };
       receipt.deployments.push(entry);
       stage = `deploy-${name}`;

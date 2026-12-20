@@ -1,3 +1,4 @@
+aiosqlite==0.22.1
 alembic==1.18.5
 asyncpg==0.31.0
 cryptography==46.0.7

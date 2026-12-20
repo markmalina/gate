@@ -58,12 +58,16 @@ class TelegramRuText:
         self.owner_id = owner_id
         self.by_id = by_id
         self.group_id = group_id
+        self.excluded_id: int | None = None
+        self.excluded_username = ""
 
     async def check_destination(
         self, target: HistoryTarget, *, require_owner_pair: bool = False,
     ) -> tuple[ResolvedHistory, bool]:
         from telethon import utils
         from telethon.tl import types
+        if target.peer_id == self.excluded_id:
+            raise CommandRuntimeError("by_sender_recipient_excluded")
         kind = target.entry.kind
         if require_owner_pair and kind != "group":
             raise CommandRuntimeError("ru_text_owner_pair_requires_basic_group")
@@ -86,6 +90,10 @@ class TelegramRuText:
             forum = False
             if kind != "saved":
                 entity = await self.client.get_entity(dialog.peer)
+                if self.excluded_username and (
+                    "@" + (getattr(entity, "username", None) or "").casefold()
+                ) == self.excluded_username.casefold():
+                    raise CommandRuntimeError("by_sender_recipient_excluded")
                 expected = {
                     "person": types.User, "bot": types.User, "group": types.Chat,
                     "supergroup": types.Channel, "channel": types.Channel,
