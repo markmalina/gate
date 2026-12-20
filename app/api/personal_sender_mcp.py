@@ -1,4 +1,4 @@
-"""Gate M account selector for the existing RU path and the isolated BY sender."""
+"""Gate M account selection and calls to the isolated BY session."""
 
 import re
 from typing import Any, Literal
@@ -12,6 +12,12 @@ from app.api.personal_product_mcp import dialog_product_call, product_available,
 from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram.by_reader_contract import (
+    BY_DIALOGS,
+    BY_MESSAGES,
+    BY_READER_INPUTS,
+    BY_READER_OUTPUTS,
+)
 from app.personal_telegram.ru_text_contract import TEXT_EXECUTE, TEXT_PREPARE, TEXT_RESULT
 from app.personal_telegram.rx_contract import RxInput
 from app.personal_telegram.sender_contract import (
@@ -71,6 +77,63 @@ class ByReceipt(RxInput):
         return self
 
 
+class ByReadFailure(RxInput):
+    error: str = Field(pattern=r"^[a-z][a-z0-9_]{0,95}$")
+    sent: Literal[False] = False
+    retry_after: int | None = Field(default=None, ge=1, strict=True)
+
+
+_BY_READ_ERRORS = frozenset({
+    "by_reader_rate_limited", "by_sender_busy", "by_sender_owner_mismatch",
+    "dialog_cursor_invalid_or_expired", "dialog_peer_ref_invalid_or_expired",
+    "history_cursor_invalid_or_expired",
+    "history_dialog_unavailable", "history_message_not_found",
+    "history_message_ref_invalid_or_expired", "history_peer_mismatch", "history_reselect_dialog",
+    "history_search_requires_control_dialog", "ru_session_login_required",
+})
+
+
+def _by_reader_tools() -> list[dict[str, Any]]:
+    descriptions = {
+        BY_DIALOGS: (
+            "Find or list chats from the owner's actual Belarusian Telegram BY account via "
+            "MTProto. Search existing chats by display name, Telegram username, kind or folder. "
+            "An empty page can have a next_cursor. Pass the cursor alone to continue. "
+            "If several contacts match, identify the exact chat before reading. "
+            "Use the returned BY peer_ref with gate_personal_by_messages. "
+            "Search returns dialog metadata and does not open or mark messages as read."
+        ),
+        BY_MESSAGES: (
+            "For the owner's explicit read request, read history from one selected Telegram BY "
+            "chat via MTProto. Pass peer_ref from the BY catalog, message_ref from BY history "
+            "for one exact message, or next_cursor as cursor for more. Use count=1 for one "
+            "latest message. Date filters require a UTC offset. Check both text and caption. "
+            "Protected, temporary and forwarded content stays redacted. Broadcast channels "
+            "return metadata only. Report incomplete coverage and distinguish redacted content "
+            "from empty history. Never sends or marks messages read."
+        ),
+    }
+    tools = []
+    for name, model in BY_READER_INPUTS.items():
+        output = BY_READER_OUTPUTS[name].model_json_schema()
+        definitions = output.pop("$defs")
+        tools.append({
+            "name": name,
+            "description": descriptions[name],
+            "inputSchema": model.model_json_schema(),
+            "outputSchema": {
+                "type": "object", "$defs": definitions,
+                "oneOf": [output, ByReadFailure.model_json_schema()],
+            },
+            "securitySchemes": [{"type": "oauth2", "scopes": [OWNER_SCOPE]}],
+            "annotations": {
+                "readOnlyHint": True, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        })
+    return tools
+
+
 def sender_available(settings: Settings) -> bool:
     return product_available(settings) and valid_bridge_token(
         settings.gate_personal_by_sender_bridge_token.get_secret_value()
@@ -109,7 +172,7 @@ def sender_tools(settings: Settings) -> list[dict[str, Any]]:
             },
         }
         for name, model in SENDER_INPUTS.items()
-    ]
+    ] + _by_reader_tools()
 
 
 def _failure(request_id: Any, code: str, *, unknown: bool = False) -> dict[str, Any]:
@@ -122,16 +185,18 @@ def _failure(request_id: Any, code: str, *, unknown: bool = False) -> dict[str, 
 async def sender_call(
     settings: Settings, request_id: Any, name: str, arguments: Any, authorization: str | None,
 ) -> dict[str, Any]:
+    read_output = BY_READER_OUTPUTS.get(name)
     if not sender_available(settings) or (
         name == SENDER_EXECUTE and not settings.gate_send_enabled
     ):
-        return _failure(request_id, "personal_sender_disabled")
+        code = "by_reader_disabled" if read_output is not None else "personal_sender_disabled"
+        return _failure(request_id, code)
     try:
-        query = SENDER_INPUTS[name].model_validate(arguments)
+        model = BY_READER_INPUTS.get(name) or SENDER_INPUTS[name]
+        query = model.model_validate(arguments)
     except ValidationError:
         return _failure(request_id, "invalid_arguments")
-    assert isinstance(query, (SenderPrepare, SenderExecute, SenderResult))
-    if query.account == "RU":
+    if isinstance(query, (SenderPrepare, SenderExecute, SenderResult)) and query.account == "RU":
         args: dict[str, Any]
         if isinstance(query, SenderPrepare):
             route, args = TEXT_PREPARE, {
@@ -155,9 +220,10 @@ async def sender_call(
             principal.access_scope.account_ids
         )
     ):
-        return _failure(request_id, "by_sender_scope_denied")
+        code = "by_reader_scope_denied" if read_output is not None else "by_sender_scope_denied"
+        return _failure(request_id, code)
 
-    payload = query.model_dump(mode="json")
+    payload = query.model_dump(mode="json", by_alias=True, exclude_unset=read_output is not None)
     expected_operation = None
     if isinstance(query, SenderExecute):
         approval = query.approval.get_secret_value()
@@ -178,8 +244,29 @@ async def sender_call(
                 },
                 json={"tool": name, "arguments": payload},
             )
+            if read_output is not None and response.status_code == 403:
+                return _failure(request_id, "by_reader_scope_denied")
             response.raise_for_status()
             body = response.json()
+        if read_output is not None:
+            if isinstance(body, dict) and "error" in body:
+                failure = ByReadFailure.model_validate(body)
+                code = failure.error
+                if code not in _BY_READ_ERRORS:
+                    code = "by_reader_unavailable"
+                elif code == "ru_session_login_required":
+                    code = "by_session_login_required"
+                if code == "by_reader_rate_limited" and failure.retry_after is not None:
+                    return tool_error_result(
+                        request_id=request_id, code=code, message=code,
+                        details={"sent": False, "retry_after": failure.retry_after},
+                    )
+                return _failure(request_id, code)
+            page = read_output.model_validate(body)
+            return tool_result(
+                page.model_dump(mode="json"),
+                f"Telegram BY (MTProto): {len(page.items)}", request_id,
+            )
         if isinstance(body, dict) and isinstance(body.get("error"), str):
             code = body["error"]
             if code in {
@@ -202,5 +289,6 @@ async def sender_call(
         ):
             return _failure(request_id, "by_sender_receipt_invalid", unknown=name == SENDER_EXECUTE)
     except (httpx.HTTPError, ValidationError, ValueError):
-        return _failure(request_id, "by_sender_unavailable", unknown=name == SENDER_EXECUTE)
+        code = "by_reader_unavailable" if read_output is not None else "by_sender_unavailable"
+        return _failure(request_id, code, unknown=name == SENDER_EXECUTE)
     return tool_result(receipt.model_dump(mode="json"), f"BY: {receipt.state}", request_id)

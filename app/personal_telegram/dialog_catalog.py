@@ -1,4 +1,4 @@
-"""Bounded, owner-scoped RU dialog discovery. Never projects messages."""
+"""Bounded, owner-scoped dialog discovery. Never projects messages."""
 
 from __future__ import annotations
 
@@ -148,10 +148,14 @@ def _matches_name(search: str, kind: DialogKind, entity: Any, label: str | None)
     )
 
 
-def _owner_metadata(kind: DialogKind, entity: Any, latest: Any) -> list[Any] | None:
+def _owner_metadata(
+    kind: DialogKind, entity: Any, latest: Any, *, include_channel_names: bool,
+) -> list[Any] | None:
     from telethon.tl import types
 
-    if kind not in {"person", "bot", "group", "supergroup"}:
+    if kind not in {"person", "bot", "group", "supergroup"} and not (
+        kind == "channel" and include_channel_names
+    ):
         return None
     name = " ".join(_dialog_name(kind, entity).split())
     # Metadata also travels in a bounded opaque cursor.
@@ -333,7 +337,7 @@ def dialog_access_hash(entity: Any) -> int | None:
 
 async def _scan(
     client: Any, state: dict[str, Any], *, owner_id: int, by_id: int | None, bot_id: int | None,
-    group_peer_id: int | None,
+    group_peer_id: int | None, include_channel_names: bool,
 ) -> None:
     from telethon import utils
     from telethon.tl import functions, types
@@ -386,7 +390,9 @@ async def _scan(
             latest = latest_by_key.get(_message_key(row.peer, row.top_message))
             if latest is not None and latest.peer_id != row.peer:
                 latest = None
-            pending.append(_owner_metadata(kind, entity, latest))
+            pending.append(_owner_metadata(
+                kind, entity, latest, include_channel_names=include_channel_names,
+            ))
         state["pending"].append(pending)
     state["seen"] = sorted(seen)
     state["scanned"] += min(len(response.dialogs), limit)
@@ -439,6 +445,7 @@ async def control_group_label(client: Any, owner_id: int, peer_id: int, by_id: i
 async def read_dialog_catalog(
     client: Any, query: DialogQuery, tokens: RxTokens, *,
     owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None = None,
+    include_channel_names: bool = False,
 ) -> DialogPage:
     now = int(datetime.now(UTC).timestamp())
     if query.peer_ref is not None:
@@ -452,7 +459,7 @@ async def read_dialog_catalog(
     if not state["pending"] and not state["exhausted"]:
         await _scan(
             client, state, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
-            group_peer_id=group_peer_id,
+            group_peer_id=group_peer_id, include_channel_names=include_channel_names,
         )
         calls += 1
     pending = state["pending"][:query.page_size]
