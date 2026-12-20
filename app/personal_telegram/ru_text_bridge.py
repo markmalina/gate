@@ -344,10 +344,12 @@ class RuTextBridge:
             sending = False
             await self.journal.checkpoint(operation, mappings)
             candidates = [
-                (mappings[key], element["text_digest"])
+                (mappings[key], element)
                 for key, element in zip(random_ids, elements, strict=True) if key in mappings
             ]
-            confirmed = await forward.verify(destination_dialog, candidates)
+            confirmed = await forward.verify(
+                destination_dialog, candidates, source=source,
+            )
 
         try:
             await self.with_telegram(dispatch)
@@ -393,7 +395,9 @@ class RuTextBridge:
         destination = HistoryTarget.load(data["target"])
         try:
             confirmed = await self.with_telegram(
-                lambda telegram: TelegramRuForward(telegram).reconcile(destination, candidates),
+                lambda telegram: TelegramRuForward(telegram).reconcile(
+                    destination, candidates, source=HistoryTarget.load(data["source"]),
+                ),
             )
         except (FloodWaitError, SlowModeWaitError) as exc:
             return await self.journal.settle(
@@ -412,9 +416,9 @@ class RuTextBridge:
         )
 
 
-def forward_candidates(data: dict[str, Any]) -> list[tuple[int, str]]:
+def forward_candidates(data: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
     return [
-        (element["provider_message_id"], element["text_digest"])
+        (element["provider_message_id"], element)
         for element in data["elements"]
         if "provider_message_id" in element and "confirmed_at" not in element
     ]

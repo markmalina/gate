@@ -344,3 +344,73 @@ def test_no_new_single_account_personal_commands():
         and node.value.isidentifier() and not node.value.endswith("_")
     }
     assert names <= existing
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("account", ["RU", "BY"])
+@pytest.mark.parametrize("case", [
+    "direct", "reconcile", "other_sender", "other_origin", "edited", "wrong_text",
+    "missing_mapping", "changed_original", "same_id", "not_saved_source", "not_saved_target",
+])
+async def test_saved_copy_without_forward_header(account, case, journal, tmp_path):
+    from telethon.tl import types
+
+    from test_personal_ru_forward import BY_PEER, ForwardTelegram
+    from test_personal_ru_history import NOW, message, target, tokens
+
+    owner = types.PeerUser(OWNER)
+    source = BY_PEER if case == "not_saved_source" else owner
+    destination = BY_PEER if case == "not_saved_target" else owner
+
+    class Headerless(ForwardTelegram):
+        async def __call__(self, request):
+            result = await super().__call__(request)
+            if self.forwards and request is self.forwards[-1]:
+                copy = self.rows[-1]
+                copy.fwd_from = None
+                if case == "other_sender":
+                    copy.from_id = BY_PEER
+                elif case == "other_origin":
+                    copy.saved_peer_id = BY_PEER
+                elif case == "edited":
+                    copy.edit_date = NOW
+                elif case == "wrong_text":
+                    copy.message = "different"
+                elif case == "same_id":
+                    result.updates[0].id = 17
+                elif case == "changed_original":
+                    original.message += " edited"
+            return result
+
+    tg = Headerless()
+    original = message(17, source, sender=source, out=True, text="Saved test")
+    tg.rows.append(original)
+    if case == "missing_mapping":
+        tg.omit_mapping.add(17)
+    if case == "reconcile":
+        tg.hide.add(101)
+    session = Session(account, OWNER, "test", tokens(), lambda _: b"s" * 32, tg.run,
+                      RuReadAdmission(), ())
+    async with store_for(account, tmp_path, journal) as store:
+        async def run(name, **args):
+            return await session.run(name, INPUTS[name](**args), store)
+
+        page = await run("messages", peer_ref=target(
+            source, "saved" if source == owner else "person",
+        ))
+        ref = next(x["message_ref"] for x in page["items"] if x["message_id"] == 17)
+        preview = await run(
+            "forward_prepare", request_key="saved-copy", message_refs=[ref],
+            peer_ref=target(destination, "saved" if destination == owner else "person"),
+        )
+        sent = await run("text_execute", approval=preview["approval"])
+        assert sent["state"] == ("succeeded" if case == "direct" else "unknown")
+        tg.hide.clear()
+        verified = await run("text_result", operation_id=preview["operation_id"], reconcile=True)
+        if case in {"direct", "reconcile"}:
+            assert verified["state"] == "succeeded"
+            assert verified["telegram_message_ids"] == [101]
+        else:
+            assert verified["state"] == "unknown"
+        assert await run("text_execute", approval=preview["approval"]) == verified
+        assert len(tg.forwards) == 1
