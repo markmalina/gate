@@ -131,6 +131,7 @@ def _source(post: HistoryItem, *, official_client: bool) -> ChannelSource:
 async def read_ru_channels(
     client: Any, query: ChannelQuery, tokens: RxTokens, *, owner_id: int,
     by_id: int | None, bot_id: int | None, channel_grant: ChannelGrant | None,
+    owner_account: Literal["ru", "by"] = "ru",
 ) -> ChannelPage:
     now = int(datetime.now(UTC).timestamp())
     if isinstance(query, ChannelSummaryQuery):
@@ -190,7 +191,7 @@ async def read_ru_channels(
         try:
             page = await read_ru_history(
                 request, history_query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
-                subscription=True, channel_grant=channel_grant,
+                subscription=True, channel_grant=channel_grant, owner_account=owner_account,
             )
         except CommandRuntimeError as exc:
             if str(exc) == "history_dialog_unavailable":

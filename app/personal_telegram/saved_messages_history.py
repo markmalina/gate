@@ -344,7 +344,7 @@ Download = Callable[[Any, int, int], AbstractAsyncContextManager[AsyncIterator[b
 
 
 async def read_saved_history(
-    invoke: Callable[[Any], Awaitable[Any]], download: Download, *, owner_id: int,
+    invoke: Callable[[Any], Awaitable[Any]], download: Download | None, *, owner_id: int,
     key: bytes, query: SavedHistoryQuery,
 ) -> SavedHistoryOutput:
     expires = int(utc_now().timestamp()) + MEDIA_REF_TTL
@@ -380,6 +380,7 @@ async def read_saved_history(
     data = None
     if length <= MEDIA_BLOCK:
         output = bytearray()
+        assert download is not None
         async with download(document, offset, length) as chunks:
             async for chunk in chunks:
                 if not chunk:

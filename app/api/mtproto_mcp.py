@@ -1,0 +1,186 @@
+"""Public account selector for both personal sessions. No cross-account fallback."""
+
+import re
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from app.api.mcp_results import tool_error_result, tool_result
+from app.api.personal_command_mcp import personal_oauth_error
+from app.api.personal_product_mcp import BRIDGE_HEADER, BRIDGE_ORIGIN, work_file_tool
+from app.api.personal_sender_mcp import sender_available
+from app.core.config import Settings
+from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
+from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram.dialog_catalog import DialogCard, DialogPage
+from app.personal_telegram.group_directory import GroupDirectoryPage
+from app.personal_telegram.mtproto_contract import INPUTS, PATH, READS, TOOLS
+from app.personal_telegram.ru_channels import ChannelPage
+from app.personal_telegram.ru_group_attachment import GroupAttachment, GroupAttachmentPartData
+from app.personal_telegram.ru_history import HistoryPage, InboxPage
+from app.personal_telegram.rx_contract import valid_work_file_host
+from app.personal_telegram.saved_messages_history import SavedHistoryResult
+from app.personal_telegram.sender_contract import BY_SENDER_HEADER, BY_SENDER_ORIGIN, OWNER_SCOPE
+
+DETAILS = {
+    "saved": "Select your Saved Messages directly. Use peer_ref for reading, search or writing.",
+    "saved_list": "List Saved Messages including saved copies. Continue with cursor.",
+    "saved_get": "Read one exact Saved Message. Use saved + attachment to download by ID.",
+    "dialogs": "Search chats by name, username, folder or kind. Use owner_view=true for names.",
+    "messages": "Read or search 1–3 selected chats. Use owner_view=true for visible text and "
+                "captions. Select by peer_ref, peer_refs, message_ref or group link.",
+    "inbox": "New incoming messages from one to three selected dialogs, by date or boundary.",
+    "members": "Read group participants with enrolled owner labels only.",
+    "common_groups": "List groups shared with a selected person.",
+    "channel_posts": "Read selected subscriptions. Respect text_status and restricted content.",
+    "channel_summary": "Read channel sources for a period. Summarize only available text.",
+    "attachment": "Find an original file, voice note, photo or video by message_ref or "
+                  "peer_ref and message_id. Use attachment_part to retrieve bytes.",
+    "attachment_part": "Download one 128 KiB base64 block at offset, starting at zero. "
+                       "Check version, size and offset on every part.",
+    "text_prepare": "Prepare plain, markdown, entities or rich_text. Use message_ref for reply_to "
+                    "or topic_ref. People, bots, groups or Saved Messages.",
+    "forward_prepare": "Preview a native forward of selected messages. Use text_execute/result.",
+    "document_prepare": "Prepare 1–10 separate documents to a bot. For other dialogs use media.",
+    "video_prepare": "Prepare a playable MP4 to a person. For other dialogs use media.",
+    "media_prepare": "Prepare files, photo, audio, voice, video, album, sticker or poll for "
+                     "a selected dialog. Pass payload and matching files on execute as well.",
+}
+OUTPUTS: dict[str, type[BaseModel]] = {
+    "dialogs": DialogPage, "messages": HistoryPage, "inbox": InboxPage,
+    "saved": DialogCard, "saved_list": SavedHistoryResult, "saved_get": SavedHistoryResult,
+    "members": GroupDirectoryPage, "common_groups": GroupDirectoryPage,
+    "channel_posts": ChannelPage, "channel_summary": ChannelPage,
+    "attachment": GroupAttachment, "attachment_part": GroupAttachmentPartData,
+}
+
+
+def enabled(settings: Settings, op: str) -> bool:
+    if not (sender_available(settings) and settings.gate_personal_dialog_catalog_enabled
+            and settings.gate_personal_ru_history_enabled
+            and settings.gate_personal_ru_text_enabled):
+        return False
+    if op.startswith("media_") and not settings.gate_personal_owner_media_tools_enabled:
+        return False
+    return not op.endswith("_execute") or settings.gate_send_enabled
+
+
+def tools(settings: Settings) -> list[dict[str, Any]]:
+    result = []
+    for name, op in TOOLS.items():
+        if not enabled(settings, op):
+            continue
+        execute = op.endswith("_execute")
+        schema = INPUTS[op].model_json_schema()
+        schema["properties"]["account"] = {"type": "string", "enum": ["RU", "BY"]}
+        schema.setdefault("required", []).append("account")
+        if op in READS:
+            hint = DETAILS[op] + " Report incomplete coverage. Continue with cursor if present."
+        elif execute:
+            hint = "Execute the unchanged owner-approved preview once. On uncertainty check the "
+            hint += "same operation with result. Do not retry."
+        elif op.endswith("_result"):
+            hint = "Check an existing receipt on the original account without sending."
+        else:
+            hint = DETAILS[op] + " Show exact sender, recipient and content for owner approval."
+        tool: dict[str, Any] = {
+            "name": name, "inputSchema": schema,
+            "description": "Personal Telegram MTProto. Choose RU or BY explicitly. " + hint,
+            "securitySchemes": [{"type": "oauth2", "scopes": [OWNER_SCOPE]}],
+            "annotations": {"readOnlyHint": not execute, "destructiveHint": False,
+                            "idempotentHint": True, "openWorldHint": execute},
+        }
+        if "files" in schema["properties"]:
+            work_file_tool(tool)
+        result.append(tool)
+    return result
+
+
+async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
+               authorization: str | None) -> dict[str, Any]:
+    op = TOOLS[tool]
+    execute = op.endswith("_execute")
+
+    def fail(code: str, pending: bool = False, wait: Any = None) -> dict[str, Any]:
+        detail: dict[str, Any] = {"sent": None if pending else False}
+        if pending:
+            detail["state"] = "unknown"
+            detail["next"] = "Check the original operation_id. Do not repeat the send."
+        if type(wait) is int and wait > 0:
+            detail["retry_after"] = wait
+        return tool_error_result(request_id=request_id, code=code, message=code, details=detail)
+
+    if not enabled(settings, op):
+        return fail("mtproto_disabled")
+    if not isinstance(arguments, dict) or arguments.get("account") not in ("RU", "BY"):
+        return fail("mtproto_account_required")
+    params = arguments.copy()
+    account = params.pop("account")
+    try:
+        query = INPUTS[op].model_validate(params)
+    except ValidationError:
+        return fail("invalid_arguments")
+    try:
+        principal = await authenticate_mcp_oauth(
+            authorization=authorization, settings=settings, required_scope=OWNER_SCOPE,
+        )
+    except McpOAuthError as exc:
+        return personal_oauth_error(request_id, exc.error, OWNER_SCOPE, settings)
+    allowed = {TELEGRAM_MARK_RU_ACCOUNT_ID}
+    if account == "BY":
+        allowed.add(TELEGRAM_MARK_BY_ACCOUNT_ID)
+    if not authorization or principal.access_scope.workspace_id != "mark-personal" or not (
+        allowed.intersection(principal.access_scope.account_ids)
+    ):
+        return fail("mtproto_scope_denied")
+    if account == "BY":
+        origin, header = BY_SENDER_ORIGIN, BY_SENDER_HEADER
+        token = settings.gate_personal_by_sender_bridge_token
+    else:
+        origin, header = BRIDGE_ORIGIN, BRIDGE_HEADER
+        token = settings.gate_personal_product_bridge_token
+    try:
+        async with httpx.AsyncClient(timeout=47, follow_redirects=False, trust_env=False) as http:
+            headers = {"Authorization": authorization, header: token.get_secret_value()}
+            if account == "BY" and params.get("files"):
+                policy = await http.post(
+                    BRIDGE_ORIGIN + PATH,
+                    headers={"Authorization": authorization,
+                             BRIDGE_HEADER: settings.gate_personal_product_bridge_token
+                             .get_secret_value()},
+                    json={"tool": "work_file_policy", "arguments": {}},
+                )
+                policy.raise_for_status()
+                document = policy.json()
+                hosts = document.get("hosts") if isinstance(document, dict) else None
+                if not isinstance(hosts, list) or not hosts or not all(
+                    isinstance(host, str) and valid_work_file_host(host) for host in hosts
+                ):
+                    return fail("work_file_policy_unavailable")
+                headers["X-Gate-Work-Hosts"] = ",".join(hosts)
+            response = await http.post(
+                origin + PATH, headers=headers,
+                json={"tool": op, "arguments": query.model_dump(mode="json", exclude_unset=True)},
+            )
+            response.raise_for_status()
+            body = response.json()
+        if not isinstance(body, dict):
+            return fail("mtproto_malformed", execute)
+        if "state" not in body and isinstance(body.get("error"), str):
+            code = body["error"]
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
+                return fail("mtproto_unavailable", execute)
+            return fail(code, execute, body.get("retry_after"))
+        if body.pop("account", None) != account:
+            return fail("mtproto_account_mismatch", execute)
+        if op in READS:
+            body = OUTPUTS[op].model_validate(body).model_dump(mode="json", exclude={"account"})
+        elif (not re.fullmatch(r"ru_text_[0-9a-f]{32}", str(body.get("operation_id")))
+              or body["operation_id"] != params.get("operation_id", body["operation_id"])
+              or body.get("state") not in {"prepared", "running", "succeeded", "unknown",
+                                           "rejected", "expired", "cancelled"}):
+            return fail("mtproto_receipt_invalid", execute)
+        return tool_result({"account": account, **body}, f"Telegram {account} · {op}", request_id)
+    except (httpx.HTTPError, ValueError, RecursionError):
+        return fail("mtproto_unavailable", execute)

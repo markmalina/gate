@@ -98,3 +98,34 @@ test("the release workflow requires an enabled worker and successful CI for the 
   assert.match(workflow, /secrets\.RAILWAY_RU_PROJECT_TOKEN/u);
   assert.doesNotMatch(workflow, /accept_deploy|serviceInstanceUpdate|volumeUpdate/u);
 });
+
+test("BY has a separate workflow, manifest proof and pinned service", async () => {
+  const { BY_RELEASE, fastDeploy } = await import("../../.github/actions/gate-deploy/gate-deploy.mjs");
+  const packageSha = "b".repeat(40);
+  const by = {
+    ...environment, AGENT_OPS_DEPLOY_TARGET: BY_RELEASE.target, GATE_BY_PACKAGE_SHA: packageSha,
+    AGENT_OPS_WORKFLOW_REF: environment.AGENT_OPS_WORKFLOW_REF.replace("ru-worker", "by-worker"),
+  };
+  assert.throws(() => validateRuntime({ ...by, GATE_BY_PACKAGE_SHA: "" }));
+  assert.throws(() => validateRuntime({ ...by, AGENT_OPS_DEPLOY_TARGET: "gate-ru" }));
+  assert.throws(() => validateRuntime({ ...by, AGENT_OPS_WORKFLOW_REF: environment.AGENT_OPS_WORKFLOW_REF }));
+  const proof = await fastDeploy({
+    github: { resolveMain: async () => sha },
+    railway: { authenticate: async () => {}, deploy: async (service, revision) => {
+      assert.equal(service, BY_RELEASE.serviceId);
+      assert.notEqual(service, RU_RELEASE.serviceId);
+      assert.equal(revision, packageSha);
+      return id;
+    }, wait: async (service, deployment, revision) => {
+      assert.deepEqual([service, deployment, revision], [BY_RELEASE.serviceId, id, packageSha]);
+    } },
+  }, validateRuntime(by));
+  assert.equal(proof.result, "SUCCEEDED");
+  assert.equal(proof.expectedSourceSha, sha);
+  assert.equal(proof.deployments[0].sha, packageSha);
+  const workflow = await readFile(".github/workflows/by-worker-release.yml", "utf8");
+  assert.match(workflow, /git write-tree/u);
+  assert.match(workflow, /HEAD:railway.personal-by.toml/u);
+  assert.match(workflow, /github.event.workflow_run.head_sha == github.sha/u);
+  assert.doesNotMatch(workflow, /accept_deploy|serviceInstanceUpdate|volumeUpdate|git push|git\/refs/u);
+});

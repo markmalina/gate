@@ -71,6 +71,9 @@ from app.personal_telegram.group_directory import (
     GROUP_DIRECTORY_PATH,
     GroupLookup,
 )
+from app.personal_telegram.mtproto import Session as MtSession
+from app.personal_telegram.mtproto_contract import INPUTS as MT_INPUTS
+from app.personal_telegram.mtproto_contract import PATH as MT_PATH
 from app.personal_telegram.owner_media_bridge import OwnerMediaBridge
 from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_INPUTS,
@@ -732,6 +735,7 @@ async def bridge(request: Request) -> dict[str, Any]:
         return {"error": "personal_worker_unavailable"}
 
 
+@router.post(MT_PATH, include_in_schema=False)
 @router.post(TEXT_PATH, include_in_schema=False)
 @router.post(HISTORY_PATH, include_in_schema=False)
 @router.post(DIALOGS_PATH, include_in_schema=False)
@@ -750,7 +754,12 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
         provided, config.bridge_token.get_secret_value()
     ):
         raise HTTPException(403)
-    payload = await read_mcp_payload(request, limit=72 * 1024)
+    shared = request.url.path == MT_PATH
+    if shared and not (
+        config.dialog_catalog_enabled and config.ru_history_enabled and config.ru_text_enabled
+    ):
+        raise HTTPException(404)
+    payload = await read_mcp_payload(request, limit=(512 if shared else 72) * 1024)
     name = payload.get("tool")
     is_group = request.url.path == GROUP_BRIDGE_PATH
     if (
@@ -771,7 +780,10 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
         },
         TEXT_PATH: TEXT_INPUTS,
     }
-    models = catalogs[request.url.path]
+    models: Mapping[str, Any] = (
+        {**MT_INPUTS, "work_file_policy": MT_INPUTS["saved"]} if shared
+        else catalogs[request.url.path]
+    )
     if not isinstance(name, str) or name not in models or set(payload) != {"tool", "arguments"}:
         raise HTTPException(422)
     try:
@@ -781,7 +793,8 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
     try:
         from telethon.errors import FloodWaitError, RPCError  # type: ignore[import-untyped]
 
-        async with asyncio.timeout(VIDEO_EXECUTE_TIMEOUT if name == VIDEO_EXECUTE else 25):
+        timeout = VIDEO_EXECUTE_TIMEOUT if shared or name == VIDEO_EXECUTE else 25
+        async with asyncio.timeout(timeout):
             principal = await authenticate_mcp_oauth(
                 authorization=request.headers.get("Authorization"),
                 settings=config.oauth_settings(),
@@ -794,7 +807,34 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
             journal.for_client(principal)
             namespace = journal.store._principal(principal, PRODUCT_OWNER_SCOPE)
             await journal.check_binding()
+            if shared and name == "work_file_policy":
+                # Gate passes only the installation's exact host policy to the BY
+                # worker. No BY URL, peer, filename or attachment reaches RU.
+                return {"hosts": list(config.rx_file_hosts or ("files.oaiusercontent.com",))}
             worker = journal._read_worker(config, state.environment)
+            if shared:
+                async def use_ru[T](action: Callable[[TelegramRuText], Awaitable[T]]) -> T:
+                    return await worker.ru_text_once(
+                        action, by_id=config.by_peer_id, group_id=config.group_peer_id,
+                        operation_timeout=VIDEO_SESSION_TIMEOUT,
+                    )
+
+                def key(purpose: str) -> bytes:
+                    return base64.urlsafe_b64decode(config.key("mtproto-v1/" + purpose))
+
+                shared_session = MtSession(
+                    "RU", config.expected_provider_owner, namespace,
+                    RxTokens(base64.urlsafe_b64decode(config.key("dialog-catalog")),
+                             config.expected_provider_owner, namespace),
+                    key, use_ru, state.read_admission, config.rx_file_hosts,
+                    config.rx_bot_id, config.ru_channel_grant,
+                )
+                try:
+                    value = await shared_session.run(name, query, journal.store)
+                    return {**value, "account": "RU"}
+                except RuReadLimited as limited:
+                    return {"error": "mtproto_rate_limited", "retry_after": limited.retry_after}
+
             if isinstance(query, DialogQuery):
                 tokens = RxTokens(
                     base64.urlsafe_b64decode(config.key("dialog-catalog")),

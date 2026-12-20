@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from app.personal_telegram.by_journal import ByStore
 from app.personal_telegram.command_scope import RU_TEXT_CAPABILITY, CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import RuntimeBindingRow, RuntimeOperationRow, _utc
 from app.personal_telegram.rx_operations import (
@@ -26,6 +27,22 @@ FILE_SEND_ACTIONS = frozenset({"documents", "video"})
 
 
 class RuTextJournal(RxOperations):
+    async def lock_binding(self, db: Any) -> None:
+        if isinstance(self.store, ByStore):
+            # The BY lease and verified identity belong to the separate BY worker.
+            return
+        binding = await db.scalar(
+            select(RuntimeBindingRow)
+            .where(RuntimeBindingRow.id == self.store.scope.binding_id)
+            .with_for_update()
+        )
+        if binding is None or binding.custody_state != "prepared":
+            raise CommandRuntimeError("ru_binding_not_found")
+
+    @property
+    def account(self) -> str:
+        return "BY" if isinstance(self.store, ByStore) else "RU"
+
     def scope_query(self) -> Any:
         row = RuntimeOperationRow
         return select(row).where(
@@ -74,20 +91,15 @@ class RuTextJournal(RxOperations):
     ) -> RuntimeOperationRow:
         now = utc_now()
         async with self.store.sessions.begin() as db:
-            binding = await db.scalar(
-                select(RuntimeBindingRow)
-                .where(RuntimeBindingRow.id == self.store.scope.binding_id)
-                .with_for_update()
-            )
-            if binding is None or binding.custody_state != "prepared":
-                raise CommandRuntimeError("ru_binding_not_found")
+            await self.lock_binding(db)
+            binding = self.store.scope
             existing: RuntimeOperationRow | None = await db.scalar(
                 self.scope_query().where(RuntimeOperationRow.id == operation)
             )
             if existing is not None:
                 return existing
             row = RuntimeOperationRow(
-                id=operation, binding_id=binding.id, owner_subject=binding.owner_subject,
+                id=operation, binding_id=binding.binding_id, owner_subject=binding.owner_subject,
                 client_namespace=self.namespace, request_key="ru_text_" + operation.hex,
                 fingerprint=fingerprint, capability=RU_TEXT_CAPABILITY, peer_key=peer_key,
                 payload_ciphertext=self.store._cipher.seal(self.store.scope, operation, metadata),
@@ -102,13 +114,8 @@ class RuTextJournal(RxOperations):
         *, document_claim: UUID | None = None, approval_expires_at: str | None = None,
     ) -> tuple[RuntimeOperationRow, dict[str, Any] | None]:
         async with self.store.sessions.begin() as db:
-            binding = await db.scalar(
-                select(RuntimeBindingRow)
-                .where(RuntimeBindingRow.id == self.store.scope.binding_id)
-                .with_for_update()
-            )
-            if binding is None or binding.custody_state != "prepared":
-                raise CommandRuntimeError("ru_binding_not_found")
+            await self.lock_binding(db)
+            binding = self.store.scope
             row = await db.scalar(
                 self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
             )
@@ -130,7 +137,7 @@ class RuTextJournal(RxOperations):
             peer_keys = legacy_text_peer_keys(row.peer_key)
             if row.peer_key == rx_key:
                 peer_keys.add("fixed:erexobot")
-            peers = (await db.scalars(text_fence_query(binding.id, peer_keys, now))).all()
+            peers = (await db.scalars(text_fence_query(binding.binding_id, peer_keys, now))).all()
             limited = check_text_fence(list(peers), peer_keys, now)
             if limited is not None:
                 return row, limited
@@ -176,6 +183,17 @@ class RuTextJournal(RxOperations):
                         element["provider_message_id"] = identifier
             else:
                 data["provider_message_id"] = message_id
+            row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
+
+    async def checkpoint_media(self, operation: UUID, ids: list[int]) -> None:
+        async with self.store.sessions.begin() as db:
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if row is None or row.state not in {"running", "unknown"}:
+                raise CommandRuntimeError("ru_text_operation_not_found")
+            data = self.meta(row)
+            data["receipt"]["telegram_acknowledged_ids"] = ids
             row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
 
     async def result(self, operation: UUID) -> dict[str, Any]:
@@ -248,7 +266,8 @@ class RuTextJournal(RxOperations):
                 if message_ref is not None:
                     receipt["message_ref"] = message_ref
                 receipt.update(
-                    telegram_message_ids=[telegram_id], telegram_sent_at=sent_at.isoformat(),
+                    telegram_message_ids=receipt.get("telegram_acknowledged_ids", [telegram_id]),
+                    telegram_sent_at=sent_at.isoformat(),
                 )
             previous_deadline = _utc(row.available_at)
             row.available_at = now + _SEND_INTERVAL

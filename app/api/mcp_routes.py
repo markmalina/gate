@@ -80,6 +80,7 @@ from app.api.personal_command_mcp import (
     personal_command_call,
     personal_command_tools,
 )
+from app.api import mtproto_mcp
 from app.api.personal_sender_mcp import sender_call, sender_tools
 from app.personal_telegram.by_reader_contract import BY_READER_INPUTS
 from app.personal_telegram.sender_contract import SENDER_INPUTS
@@ -351,6 +352,8 @@ async def mcp_endpoint(
             return _jsonrpc_error(request_id=request_id, code=-32602, message="Invalid params")
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
+        if isinstance(tool_name, str) and tool_name in mtproto_mcp.TOOLS:
+            return await mtproto_mcp.call(settings, request_id, tool_name, arguments, authorization)
         if tool_name == ATTACHMENT_PART_TOOL:
             return await group_attachment_part_call(settings, request_id, arguments, authorization)
         if tool_name == SAVED_MEDIA_CHUNK_TOOL:
@@ -929,6 +932,7 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
         *personal_command_tools(settings),
         *product_tools(settings),
         *sender_tools(settings),
+        *mtproto_mcp.tools(settings),
     ]
 
 

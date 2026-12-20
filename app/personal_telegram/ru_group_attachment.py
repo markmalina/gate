@@ -136,6 +136,7 @@ def checked_attachment_filename(name: str) -> str:
 async def read_group_attachment(
     client: Any, query: GroupAttachmentQuery | GroupAttachmentRead, tokens: RxTokens, *,
     owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None,
+    owner_media: bool = False,
 ) -> GroupAttachmentReadback:
     from telethon.errors import (  # type: ignore[import-untyped]
         ChatForwardsRestrictedError,
@@ -173,13 +174,15 @@ async def read_group_attachment(
                 assert query.peer_id is not None
                 target = await resolve_group_target(client, query.peer_id)
         private_dialog = target.entry.kind == "person"
-        if not private_dialog and target.entry.kind not in _GROUP_KINDS:
+        if not private_dialog and target.entry.kind not in _GROUP_KINDS and not (
+            owner_media and target.entry.kind in {"saved", "bot"}
+        ):
             raise CommandRuntimeError(_ACCESS_DENIED)
         dialog = await resolve_history_target(
             client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id, owner_view=True,
         )
         message = await exact_message(client, dialog, message_id)
-        if private_dialog and getattr(message, "out", False):
+        if private_dialog and not owner_media and getattr(message, "out", False):
             raise CommandRuntimeError(_ACCESS_DENIED)
         protection = message_protection_reason(dialog, message)
         if protection is not None:
@@ -188,7 +191,7 @@ async def read_group_attachment(
         if attachment is None:
             raise CommandRuntimeError(_UNAVAILABLE)
         kind, metadata, location = attachment
-        if private_dialog and kind != "document":
+        if private_dialog and not owner_media and kind != "document":
             raise CommandRuntimeError(_UNAVAILABLE)
         size = metadata["size"]
         if type(size) is not int or not 0 < size <= MAX_ATTACHMENT_SIZE:

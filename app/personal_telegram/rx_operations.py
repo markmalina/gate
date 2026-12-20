@@ -20,6 +20,7 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import and_, or_, select
 
+from app.personal_telegram.by_journal import ByStore
 from app.personal_telegram.command_scope import RU_TEXT_CAPABILITY, CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import (
     RuntimeBindingRow,
@@ -240,7 +241,8 @@ def legacy_text_peer_keys(peer_key: str, rx_key: str | None = None) -> set[str]:
 
 class RxOperations:
     def __init__(
-        self, store: SqlCommandStore, tokens: RxTokens, signing_key: bytes, namespace: str,
+        self, store: SqlCommandStore | ByStore, tokens: RxTokens, signing_key: bytes,
+        namespace: str,
         dialog: DialogJournalScope | None = None, *, physical_peer_key: str | None = None,
     ):
         self.store = store

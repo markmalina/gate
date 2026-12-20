@@ -49,9 +49,10 @@ class WithTelegramText(Protocol):
 class RuTextBridge:
     def __init__(
         self, journal: RuTextJournal, refs: RxTokens, with_telegram: WithTelegramText,
-        *, rx_id: int | None,
+        *, rx_id: int | None, preview_destination: bool = False,
     ) -> None:
         self.journal = journal
+        self.preview_destination = preview_destination
         self.refs = refs
         self.with_telegram = with_telegram
         self.rx_key = f"user:{rx_id}" if rx_id is not None else None
@@ -112,7 +113,8 @@ class RuTextBridge:
                     "text_format": query.text_format,
                     "require_owner_pair": draft.require_owner_pair,
                     "display_name": dialog.display_name, "topic_title": dialog.topic_title,
-                    "account": "RU", "target_ref": query.peer_ref, "peer_kind": target.entry.kind,
+                    "account": self.journal.account,
+                    "target_ref": query.peer_ref, "peer_kind": target.entry.kind,
                     "label": target.entry.label, "reply_to": draft.reply_id, "topic_id": topic,
                     "telegram_message_ids": [],
                 },
@@ -136,7 +138,12 @@ class RuTextBridge:
         ])).hexdigest()
         row = await self.journal.lookup(operation)
         if row is None:
+            destination_details: dict[str, Any] = {}
+
             async def check(telegram: TelegramRuText) -> list[dict[str, Any]]:
+                if self.preview_destination:
+                    selected, _ = await telegram.check_destination(destination)
+                    destination_details["display_name"] = selected.display_name
                 _, snapshots = await TelegramRuForward(telegram).source(source, ids)
                 return snapshots
 
@@ -149,7 +156,8 @@ class RuTextBridge:
                     for identifier, snapshot in zip(ids, snapshots, strict=True)
                 ],
                 "receipt": {
-                    "action": "forward", "account": "RU", "target_ref": query.peer_ref,
+                    "action": "forward", "account": self.journal.account, **destination_details,
+                    "target_ref": query.peer_ref,
                     "peer_kind": destination.entry.kind, "label": destination.entry.label,
                     "source_kind": source.entry.kind, "source_label": source.entry.label,
                 },
@@ -327,6 +335,9 @@ class RuTextBridge:
             if [item["snapshot"] for item in snapshots] != [item["snapshot"] for item in elements]:
                 raise CommandRuntimeError("ru_forward_source_changed")
             destination_dialog, _ = await telegram.check_destination(destination)
+            if ("display_name" in data["receipt"] and
+                    destination_dialog.display_name != data["receipt"]["display_name"]):
+                raise CommandRuntimeError("ru_text_destination_changed")
             await self.journal.arm(operation, random_ids)
             armed = sending = True
             mappings = await forward.forward(source_dialog, destination_dialog, ids, random_ids)
