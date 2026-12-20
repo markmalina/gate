@@ -14,6 +14,7 @@ from app.personal_telegram.ru_history import (
 )
 from app.personal_telegram.ru_text_telegram import TelegramRuText
 from app.personal_telegram.rx_operations import canonical
+from app.personal_telegram.saved_messages_read import is_owned_saved_message
 
 
 def _text_digest(row: Any) -> str:
@@ -106,28 +107,59 @@ class TelegramRuForward:
         }
 
     async def verify(
-        self, dialog: ResolvedHistory, candidates: list[tuple[int, str]],
+        self, dialog: ResolvedHistory, candidates: list[tuple[int, dict[str, Any]]],
+        *, source: HistoryTarget,
     ) -> dict[int, datetime]:
         from telethon.tl import types
 
         if not candidates:
             return {}
         rows = await self.exact_rows(dialog, [identifier for identifier, _ in candidates])
+        # Telegram may omit the forward header when copying one's own Saved
+        # text to the same Saved dialog. Only use IDs bound by UpdateMessageID.
+        # Re-read the approved originals, including for previously unknown receipts.
+        saved_sources: set[int] = set()
+        source_ids = [item["source_message_id"] for _, item in candidates]
+        if (
+            source.entry.kind == dialog.target.entry.kind == "saved"
+            and source.peer_id == dialog.target.peer_id == dialog.owner_id
+            and any(getattr(row, "fwd_from", None) is None for row in rows.values())
+        ):
+            originals = await self.exact_rows(dialog, source_ids)
+            for mapped_id, item in candidates:
+                original = originals.get(item["source_message_id"])
+                if (
+                    original is not None and is_owned_saved_message(original, dialog.owner_id)
+                    and _snapshot(original) == item["snapshot"]
+                    and not original.noforwards and not original.ttl_period
+                ):
+                    saved_sources.add(mapped_id)
         confirmed = {}
-        for identifier, digest in candidates:
+        for identifier, element in candidates:
             row = rows.get(identifier)
             if (
                 isinstance(row, types.Message)
                 and (row.out or dialog.target.entry.kind == "saved")
-                and isinstance(row.fwd_from, types.MessageFwdHeader)
-                and _text_digest(row) == digest
+                and (
+                    isinstance(row.fwd_from, types.MessageFwdHeader)
+                    or (
+                        identifier in saved_sources and identifier > max(source_ids)
+                        and is_owned_saved_message(row, dialog.owner_id)
+                        and (row.out or row.saved_peer_id is not None)
+                        and row.edit_date is None
+                        and isinstance(row.media, (type(None), types.MessageMediaEmpty,
+                                                   types.MessageMediaWebPage))
+                    )
+                )
+                and _text_digest(row) == element["text_digest"]
                 and isinstance(row.date, datetime) and row.date.utcoffset() is not None
             ):
                 confirmed[identifier] = row.date.astimezone(UTC)
         return confirmed
 
     async def reconcile(
-        self, target: HistoryTarget, candidates: list[tuple[int, str]],
+        self, target: HistoryTarget, candidates: list[tuple[int, dict[str, Any]]],
+        *, source: HistoryTarget,
     ) -> dict[int, datetime]:
         dialog = await self.telegram.resolve_readback(target)
-        return await self.verify(dialog, candidates)
+        return await self.verify(dialog, candidates, source=source)
