@@ -1,4 +1,4 @@
-"""Bounded RU history shared by all typed Telegram peers."""
+"""Bounded history shared by typed Telegram peers."""
 
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ MessageKind = Literal[
     "text", "photo", "voice", "video", "video_note", "audio", "document",
     "sticker", "animation", "media", "service",
 ]
+OwnerAccount = Literal["ru", "by"]
 Author = Literal["ru", "by", "bot", "channel", "anonymous", "other"]
 _COVERAGE = Literal["complete", "more", "scan_limit", "count_limit"]
 _INBOX_COVERAGE = Literal["complete", "more", "scan_limit", "count_limit", "access_limited"]
@@ -276,6 +277,7 @@ class ResolvedHistory:
     owner_view: bool = False
     display_name: str | None = None
     topic_title: str | None = None
+    owner_account: OwnerAccount = "ru"
 
 
 def parse_group_message_link(link: str) -> tuple[int | str, int, int | None]:
@@ -560,11 +562,12 @@ def _author(dialog: ResolvedHistory, row: Any) -> Author:
     from telethon.tl import types
 
     sender = getattr(row, "from_id", None)
+    other_account: OwnerAccount = "by" if dialog.owner_account == "ru" else "ru"
     if isinstance(sender, types.PeerUser):
         if sender.user_id == dialog.owner_id:
-            return "ru"
+            return dialog.owner_account
         if sender.user_id == dialog.by_id:
-            return "by"
+            return other_account
         if sender.user_id == dialog.bot_id or (
             dialog.target.entry.kind == "bot" and sender.user_id == dialog.target.peer_id
         ):
@@ -575,12 +578,12 @@ def _author(dialog: ResolvedHistory, row: Any) -> Author:
         if peer_kind == "channel" and getattr(row, "post", False):
             return "channel"
         if peer_kind == "saved" and row.out and not getattr(row, "saved_peer_id", None):
-            return "ru"
+            return dialog.owner_account
         if peer_kind in {"person", "bot"}:
             if row.out:
-                return "ru"
+                return dialog.owner_account
             if dialog.target.peer_id == dialog.by_id:
-                return "by"
+                return other_account
             if peer_kind == "bot":
                 return "bot"
             return "other"
@@ -596,7 +599,7 @@ def _sender_id(dialog: ResolvedHistory, row: Any, author: Author) -> int | None:
     sender = getattr(row, "from_id", None)
     if sender is not None:
         return int(utils.get_peer_id(sender))
-    if author == "ru":
+    if author == dialog.owner_account:
         return dialog.owner_id
     if dialog.target.entry.kind in {"person", "bot", "channel"}:
         return dialog.target.peer_id
@@ -645,7 +648,7 @@ def _project(
     if not isinstance(row.date, datetime) or row.date.utcoffset() is None:
         raise CommandRuntimeError("history_provider_response_invalid")
     owned_saved = target.entry.kind == "saved" and is_owned_saved_message(row, dialog.owner_id)
-    author: Author = "ru" if owned_saved else _author(dialog, row)
+    author: Author = dialog.owner_account if owned_saved else _author(dialog, row)
     kind = _kind(row)
     sender_id = _sender_id(dialog, row, author)
     protection = message_protection_reason(dialog, row)
@@ -690,7 +693,7 @@ def _project(
     album = getattr(row, "grouped_id", None)
     link = None
     owner_group_link = dialog.owner_view and protection != "temporary"
-    if target.entry.kind == "group" and owner_group_link:
+    if target.entry.kind == "group" and owner_group_link and dialog.owner_account == "ru":
         # Basic groups have no t.me/c link. Web K's signed-in router accepts
         # the marked peer ID and an exact message ID in the fragment.
         link = f"https://web.telegram.org/k/#{target.peer_id}?message={row.id}"
@@ -919,6 +922,7 @@ async def _read_history(
     owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None,
     inbox: InboxScan | None = None,
     subscription: bool = False, channel_grant: ChannelGrant | None = None,
+    owner_account: OwnerAccount = "ru",
 ) -> HistoryPage:
     from telethon.errors import RPCError
 
@@ -943,6 +947,7 @@ async def _read_history(
             client, target, owner_id, by_id, bot_id, group_peer_id=group_peer_id,
             owner_view=query.owner_view,
         )
+        dialog = replace(dialog, owner_account=owner_account)
         row = await exact_message(client, dialog, message_id)
         exact = _project(dialog, row, tokens, requested_thread=requested_thread)
         assert exact is not None
@@ -1041,6 +1046,8 @@ async def _read_history(
                 )
                 if query.owner_view:
                     calls += dialog.rpc_count
+            if owner_account != "ru":
+                dialog = replace(dialog, owner_account=owner_account)
             if sources is not None:
                 sources[index].chat = dialog.target.entry
             if query.text is not None and (
@@ -1179,11 +1186,12 @@ async def _read_history(
     return page
 
 
-async def read_ru_history(
+async def read_dialog_history(
     client: Any, query: HistoryQuery, tokens: RxTokens, *, owner_id: int,
     by_id: int | None, bot_id: int | None, group_peer_id: int | None = None,
     subscription: bool = False,
     channel_grant: ChannelGrant | None = None,
+    owner_account: OwnerAccount = "ru",
 ) -> HistoryPage:
     from telethon.errors import RPCError
 
@@ -1191,11 +1199,15 @@ async def read_ru_history(
         return await _read_history(
             client, query, tokens, owner_id=owner_id, by_id=by_id, bot_id=bot_id,
             group_peer_id=group_peer_id, subscription=subscription, channel_grant=channel_grant,
+            owner_account=owner_account,
         )
     except RPCError as error:
         if _is_access_error(error):
             raise CommandRuntimeError("history_dialog_unavailable") from None
         raise
+
+
+read_ru_history = read_dialog_history
 
 
 async def read_ru_inbox(
