@@ -11,7 +11,15 @@ For Gate Business use `gate_save_reply_draft`. For personal messages use
 | `:murmalina_heart:` | Original handwritten heart |
 | `:murmalina_heart_outline:` | Green outline |
 | `:murmalina_m:` | Raspberry script M |
-| `:murmalina_signature:` | M and heart in a single square |
+| `:murmalina_signature:` | Previous M with the outline heart |
+| `:murmalina_short_signature:` | Approved short signature, handwritten M and crossed-tail heart as one emoji (✍️) |
+
+For «короткая подпись Мурмалины» use `:murmalina_short_signature:` alone.
+For an opening heart with crossed tails use `:murmalina_heart:`.
+
+```text
+:murmalina_heart: Example :murmalina_short_signature:
+```
 
 Example with two separate glyphs and a thin space (U+2009)
 

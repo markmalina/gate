@@ -9,11 +9,13 @@ ALTS = {
     "murmalina_heart_outline": "🤍",
     "murmalina_m": "Ⓜ️",
     "murmalina_signature": "💌",
+    "murmalina_short_signature": "✍️",
 }
 HINT = (
     "Markdown custom emoji: :murmalina_heart: (original), :murmalina_heart_outline: "
     "(green outline), :murmalina_m: (raspberry script M), :murmalina_signature: "
-    "(combined M and heart). Use only on request. For separate glyphs use "
+    "(previous design), :murmalina_short_signature: (approved short signature / "
+    "короткая подпись Мурмалины, one emoji). Use only on request. For separate glyphs use "
     ":murmalina_m: :murmalina_heart_outline: . Or ![💚](tg://emoji?id=ID) with the "
     "document's actual fallback. Inspect custom_emoji_id strings in preview."
 )
