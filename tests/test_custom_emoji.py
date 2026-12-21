@@ -77,9 +77,10 @@ async def test_resolve_only_requested_markdown_never_by_position():
     assert compile_text(":murmalina_m: :murmalina_heart_outline:", "markdown",
                         emojis=names).text == "Ⓜ️ 🤍"
     bad = pack()
-    bad["stickers"].append(bad["stickers"][0])
-    bad["stickers"][1]["needs_repainting"] = True
-    assert set(catalog(bad)) == {"murmalina_heart", "murmalina_heart_outline"}
+    by_alt = {item["emoji"]: item for item in bad["stickers"]}
+    bad["stickers"].append(by_alt["💌"])
+    by_alt["Ⓜ️"]["needs_repainting"] = True
+    assert set(catalog(bad)) == set(ALTS) - {"murmalina_signature", "murmalina_m"}
     with pytest.raises(FormattingError):
         compile_text(params["text"], "markdown", emojis=catalog(bad))
 
