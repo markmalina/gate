@@ -178,6 +178,12 @@ REPLY_CONTEXT_MESSAGE_SCHEMA = _object(
             "enum": ["text", "voice", "attachment", "contact"],
         },
         "text": _nullable("string"),
+        "entities": {"type": "array", "maxItems": 100, "items": _object({
+            "type": {"const": "custom_emoji"},
+            "offset": {"type": "integer", "minimum": 0},
+            "length": {"type": "integer", "minimum": 1},
+            "custom_emoji_id": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+        })},
         "text_status": {
             "type": "string",
             "enum": ["available", "no_text", "source_unavailable", "processing_failed"],
@@ -344,8 +350,9 @@ TELEGRAM_ENTITY_SCHEMA = _object(
     {
         "type": {"type": "string", "enum": [
             "bold", "italic", "strikethrough", "underline", "spoiler",
-            "text_link", "code", "pre", "blockquote",
+            "text_link", "code", "pre", "blockquote", "custom_emoji",
         ]},
+        "custom_emoji_id": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
         "offset": {"type": "integer", "minimum": 0},
         "length": {"type": "integer", "minimum": 1},
         "url": {"type": "string"},

@@ -3,6 +3,7 @@
 Explicit plain mode is literal. Markdown supports **bold**, *italic* / _italic_,
 ~~strike~~, __underline__, ||spoiler||, inline and fenced backtick code,
 HTTP(S) links, ATX headings (bold), literal list markers and > blockquotes.
+Custom emoji use :murmalina_…: or ![fallback](tg://emoji?id=ID).
 Backslash escapes punctuation. Tables, images, HTML, reference links, nested
 quotes, crossing ranges and styles containing code are rejected. Oversized
 results are rejected; this module never splits, sends or retries messages.
@@ -16,8 +17,10 @@ import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
+
+from app.application.telegram_emoji import INLINE, NAME, Catalog, valid_alt, valid_id
 
 FORMAT_KEY = "telegram_formatting"
 CAPTION_FORMAT_KEY = "telegram_document_caption_formatting"
@@ -33,7 +36,9 @@ _STYLES = {
     "*": "italic",
     "_": "italic",
 }
-_ENTITY_TYPES = frozenset((*_STYLES.values(), "code", "pre", "text_link", "blockquote"))
+_ENTITY_TYPES = frozenset(
+    (*_STYLES.values(), "code", "pre", "text_link", "blockquote", "custom_emoji")
+)
 _INLINE_STYLES = frozenset(_STYLES.values())
 _FIELDS = frozenset(
     {
@@ -56,7 +61,7 @@ class FormattingError(ValueError):
         self.message = message
 
 
-def _fail(message: str, code: str = "invalid_formatting") -> None:
+def _fail(message: str, code: str = "invalid_formatting") -> NoReturn:
     raise FormattingError(code, message)
 
 
@@ -116,7 +121,8 @@ def _url(url: str) -> None:
 
 
 class _Inline:
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, emojis: Catalog | None) -> None:
+        self.emojis = emojis
         self.source = source
         self.position = 0
         self.parts: list[str] = []
@@ -164,6 +170,25 @@ class _Inline:
                     {"type": "code", "offset": start, "length": self.length - start}
                 )
                 self.position = end + 1
+                continue
+            alias = NAME.match(s, p) if c == ":" else None
+            inline = INLINE.match(s, p) if c == "!" else None
+            if alias or inline:
+                if alias:
+                    item = (self.emojis or {}).get(alias[1])
+                    if not item:
+                        _fail("Custom emoji missing or ambiguous", "emoji_unavailable")
+                    alt, key = item
+                    self.position = alias.end()
+                else:
+                    assert inline
+                    alt, key = inline.groups()
+                    self.position = inline.end()
+                self.entities.append({
+                    "type": "custom_emoji", "offset": self.length,
+                    "length": _units(alt), "custom_emoji_id": key,
+                })
+                self.append(alt)
                 continue
             if c == "[":
                 if in_link:
@@ -233,7 +258,7 @@ class _Inline:
             _fail("Markdown contains an unclosed formatting or link delimiter")
 
 
-def _markdown(source: str) -> tuple[str, list[dict[str, Any]]]:
+def _markdown(source: str, emojis: Catalog | None) -> tuple[str, list[dict[str, Any]]]:
     lines = source.splitlines(keepends=True)
     parts: list[str] = []
     entities: list[dict[str, Any]] = []
@@ -302,7 +327,7 @@ def _markdown(source: str) -> tuple[str, list[dict[str, Any]]]:
             body = heading.group(1)
         # A leading list marker is literal even when '*' is the bullet.
         bullet = re.match(r"(\s*(?:[-+*]|\d+[.)])[ \t]+)(.*)$", body)
-        parser = _Inline(bullet.group(2) if bullet else body)
+        parser = _Inline(bullet.group(2) if bullet else body, emojis)
         prefix = bullet.group(1) if bullet else ""
         parser.append(prefix)
         parser.parse()
@@ -338,6 +363,10 @@ def _validate_entities(text: str, entities: list[dict[str, Any]]) -> None:
         if not isinstance(kind, str) or kind not in _ENTITY_TYPES:
             _fail("Formatting entity type is unsupported")
         fields = {"type", "offset", "length"}
+        if kind == "custom_emoji":
+            fields.add("custom_emoji_id")
+            if not valid_id(entity.get("custom_emoji_id")):
+                _fail("Invalid custom emoji document ID")
         if kind == "text_link":
             fields.add("url")
             if not isinstance(entity.get("url"), str):
@@ -357,6 +386,10 @@ def _validate_entities(text: str, entities: list[dict[str, Any]]) -> None:
             _fail("Formatting entity offsets and lengths are invalid")
         if start not in boundaries or start + length not in boundaries:
             _fail("Formatting entity splits a Unicode character or exceeds text")
+        if kind == "custom_emoji":
+            alt = text.encode("utf-16-le")[start * 2:(start + length) * 2].decode("utf-16-le")
+            if not valid_alt(alt):
+                _fail("Custom emoji must cover one fallback emoji")
         canonical = json.dumps(entity, sort_keys=True)
         if canonical in seen:
             _fail("Duplicate formatting entities are invalid")
@@ -372,6 +405,10 @@ def _validate_entities(text: str, entities: list[dict[str, Any]]) -> None:
             kinds = {left["type"], right["type"]}
             if kinds & {"code", "pre"}:
                 _fail("Code cannot overlap other formatting")
+            if kinds == {"custom_emoji"}:
+                _fail("Custom emoji cannot overlap")
+            if kinds == {"custom_emoji", "blockquote"}:
+                continue
             if left["type"] not in _INLINE_STYLES and right["type"] not in _INLINE_STYLES:
                 _fail("Links and blockquotes cannot contain each other")
 
@@ -411,6 +448,7 @@ def compile_text(
     text_format: str = "plain",
     max_length: int = 4096,
     allow_empty: bool = False,
+    *, emojis: Catalog | None = None,
 ) -> FormattingPreview:
     """Compile and snapshot; no IO, guessing, splitting or external effects."""
     if (
@@ -422,7 +460,7 @@ def compile_text(
     _unicode(source_text)
     if len(source_text) > MAX_SOURCE_LENGTH:
         _fail("Source text exceeds the supported parsing limit", "text_too_long")
-    text, entities = (source_text, []) if text_format == "plain" else _markdown(source_text)
+    text, entities = (source_text, []) if text_format == "plain" else _markdown(source_text, emojis)
     _text_limits(text, max_length, allow_empty)
     # Equal style entities (for example '# **Heading**') have one meaning.
     entities = list({json.dumps(e, sort_keys=True): e for e in entities}.values())

@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from app.application.dialog_snapshots import REVISION_PATTERN
+from app.application.telegram_emoji import Catalog
 from app.application.telegram_formatting import FormattingError, FormattingPreview, compile_text
 from app.application.telegram_rich import compile_rich
 from app.core.mcp_security import Principal
@@ -92,7 +93,8 @@ class ReplyDraftWriter(Protocol):
 class SaveReplyDraftService:
     """Validate draft intent and delegate persistence without external delivery."""
 
-    def __init__(self, writer: ReplyDraftWriter) -> None:
+    def __init__(self, writer: ReplyDraftWriter, *, emojis: Catalog | None = None) -> None:
+        self._emojis = emojis
         self._writer = writer
 
     async def execute(self, command: SaveReplyDraftCommand) -> SavedReplyDraft:
@@ -142,7 +144,12 @@ class SaveReplyDraftService:
                 )
         else:
             try:
-                preview = compile_text(command.text, text_format=command.text_format)
+                if self._emojis:
+                    preview = compile_text(
+                        command.text, text_format=command.text_format, emojis=self._emojis,
+                    )
+                else:
+                    preview = compile_text(command.text, text_format=command.text_format)
             except FormattingError as exc:
                 raise ReplyDraftError(code=exc.code, message=exc.message) from exc
             text = preview.text

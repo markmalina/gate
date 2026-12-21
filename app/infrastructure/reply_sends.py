@@ -23,6 +23,7 @@ from app.application.reply_sends import (
     ReplySendResult,
     SendApprovedReplyCommand,
 )
+from app.application.telegram_emoji import match_emoji
 from app.application.telegram_formatting import (
     CAPTION_FORMAT_KEY,
     FORMAT_KEY,
@@ -30,6 +31,7 @@ from app.application.telegram_formatting import (
     FormattingPreview,
     stored_preview,
 )
+from app.application.telegram_message_content import rich_emoji
 from app.application.telegram_rich import RichPreview
 from app.core.config import Settings
 from app.infrastructure.dialog_snapshots import (
@@ -326,6 +328,8 @@ class SqlTelegramReplySender:
                     entities=list(context.formatting.entities),
                     business_connection_id=reservation.business_connection_id,
                 )
+                match_emoji(context.formatting.text, context.formatting.entities,
+                            telegram_result.get("result"))
             else:
                 telegram_result = await self._telegram.send_plain_message(
                     chat_id=context.target_chat_id,
@@ -2438,6 +2442,11 @@ def _validate_rich_provider_result(
         or message.get("business_connection_id") != business_connection_id
     ):
         raise RuntimeError("telegram_rich_ack_mismatch")
+    if isinstance(context.formatting, RichPreview):
+        blocks = list(context.formatting.blocks)
+        if '"custom_emoji_id"' in json.dumps(blocks):
+            if rich_emoji({"blocks": blocks}) != rich_emoji(rich):
+                raise RuntimeError("telegram_custom_emoji_unconfirmed")
 
 
 def _validate_document_provider_result(
