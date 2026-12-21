@@ -219,11 +219,13 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
     ]
     assert len(expected_legacy_core) == 18
     assert mcp_routes.MCP_LEGACY_STATUS_TOOL_NAMES == expected_legacy_core
-    # The three opt-in tools are callable by name but absent from the default catalog.
+    # The opt-in tools are callable by name but absent from the default catalog.
     assert mcp_routes.MCP_TOOL_SCOPES == expected_scopes | {
         "gate_watch_voice_submit": "gate:agents:manage",
         "gate_owner_api_task": "gate:agents:manage",
         "gate_owner_bonus_sync": "gate:agents:manage",
+        "gate_emoji_catalog": "gate:personal:owner",
+        "gate_emoji_bind": "gate:personal:owner",
     }
     assert set(MCP_TOOL_OUTPUT_SCHEMAS) == set(expected_names)
 

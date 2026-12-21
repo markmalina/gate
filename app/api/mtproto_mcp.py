@@ -5,8 +5,9 @@ from typing import Any
 
 import httpx
 from pydantic import BaseModel, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.emoji_catalog import for_markdown
+from app.api.emoji_catalog import for_markdown, is_owner
 from app.api.mcp_results import tool_error_result, tool_result
 from app.api.personal_command_mcp import personal_oauth_error
 from app.api.personal_product_mcp import BRIDGE_HEADER, BRIDGE_ORIGIN, work_file_tool
@@ -105,6 +106,7 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
 
 async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
                authorization: str | None, telegram: TelegramClient | None = None,
+               session: AsyncSession | None = None,
                ) -> dict[str, Any]:
     op = TOOLS[tool]
     execute = op.endswith("_execute")
@@ -142,7 +144,10 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
                 and isinstance(params.get("text"), str) and NAME.search(params["text"])):
             # Send resolved, checked entities across the bridge. Neither the worker nor
             # later execution can pick another document after an approval.
-            symbols = await for_markdown(params, telegram)
+            owner_db = session if is_owner(settings, principal) else None
+            symbols = await for_markdown(params, telegram, owner_db)
+            if owner_db is not None and owner_db.in_transaction():
+                await owner_db.rollback()
             preview = compile_text(params["text"], "markdown", emojis=symbols)
             if params.get("entities") is not None or params.get("rich_text") is not None:
                 return fail("invalid_arguments")

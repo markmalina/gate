@@ -80,8 +80,8 @@ from app.api.personal_command_mcp import (
     personal_command_call,
     personal_command_tools,
 )
-from app.api import mtproto_mcp
-from app.api.emoji_catalog import for_markdown
+from app.api import emoji_tools, mtproto_mcp
+from app.api.emoji_catalog import for_markdown, is_owner
 from app.application.telegram_emoji import HINT as EMOJI_HINT
 from app.api.personal_sender_mcp import sender_call, sender_tools
 from app.personal_telegram.by_reader_contract import BY_READER_INPUTS
@@ -218,6 +218,7 @@ MCP_AUTH_MODE_OAUTH = "oauth"
 MCP_TOOL_SCOPES = {
     owner_tasks.NAME: owner_tasks.SCOPE,
     owner_bonus.NAME: owner_tasks.SCOPE,
+    **dict.fromkeys(emoji_tools.TOOLS, emoji_tools.OWNER_SCOPE),
     "gate_get_status": "gate:status:read",
     "gate_list_unanswered": "gate:inbox:read",
     "gate_get_reply_context": "gate:inbox:read",
@@ -356,7 +357,7 @@ async def mcp_endpoint(
         arguments = params.get("arguments", {})
         if isinstance(tool_name, str) and tool_name in mtproto_mcp.TOOLS:
             return await mtproto_mcp.call(
-                settings, request_id, tool_name, arguments, authorization, telegram,
+                settings, request_id, tool_name, arguments, authorization, telegram, session,
             )
         if tool_name == ATTACHMENT_PART_TOOL:
             return await group_attachment_part_call(settings, request_id, arguments, authorization)
@@ -407,6 +408,10 @@ async def mcp_endpoint(
                 scope=MCP_TOOL_SCOPES[tool_name],
                 error=exc.error,
                 description=exc.description,
+            )
+        if tool_name in emoji_tools.TOOLS:
+            return await emoji_tools.call(
+                tool_name, request_id, arguments, principal, settings, session, telegram,
             )
         if tool_name == owner_bonus.NAME:
             return await owner_routes.sync(request_id, arguments, principal, settings, session)
@@ -529,6 +534,7 @@ async def mcp_endpoint(
             )
         if tool_name == "gate_save_reply_draft":
             return await _save_reply_draft_tool_result(
+                owner_catalog=is_owner(settings, principal),
                 telegram=telegram,
                 request_id=request_id,
                 arguments=arguments,
@@ -938,6 +944,7 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
         *product_tools(settings),
         *sender_tools(settings),
         *mtproto_mcp.tools(settings),
+        *emoji_tools.tools(settings),
     ]
 
 
@@ -1836,6 +1843,7 @@ def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
 
 async def _save_reply_draft_tool_result(
     *,
+    owner_catalog: bool = False,
     telegram: TelegramClient | None = None,
     request_id: Any,
     arguments: JsonObject,
@@ -1883,7 +1891,8 @@ async def _save_reply_draft_tool_result(
         )
 
     service = SaveReplyDraftService(
-        SqlReplyDraftWriter(session), emojis=await for_markdown(arguments, telegram),
+        SqlReplyDraftWriter(session),
+        emojis=await for_markdown(arguments, telegram, session if owner_catalog else None),
     )
     try:
         saved = await service.execute(
