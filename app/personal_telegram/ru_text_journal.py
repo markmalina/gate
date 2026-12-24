@@ -16,6 +16,7 @@ from app.personal_telegram.rx_operations import (
     RU_TEXT_FLOOD_WAIT,
     RU_TEXT_SLOW_MODE,
     RxOperations,
+    blocks_dispatch,
     check_text_fence,
     legacy_text_peer_keys,
     text_fence_query,
@@ -28,6 +29,24 @@ FILE_SEND_ACTIONS = frozenset({"documents", "video"})
 
 
 class RuTextJournal(RxOperations):
+    result_routes: dict[str, str] | None = None
+
+    def blocking_send(self, rows: list[RuntimeOperationRow], peers: set[str],
+                      now: datetime) -> dict[str, Any] | None:
+        for prior in rows:
+            if not blocks_dispatch(prior, peers, now):
+                continue
+            detail: dict[str, Any] = {"reason": "ru_text_reconciliation_required",
+                                      "stage": "claim", "prior_state": prior.state}
+            if (self.result_routes and prior.client_namespace in self.result_routes
+                    and prior.capability == RU_TEXT_CAPABILITY
+                    and prior.owner_subject == self.store.scope.owner_subject
+                    and prior.binding_id == self.store.scope.binding_id):
+                detail.update(blocking_operation_id="ru_text_" + prior.id.hex,
+                              result_tool=self.result_routes[prior.client_namespace])
+            return detail
+        return None
+
     async def lock_binding(self, db: Any) -> None:
         if isinstance(self.store, ByStore):
             # The BY lease and verified identity belong to the separate BY worker.
@@ -155,6 +174,23 @@ class RuTextJournal(RxOperations):
             if row.peer_key == rx_key:
                 peer_keys.add("fixed:erexobot")
             peers = (await db.scalars(text_fence_query(binding.binding_id, peer_keys, now))).all()
+            if self.result_routes and not is_document and row.attempt_id is None:
+                blocked = self.blocking_send(list(peers), peer_keys, now)
+                if blocked:
+                    # Commit this refusal in the transaction holding the claim lock.
+                    # Never touch the earlier attempt or make this ticket replayable.
+                    row.state, row.error_code = "rejected", blocked["reason"]
+                    row.available_at = now
+                    data.pop("safe_retry", None)
+                    data["receipt"].pop("retry_at", None)
+                    data["receipt"].update(
+                        diagnostic=blocked, sent=False, delivery_status="not_sent",
+                        retryable=False, next="Reconcile the earlier operation. Do not resend.",
+                    )
+                    row.payload_ciphertext = self.store._cipher.seal(
+                        self.store.scope, operation, data,
+                    )
+                    return row, self.public(row)
             limited = check_text_fence(list(peers), peer_keys, now)
             if limited is not None:
                 return row, limited
@@ -229,15 +265,27 @@ class RuTextJournal(RxOperations):
             data["receipt"]["telegram_acknowledged_ids"] = ids
             row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
 
-    async def result(self, operation: UUID) -> dict[str, Any]:
+    async def result(self, operation: UUID, *, inspect_peer: bool = False) -> dict[str, Any]:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
                 self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
             )
             if row is None:
                 raise CommandRuntimeError("ru_text_operation_not_found")
-            self.expire(row, utc_now())
-            return self.public(row)
+            now = utc_now()
+            self.expire(row, now)
+            receipt = self.public(row)
+            if (inspect_peer and self.result_routes and row.attempt_id is None
+                    and row.state in {"prepared", "expired"}):
+                # Old versions rolled back a refused claim. Report the *current*
+                # fence separately, never invent a historical failure or arm a send.
+                keys = legacy_text_peer_keys(row.peer_key)
+                rows = await db.scalars(text_fence_query(row.binding_id, keys, now))
+                blocked = self.blocking_send(list(rows), keys, now)
+                if blocked:
+                    receipt.update(current_blocker=blocked, sent=False, retryable=False,
+                                   delivery_status="not_sent")
+            return receipt
 
     @staticmethod
     def expire(row: RuntimeOperationRow, now: datetime) -> None:

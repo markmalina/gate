@@ -140,7 +140,7 @@ async def send_media(
 
     if isinstance(query, MediaResult):
         operation = UUID(hex=query.operation_id.removeprefix("ru_text_"))
-        receipt = await journal.result(operation)
+        receipt = await journal.result(operation, inspect_peer=query.reconcile)
         if query.reconcile and receipt["state"] in {"unknown", "succeeded"}:
             return await mtproto_large.verify(
                 (journal.store.scope.binding_id, journal.namespace, operation), receipt,

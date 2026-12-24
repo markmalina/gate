@@ -74,7 +74,7 @@ class RuTextBridge:
     ) -> dict[str, Any]:
         if isinstance(query, TextResult):
             operation = UUID(hex=query.operation_id.removeprefix("ru_text_"))
-            receipt = await self.journal.result(operation)
+            receipt = await self.journal.result(operation, inspect_peer=query.reconcile)
             if receipt.get("action") == "video":
                 raise CommandRuntimeError("ru_text_operation_not_found")
             if query.reconcile and receipt["state"] == "unknown":
