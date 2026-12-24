@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
-from app.personal_telegram import bot_link_check, ru_text_bridge
+from app.personal_telegram import bot_link_browser, bot_link_check, ru_text_bridge
 from app.personal_telegram.bot_content import describe, destination, visible_text
 from app.personal_telegram.bot_link_browser import LoginPolicy, verify_login
 from app.personal_telegram.by_journal import ByScope, by_store
@@ -183,7 +183,9 @@ async def storage(tmp_path, account):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("account", ["RU", "BY"])
-@pytest.mark.parametrize("case", ["ok", "plain", "changed", "protected", "ambiguous", "lost"])
+@pytest.mark.parametrize("case", [
+    "ok", "plain", "changed", "protected", "ambiguous", "lost", "offline", "missing",
+])
 async def test_single_claim_and_immutable_receipt(tmp_path, monkeypatch, case, account):
     tg = Telegram()
     tg.changed = case == "changed"
@@ -200,18 +202,39 @@ async def test_single_claim_and_immutable_receipt(tmp_path, monkeypatch, case, a
         calls.append(True)
         return "unknown" if case == "lost" else "verified"
 
+    probes = []
+
+    async def preflight(policy, deadline):
+        assert not tg.sent
+        probes.append(True)
+        return "page_unavailable" if case == "offline" else "ready"
+
+    monkeypatch.setattr(ru_text_bridge, "preflight_login", preflight)
     monkeypatch.setattr(ru_text_bridge, "verify_login", check)
+    if case == "missing":
+        monkeypatch.setattr(ru_text_bridge, "browser_ready", lambda: False)
     async with storage(tmp_path, account) as store:
         async def run(name, **args):
             return await session.run(name, INPUTS[name](**args), store)
 
         preview = await run("text_prepare", peer_ref=ref, text=POLICY.command, request_key="one")
+        if case == "missing":
+            assert preview["link_check_status"] == "browser_unavailable"
+            assert "link_check" not in preview and preview["approval"]
+            assert not tg.sent and not probes
+            return
         option = preview["link_check"]
         assert option["approval"] != preview["approval"] and option["origin"] == POLICY.origin
         choice = preview if case == "plain" else option
         receipt = await run("text_execute", approval=choice["approval"])
         assert fragment() not in str(receipt)
-        assert len(tg.sent) == int(case != "protected")
+        assert len(tg.sent) == int(case not in ("protected", "offline"))
+        if case == "offline":
+            assert receipt["state"] == "rejected"
+            assert receipt["link_check_status"] == "page_unavailable"
+            assert receipt["login_verified"] is False
+        if case in ("protected", "plain"):
+            assert not probes
         assert len(calls) == int(case in ("ok", "lost"))
         if case in ("ok", "lost"):
             assert receipt["link_check_status"] == ("verified" if case == "ok" else "unknown")
@@ -220,7 +243,7 @@ async def test_single_claim_and_immutable_receipt(tmp_path, monkeypatch, case, a
         assert await run("text_result", operation_id=preview["operation_id"]) == receipt
         assert await run("text_execute", approval=option["approval"]) == receipt
         assert await run("text_execute", approval=preview["approval"]) == receipt
-        assert len(tg.sent) <= 1 and len(calls) <= 1
+        assert len(tg.sent) <= 1 and len(calls) <= 1 and len(probes) <= 1
 
 
 @pytest.mark.anyio
@@ -265,3 +288,41 @@ async def test_browser(case, outcome, caplog):
     assert fragment() not in caplog.text and "SYNTHETIC CONTENT" not in caplog.text
     if case in ("foreign", "deadline"):
         assert not history
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("fail", "expected"), [
+    ("package", "browser_unavailable"), ("html", "page_unavailable"),
+    ("js", "script_unavailable"), ("drift", "unexpected_script"), ("none", "ready"),
+])
+async def test_public_preflight_never_redeems(fail, expected, monkeypatch, caplog):
+    history = []
+
+    def unavailable(module):
+        raise ImportError("DO NOT EXPOSE")
+
+    if fail == "package":
+        monkeypatch.setattr(bot_link_browser, "import_module", unavailable)
+        assert not bot_link_browser.browser_ready()
+
+    async def respond(request):
+        history.append((request.method, request.url.path))
+        if request.url.path == "/":
+            if fail == "html":
+                raise httpx.ConnectError("DO NOT EXPOSE")
+            return httpx.Response(200, text=(
+                '<form id="redeem" action="/login" method="post">'
+                '<input type="hidden" name="grant"></form><script src="/redeem.js" defer></script>'
+            ))
+        if fail == "js":
+            return httpx.Response(502)
+        return httpx.Response(200, content=b"changed" if fail == "drift" else SCRIPT)
+
+    result = await bot_link_browser.preflight_login(
+        POLICY, int(time()) + 60, transport=httpx.MockTransport(respond),
+    )
+    assert result == expected
+    assert history == [("GET", "/"), ("GET", "/redeem.js")][
+        :{"package": 0, "html": 1}.get(fail, 2)
+    ]
+    assert "DO NOT EXPOSE" not in caplog.text

@@ -27,6 +27,7 @@ contact-sync = [
 ]
 personal-telegram = [
   "Telethon==1.44.0",
+  "mechanize==0.4.11",
 ]
 dev = [
   "mechanize==0.4.11",

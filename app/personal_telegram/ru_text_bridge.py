@@ -8,7 +8,12 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID, uuid5
 
-from app.personal_telegram.bot_link_browser import LoginPolicy, verify_login
+from app.personal_telegram.bot_link_browser import (
+    LoginPolicy,
+    browser_ready,
+    preflight_login,
+    verify_login,
+)
 from app.personal_telegram.bot_link_check import (
     check_context,
     fresh_link,
@@ -187,7 +192,9 @@ class RuTextBridge:
         policy = match_policy(self.journal.account, data.get("link_bot", ""), data.get("text", ""))
         if self.preview_destination and policy is not None:
             deadline = int(_utc(row.created_at).timestamp()) + 300
-            if utc_now().timestamp() < deadline:
+            if not browser_ready():
+                options["link_check_status"] = "browser_unavailable"
+            elif utc_now().timestamp() < deadline:
                 # The optional ticket and the ordinary one compete for the same single claim.
                 options["link_check"] = {
                     "bot": policy.bot, "button": policy.label, "origin": policy.origin,
@@ -307,6 +314,17 @@ class RuTextBridge:
             ):
                 raise CommandRuntimeError("ru_text_topic_changed")
             if policy is not None:
+                dialog = await check_context(telegram.client, dialog, policy, deadline)
+                readiness = await preflight_login(policy, deadline)
+                if readiness != "ready":
+                    link_status = readiness
+                    raise CommandRuntimeError("bot_link_preflight_failed")
+                # The public page may take time. Revalidate the recipient before arming.
+                dialog, topic = await telegram.check(draft)
+                if (dialog.display_name != receipt["display_name"]
+                        or topic != receipt["topic_id"]
+                        or dialog.topic_title != receipt["topic_title"]):
+                    raise CommandRuntimeError("bot_link_context_changed")
                 dialog = await check_context(telegram.client, dialog, policy, deadline)
             random_id = self.journal.random_ids(operation, 1)[0]
             await self.journal.arm(operation, random_id)

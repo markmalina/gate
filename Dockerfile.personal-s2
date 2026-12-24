@@ -9,6 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && pip install -c /tmp/runtime.txt aiosqlite fastapi 'uvicorn[standard]' cryptography Pillow httpx PyJWT \
     'Telethon==1.44.0' 'qrcode==8.2' 'mechanize==0.4.11' sqlalchemy asyncpg alembic pydantic-settings
 
+RUN python -c "import mechanize; mechanize.Browser()"
+
 COPY app ./app
 COPY alembic.ini ./
 COPY alembic ./alembic
