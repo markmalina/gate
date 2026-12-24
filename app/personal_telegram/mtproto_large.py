@@ -12,7 +12,7 @@ from time import monotonic
 from typing import Any
 from uuid import UUID
 
-INLINE = 32 * 1024 * 1024
+INLINE = 8 * 1024 * 1024
 SESSION_SECONDS = 240
 CLAIM_SECONDS = 280
 type Receipt = dict[str, Any]

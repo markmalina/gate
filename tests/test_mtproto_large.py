@@ -101,3 +101,46 @@ async def test_cancellation_before_claim_stops_worker():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert stopped.is_set()
+
+
+async def test_mid_size_work_uses_supervised_transfer():
+    def background(*sizes):
+        return mtproto_large.large({"files": [{"size": size} for size in sizes]})
+
+    assert not background(8 << 20)
+    assert background(8 << 20, 1)
+    assert background(25_121_836)
+    assert background(25 << 20)
+    assert background(32 << 20)
+
+
+async def test_startup_owner_inspection_never_unlocks_or_logs_token(caplog):
+    from contextlib import asynccontextmanager
+
+    from app.personal_telegram.command_scope import utc_now
+    from app.personal_telegram.product_bridge import inspect_startup_owner, lease_fingerprint
+
+    owner = uuid4()
+    binding = SimpleNamespace(
+        id=uuid4(), lease_owner=owner, lease_generation=3, session_generation=1,
+        lease_expires_at=utc_now(),
+    )
+
+    async def get(model, key):
+        assert key == binding.id
+        return binding
+
+    @asynccontextmanager
+    async def sessions():
+        yield SimpleNamespace(get=get)
+
+    journal = SimpleNamespace(
+        scope=SimpleNamespace(binding_id=binding.id), store=SimpleNamespace(sessions=sessions),
+    )
+    await inspect_startup_owner(journal)
+    assert binding.lease_owner == owner
+    assert "expired=True" in caplog.text
+    assert str(owner) not in caplog.text and owner.hex not in caplog.text
+    assert lease_fingerprint(binding) in caplog.text
+    binding.lease_generation += 1
+    assert lease_fingerprint(binding) not in caplog.text
