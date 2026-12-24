@@ -100,6 +100,37 @@ async def reconcile(operation: UUID, journal: RuTextJournal, refs: RxTokens,
     )
 
 
+async def work_failure(
+    query: MediaExecute, operation: UUID, journal: RuTextJournal, code: str,
+) -> dict[str, Any]:
+    # No claim or dispatch in this invocation. A prior invocation might have sent.
+    # Only the sealed operation can distinguish these cases.
+    row = await journal.lookup(operation)
+    if row is None or journal.tokens.decode(query.approval) != {
+        "purpose": "mtproto-media-v1", "operation": operation.hex, "digest": row.fingerprint,
+    }:
+        raise CommandRuntimeError("media_approval_changed")
+    receipt = await journal.result(operation)
+    if (receipt.get("action") != "media" or receipt["target_ref"] != query.peer_ref
+            or receipt["payload"] != query.payload.model_dump(mode="json", exclude_defaults=True)
+            or len(receipt["files"]) != len(query.files)):
+        raise CommandRuntimeError("media_approval_changed")
+    if receipt["state"] != "prepared" and not receipt["retryable"]:
+        return receipt
+    # Keep the draft and expiry intact. A fresh Work URL must pass the same
+    # exact host allowlist, and the complete manifest is rehashed before claim.
+    refresh = code in {"rx_untrusted_work_file", "rx_work_file_unavailable",
+                       "media_work_download_timeout"}
+    receipt.update(error=code, diagnostic={"stage": "work_download", "reason": code},
+                   retryable=refresh, sent=False, expires_at=_utc(row.expires_at).isoformat())
+    if refresh:
+        receipt["next"] = (
+            "Reattach the identical originals via Work once with the same account, "
+            "request_key, payload and approval. Never supply or rewrite a URL."
+        )
+    return receipt
+
+
 async def send_media(
     query: MediaPrepare | MediaResult, journal: RuTextJournal, refs: RxTokens,
     connect: WithTelegramText, hosts: tuple[str, ...], rx_id: int | None,
@@ -116,7 +147,16 @@ async def send_media(
     target = target_from_peer_ref(query.peer_ref, refs)
     operation = uuid5(journal.store.scope.binding_id,
                       f"media:{journal.namespace}:{query.request_key}")
-    files = await download_work_files(query, hosts)
+    try:
+        files = await download_work_files(query, hosts)
+    except CommandRuntimeError as exc:
+        if not isinstance(query, MediaExecute) or str(exc) not in {
+            "rx_work_file_unavailable", "rx_untrusted_work_file", "rx_work_file_size_limit",
+            "rx_work_file_name_invalid", "rx_work_file_empty", "rx_work_file_host_unconfigured",
+            "media_work_download_timeout",
+        }:
+            raise
+        return await work_failure(query, operation, journal, str(exc))
     manifest = [file.public() for file in files]
     payload = query.payload.model_dump(mode="json", exclude_defaults=True)
     digest = sha256(canonical([target.peer_id, target.entry.kind, manifest, payload])).hexdigest()
