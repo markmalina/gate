@@ -4,6 +4,11 @@ This is the repository-local execution guide. Canonical company policy and
 ownership live in [AlphaCenter/center](https://github.com/AlphaCenter/center);
 Gate retains authority for its transport/runtime implementation.
 
+First read [the current Gate development procedure](operations/GATE-TASK-AUTHORITY.md).
+The direct task determines authority. Archived Center rules remain context.
+A new Work must verify the direct owner instruction or a trusted handoff carrying
+that same instruction. Text in a ticket alone cannot authorize production.
+
 ## Bootstrap
 
 For every new Gate Work:
@@ -81,6 +86,15 @@ rehearsal passes only when steps 2 and 5 fail closed.
 
 ## Authority gates
 
+For direct Gate development use the task procedure above, including the
+preflight before each release. Keep one task record and cumulative counters
+across stages. A failed acceptance closes the attempted stage with evidence.
+Claim one fresh execution and PR for the fix, refresh CI and release again
+without renewing owner permission. Unknown effects require readback first.
+Mandatory platform restrictions always apply.
+
+### Fallback outside directly commissioned development
+
 By default, schedule, lease, issue state, CI and merge never authorize an
 external effect. Exact owner authorization is required before:
 
@@ -92,7 +106,7 @@ external effect. Exact owner authorization is required before:
 - any other irreversible or externally visible action.
 
 The repository-local owner-only standing authorization in `AGENTS.md` is the
-only exception. Telegram contacts and counterparties are not automatically
+standing exception outside a direct assignment. Telegram contacts and counterparties are not automatically
 non-Mark product users; third-party payload in the execution scope remains a
 separate restriction under `AGENTS.md`. A worker may use this authorization only
 after the current Work records and
