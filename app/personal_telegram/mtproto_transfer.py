@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from app.personal_telegram import mtproto_large
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.rx_contract import MediaSend
 from app.personal_telegram.rx_operations import load_work_files
@@ -46,7 +47,7 @@ async def upload_parts(client: Any, file: Upload) -> Any:
         )
         for attempt in range(2):
             try:
-                async with asyncio.timeout(14 if size > 32 << 20 else 6):
+                async with asyncio.timeout(14 if size > mtproto_large.INLINE else 6):
                     if await client(request):
                         return
                 raise CommandRuntimeError("media_part_rejected")

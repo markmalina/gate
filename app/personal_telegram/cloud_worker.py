@@ -547,6 +547,9 @@ class RuCloudWorker:
 
             isolated = copy(self)
             isolated.ttl = timedelta(seconds=mtproto_large.CLAIM_SECONDS)
+            # Background transfers have 40 s of lease margin for startup and cleanup.
+            # The interactive 3 s disconnect deadline is too short after an upload.
+            isolated.disconnect_timeout = max(isolated.disconnect_timeout, 12.0)
             return await isolated._run_read(
                 call, passthrough=(RPCError,), operation_timeout=mtproto_large.SESSION_SECONDS,
             )

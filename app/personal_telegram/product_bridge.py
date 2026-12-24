@@ -585,6 +585,24 @@ def load_product_settings(environment: Mapping[str, str]) -> ProductSettings:
     return ProductSettings(enabled=enabled)  # type: ignore[call-arg]
 
 
+def lease_fingerprint(row: RuntimeBindingRow) -> str:
+    """Correlate a stranded owner across deployments without logging its token."""
+    identity = (f"{row.id}:{row.session_generation}:{row.lease_generation}:"
+                f"{row.lease_owner}")
+    return hashlib.sha256(identity.encode("ascii")).hexdigest()
+
+
+async def inspect_startup_owner(journal: ProductJournal) -> None:
+    async with journal.store.sessions() as db:
+        row = await db.get(RuntimeBindingRow, journal.scope.binding_id)
+        if row is not None and row.lease_owner is not None:
+            expired = row.lease_expires_at is not None and _utc(row.lease_expires_at) <= utc_now()
+            LOG.warning(
+                "RU startup owner present, expired=%s, fingerprint=%s",
+                expired, lease_fingerprint(row),
+            )
+
+
 @asynccontextmanager
 async def product_lifespan(
     app: FastAPI, environment: Mapping[str, str], *, expected_session_generation: int | None = None,
@@ -604,6 +622,7 @@ async def product_lifespan(
         journal.store.expected_session_generation = expected_session_generation
         async with asyncio.timeout(15):
             await journal.check_binding()
+            await inspect_startup_owner(journal)
         stop = asyncio.Event()
         wake = asyncio.Event()
         events = None
