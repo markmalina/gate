@@ -8,6 +8,13 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID, uuid5
 
+from app.personal_telegram.bot_link_browser import LoginPolicy, verify_login
+from app.personal_telegram.bot_link_check import (
+    check_context,
+    fresh_link,
+    match_policy,
+    policy_id,
+)
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import RuntimeOperationRow, _utc
 from app.personal_telegram.ru_forward_telegram import TelegramRuForward
@@ -109,6 +116,10 @@ class RuTextBridge:
             row = await self.journal.prepare_draft(operation, fingerprint, peer_key, {
                 "target": target.dump(), "text": draft.text, "topic_root": draft.topic_root,
                 "entities": list(entities),
+                "link_bot": getattr(dialog, "bot_username", "") if (
+                    self.preview_destination and target.entry.kind == "bot"
+                    and query.text_format == "plain" and draft.anchor is None
+                ) else "",
                 "receipt": {
                     "text_format": query.text_format,
                     "require_owner_pair": draft.require_owner_pair,
@@ -172,8 +183,24 @@ class RuTextBridge:
         data = self.journal.meta(row)
         # A previous worker cannot consume a formatted approval and send plain text.
         version = "ru-text-v2" if "entities" in data else "ru-text-v1"
+        options: dict[str, Any] = {}
+        policy = match_policy(self.journal.account, data.get("link_bot", ""), data.get("text", ""))
+        if self.preview_destination and policy is not None:
+            deadline = int(_utc(row.created_at).timestamp()) + 300
+            if utc_now().timestamp() < deadline:
+                # The optional ticket and the ordinary one compete for the same single claim.
+                options["link_check"] = {
+                    "bot": policy.bot, "button": policy.label, "origin": policy.origin,
+                    "effect": "Send the displayed command once and verify one fresh login. "
+                              "Only for an explicit owner request. No page content returned.",
+                    "expires_unix": deadline,
+                    "approval": self.journal.tokens.encode({
+                        "purpose": "bot-link-v1", "operation": row.id.hex, "digest": fingerprint,
+                        "policy": policy_id(policy), "deadline": deadline,
+                    }),
+                }
         return {
-            **self.journal.public(row),
+            **self.journal.public(row), **options,
             "approval": self.journal.tokens.encode({
                 "purpose": version, "operation": row.id.hex, "digest": fingerprint,
             }),
@@ -230,12 +257,28 @@ class RuTextBridge:
 
         try:
             ticket = self.journal.tokens.decode(approval)
-            if (ticket["purpose"] not in ("ru-text-v1", "ru-text-v2")
+            if (ticket["purpose"] not in ("ru-text-v1", "ru-text-v2", "bot-link-v1")
                     or not isinstance(ticket["digest"], str)):
                 raise ValueError("Wrong ticket")
             operation = UUID(hex=ticket["operation"])
         except (CommandRuntimeError, KeyError, TypeError, ValueError):
             raise CommandRuntimeError("ru_text_approval_invalid") from None
+        policy: LoginPolicy | None = None
+        deadline = 0
+        if ticket["purpose"] == "bot-link-v1":
+            saved = await self.journal.lookup(operation)
+            if not self.preview_destination or saved is None:
+                raise CommandRuntimeError("bot_link_approval_invalid")
+            original = self.journal.meta(saved)
+            policy = match_policy(
+                self.journal.account, original.get("link_bot", ""), original.get("text", ""),
+            )
+            deadline = int(_utc(saved.created_at).timestamp()) + 300
+            if (policy is None or policy_id(policy) != ticket["policy"]
+                    or deadline != ticket["deadline"]):
+                raise CommandRuntimeError("bot_link_approval_invalid")
+            if saved.state == "prepared" and utc_now().timestamp() >= deadline:
+                raise CommandRuntimeError("bot_link_approval_expired")
         row, existing = await self.journal.claim(operation, ticket["digest"], self.rx_key)
         if existing is not None:
             return existing
@@ -244,6 +287,8 @@ class RuTextBridge:
         if receipt.get("action") == "forward":
             return await self.execute_forward(operation, data)
         draft = restore_draft(data)
+        pending_url: str | None = None
+        link_status = "not_attempted" if policy else None
         in_send_rpc = False
         armed = False
         telegram_id: int | None = None
@@ -253,7 +298,7 @@ class RuTextBridge:
         wait_code, wait_seconds = None, None
 
         async def dispatch(telegram: TelegramRuText) -> None:
-            nonlocal armed, in_send_rpc, telegram_id, sent_at
+            nonlocal armed, in_send_rpc, telegram_id, sent_at, pending_url, link_status
             dialog, topic = await telegram.check(draft)
             if "display_name" in receipt and dialog.display_name != receipt["display_name"]:
                 raise CommandRuntimeError("ru_text_destination_changed")
@@ -261,6 +306,8 @@ class RuTextBridge:
                 "topic_title" in receipt and dialog.topic_title != receipt["topic_title"]
             ):
                 raise CommandRuntimeError("ru_text_topic_changed")
+            if policy is not None:
+                dialog = await check_context(telegram.client, dialog, policy, deadline)
             random_id = self.journal.random_ids(operation, 1)[0]
             await self.journal.arm(operation, random_id)
             armed = in_send_rpc = True
@@ -270,9 +317,17 @@ class RuTextBridge:
                 raise CommandRuntimeError("ru_text_delivery_unknown")
             await self.journal.checkpoint(operation, telegram_id)
             sent_at = await telegram.verify(dialog, draft, topic, telegram_id)
+            if policy is not None:
+                link_status = "no_unique_verified_button"
+                pending_url = await fresh_link(
+                    telegram.client, dialog, policy, sent_at, telegram_id, deadline,
+                )
 
         try:
             await self.with_telegram(dispatch)
+            if policy is not None and pending_url is not None:
+                link_status = "unknown"
+                link_status = await verify_login(policy, pending_url, deadline)
         except (FloodWaitError, SlowModeWaitError) as exc:
             if not in_send_rpc and armed:
                 state, code = "unknown", "ru_text_delivery_unknown"
@@ -302,6 +357,7 @@ class RuTextBridge:
                     state, code = "unknown", "ru_text_delivery_unknown"
             result = await self.journal.settle(
                 operation, state=state, code=code, telegram_id=telegram_id, sent_at=sent_at,
+                link_status=link_status,
                 message_ref=(message_reference(self.refs, draft.target, telegram_id)
                              if sent_at and telegram_id else None),
                 wait_code=wait_code, wait_seconds=wait_seconds,
