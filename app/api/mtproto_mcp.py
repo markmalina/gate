@@ -57,7 +57,7 @@ DETAILS = {
     "video_prepare": "Prepare a playable MP4 to a person. For other dialogs use media.",
     "media_prepare": "Prepare an original Work file to a person, group, bot or Saved Messages "
                      "as kind=document, or 2–10 as kind=album with document items and captions. "
-                     "32 MiB total. Also supports photo, audio, voice, video, sticker and poll. "
+                     "100 MiB total. Also supports photo, audio, voice, video, sticker and poll. "
                      "Keep operation_id. Use identical payload and files on media_execute.",
 }
 OUTPUTS: dict[str, type[BaseModel]] = {
@@ -92,10 +92,13 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
             hint = DETAILS[op] + " Report incomplete coverage. Continue with cursor if present."
         elif op == "media_result":
             hint = ("Use reconcile=true for unknown delivery or to recheck a confirmed "
-                    "document against Telegram and SHA-256. Never resends.")
+                    "document against Telegram and SHA-256. While running or reconciliation "
+                    "status checking, wait retry_after seconds and poll again with reconcile=true "
+                    "until verified or terminal error. Never resends.")
         elif op == "media_execute":
             hint = ("Send only the approved files and caption. Verify all IDs and use "
-                    "media_result with reconcile=true to check originals. Retry once only "
+                    "media_result with reconcile=true to check originals. Large uploads return "
+                    "running. Poll the same operation until verified. Retry once only "
                     "if not_sent and retryable=true, same approval, files and request_key. "
                     "On uncertainty use media_result with reconcile=true on the same account. "
                     "Never switch accounts or create a new send to recover.")

@@ -26,6 +26,7 @@ from app.application.personal_telegram_transport import PersonalTelegramTranspor
 from app.core.config import Settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram import mtproto_large
 from app.personal_telegram.by_journal import ByScope, by_store
 from app.personal_telegram.by_reader_contract import (
     BY_READER_INPUTS,
@@ -224,7 +225,8 @@ class BySender:
             return hmac.digest(self.token.encode(), ("mtproto-by-v1/" + purpose).encode(), "sha256")
 
         async def use_by[T](action: Callable[[TelegramRuText], Awaitable[T]]) -> T:
-            connection = (self.connected(timeout=26)
+            seconds = mtproto_large.SESSION_SECONDS if mtproto_large.extended() else 26
+            connection = (self.connected(timeout=seconds)
                           if name in {"media_execute", "media_result"} else self.connected())
             async with connection as client:
                 tg = TelegramRuText(
@@ -408,7 +410,9 @@ async def mtproto_by(request: Request) -> dict[str, Any]:
             if isinstance(body["arguments"], dict) and body["arguments"].get("files"):
                 if not all(valid_work_file_host(host) for host in hosts):
                     raise HTTPException(422)
-            value = await runtime.shared(namespace, name, body["arguments"], hosts)
+            value = await mtproto_large.worker_call(
+                name, runtime.shared(namespace, name, body["arguments"], hosts),
+            )
             return {**value, "account": "BY"}
     except RuReadLimited as limited:
         return {"error": "mtproto_rate_limited", "retry_after": limited.retry_after}

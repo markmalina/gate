@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -58,6 +59,7 @@ class TelegramRuText:
         self.owner_id = owner_id
         self.by_id = by_id
         self.group_id = group_id
+        self.before_publish: Callable[[], Awaitable[None]] | None = None
         self.excluded_id: int | None = None
         self.excluded_username = ""
 

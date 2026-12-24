@@ -29,7 +29,8 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.mark.parametrize("size", [4185966, 4194304, 8 << 20, 10 << 20, (10 << 20) + 1, MAX_BATCH])
+@pytest.mark.parametrize("size", [4185966, 4194304, 8 << 20, 10 << 20, (10 << 20) + 1,
+                                  32 << 20, 50 << 20, MAX_BATCH])
 async def test_exact_upload_and_lost_part(size):
     chunks = {}
     pending = peak = 0
