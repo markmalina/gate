@@ -45,7 +45,8 @@ DETAILS = {
     "attachment": "Find an original file, voice note, photo or video by message_ref or "
                   "peer_ref and message_id. Use attachment_part to retrieve bytes.",
     "attachment_part": "Download one 128 KiB base64 block at offset, starting at zero. "
-                       "Check version, size and offset on every part.",
+                       "Check version, size and offset. Respect retry_after and resume at the "
+                       "same offset.",
     "text_prepare": "Prepare plain, markdown, entities or rich_text. Use message_ref for reply_to "
                     "or topic_ref. People, bots, groups or Saved Messages. "
                     "For entities/rich_text runs set custom_emoji_id to a decimal string "
@@ -93,7 +94,9 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
             hint = ("Use reconcile=true for unknown delivery or to recheck a confirmed "
                     "document against Telegram and SHA-256. Never resends.")
         elif op == "media_execute":
-            hint = ("Send the approved files and caption once. Verify telegram_message_ids. "
+            hint = ("Send only the approved files and caption. Verify all IDs and use "
+                    "media_result with reconcile=true to check originals. Retry once only "
+                    "if not_sent and retryable=true, same approval, files and request_key. "
                     "On uncertainty use media_result with reconcile=true on the same account. "
                     "Never switch accounts or create a new send to recover.")
         elif execute:

@@ -6,7 +6,7 @@ from uuid import UUID
 
 import pytest
 from app.personal_telegram import mtproto_media
-from app.personal_telegram.command_scope import utc_now
+from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import RuntimeOperationRow
 from app.personal_telegram.mtproto import Session
 from app.personal_telegram.mtproto_contract import INPUTS
@@ -245,7 +245,31 @@ async def test_album(account, journal, tmp_path, monkeypatch):
         )
         draft = await session.run("media_prepare", INPUTS["media_prepare"](**args), store)
         query = INPUTS["media_execute"](**args, approval=draft["approval"])
+        error = "rx_untrusted_work_file"
+
+        async def unavailable(*_):
+            raise CommandRuntimeError(error)
+
+        monkeypatch.setattr(mtproto_media, "download_work_files", unavailable)
+        for error in ("rx_untrusted_work_file", "media_work_download_timeout",
+                      "rx_work_file_size_limit", "rx_work_file_host_unconfigured"):
+            failed = await session.run("media_execute", query, store)
+            assert failed["delivery_status"] == "not_sent" and failed["state"] == "prepared"
+            assert failed["diagnostic"] == {"stage": "work_download", "reason": error}
+            assert failed["retryable"] == (error in {
+                "rx_untrusted_work_file", "media_work_download_timeout",
+            })
+            assert failed["operation_id"] == draft["operation_id"]
+            assert "approval" not in failed and not telegram.sent
+        for change in ({"approval": "x" * 100}, {"peer_ref": target(types.PeerUser(77), "person")},
+                       {"request_key": "wrong"}):
+            with pytest.raises(CommandRuntimeError):
+                await session.run("media_execute", query.model_copy(update=change), store)
+        monkeypatch.setattr(mtproto_media, "download_work_files", files)
         receipt = await session.run("media_execute", query, store)
         assert receipt["telegram_message_ids"] == [101, 102], receipt
+        assert await session.run("media_execute", query, store) == receipt
+        # A stale link on replay must not turn a sent album into "not sent".
+        monkeypatch.setattr(mtproto_media, "download_work_files", unavailable)
         assert await session.run("media_execute", query, store) == receipt
         assert len(telegram.sent) == 1
