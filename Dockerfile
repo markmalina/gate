@@ -20,6 +20,8 @@ RUN apt-get update \
     && pip install --upgrade pip \
     && pip install -c constraints/runtime.txt ".[personal-telegram]"
 
+RUN python -c "import mechanize; mechanize.Browser()"
+
 USER nobody
 
 EXPOSE 8000

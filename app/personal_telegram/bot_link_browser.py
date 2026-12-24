@@ -49,26 +49,55 @@ async def _page(client: httpx.AsyncClient, url: str) -> bytes:
         return bytes(data)
 
 
+def browser_ready() -> bool:
+    """Check the installed runtime without touching a network or a grant."""
+    try:
+        import_module("mechanize").Browser()
+    except Exception:
+        return False
+    return True
+
+
+async def preflight_login(
+    policy: LoginPolicy, deadline: int,
+    *, transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """Check the public page only. No private link, form submission or cookie reuse."""
+    return await _browse(policy, None, deadline, transport=transport)
+
+
 async def verify_login(
     policy: LoginPolicy, url: str, deadline: int,
     *, transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
+    if not accepted_link(policy, url):
+        return "blocked"
+    return await _browse(policy, url, deadline, transport=transport)
+
+
+async def _browse(
+    policy: LoginPolicy, url: str | None, deadline: int,
+    *, transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
     """Only a finite result escapes this frame. HTTP bodies never enter receipts."""
-    if not accepted_link(policy, url) or utc_now().timestamp() >= deadline:
+    if utc_now().timestamp() >= deadline:
         return "blocked"
     origin = policy.origin
     home = origin + "/"
-    attempted = False
+    failure = "browser_unavailable"
     try:
         # Mechanize receives pages only from our bounded, non-redirecting transport.
         # It never fetches resources, launches scripts or saves a persistent profile.
         mech = import_module("mechanize")
         browser = mech.Browser()
+        failure = "transport_unavailable"
         async with asyncio.timeout(10), httpx.AsyncClient(
             follow_redirects=False, trust_env=False, timeout=4, transport=transport,
             headers={"Accept-Encoding": "identity"},
         ) as client:
+            failure = "page_unavailable"
             page = await _page(client, home)
+            failure = "form_unavailable"
             html = [("Content-Type", "text/html; charset=utf-8")]
             browser.set_response(mech.make_response(page, html, home, 200, "OK"))
             if (client.cookies or page.count(b'<script src="/redeem.js" defer></script>') != 1
@@ -80,9 +109,13 @@ async def verify_login(
                     or browser.form.action != origin + "/login"):
                 return "unexpected_form"
             # Verify the exact reviewed fragment-to-form behavior before emulating it.
+            failure = "script_unavailable"
             js = await _page(client, origin + "/redeem.js")
             if sha256(js).hexdigest() != policy.script_digest or client.cookies:
                 return "unexpected_script"
+            if url is None:
+                return "ready" if utc_now().timestamp() < deadline else "blocked"
+            failure = "form_unavailable"
             field.readonly = False
             field.value = url.split("#grant=", 1)[1]
             form = browser.click()
@@ -90,7 +123,7 @@ async def verify_login(
                     or form.data != url.split("#", 1)[1]
                     or utc_now().timestamp() >= deadline):
                 return "blocked"
-            attempted = True
+            failure = "unknown"
             async with client.stream(
                 "POST", origin + "/login", content=form.data,
                 headers={"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"},
@@ -109,4 +142,4 @@ async def verify_login(
                 return "unconfirmed"
             return "verified"
     except Exception:
-        return "unknown" if attempted else "unavailable"
+        return failure
