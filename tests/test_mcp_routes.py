@@ -1091,6 +1091,8 @@ async def test_mcp_status_is_scoped(
     mcp_context: FakeMcpSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "b" * 40)
+    get_settings.cache_clear()
     calls_status = mcp_status.dropbox_call_operational_status
 
     async def calls_status_with_reasons(*args: Any, **kwargs: Any) -> Any:
@@ -1156,6 +1158,7 @@ async def test_mcp_status_is_scoped(
     assert "Dropbox Calls by reason (all incomplete recordings):" in status_text
     assert "Локальная сессия MTProto:" in status_text
     assert "personal_telegram_ru_bridge" not in structured
+    assert "source_sha" not in structured
     assert "- telegram_voice_no_speech: 104" in status_text
     assert "- unspecified: 1" in status_text
     assert len(structured["mcp"]["tools"]) == 18
@@ -1480,3 +1483,13 @@ async def test_temporary_read_bearer_cannot_send_messages(
 
     assert response.status_code == 403
     assert mcp_context.statements == []
+
+
+def test_owner_status_requires_a_complete_matching_source_revision() -> None:
+    sha = "a1" * 20
+    snapshot = {"commit": sha[:12]}
+    for invalid in ("unknown", "", sha[:12], sha.upper(), sha + "\n", "b" * 40, "x" * 40):
+        mcp_status._add_source_sha(snapshot, invalid)
+        assert snapshot == {"commit": sha[:12]}
+    mcp_status._add_source_sha(snapshot, sha)
+    assert snapshot == {"commit": sha[:12], "source_sha": sha}

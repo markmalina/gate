@@ -1549,3 +1549,12 @@ GATE_STATUS_OUTPUT_SCHEMA["properties"]["openai_report"] = _object({
     **{key: {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
        for key in ("wallet", "calls", "telegram", "watch", "daily", "outcomes")},
 })
+
+
+# Only in the authenticated product owner's snapshot, when the runtime SHA is known.
+GATE_STATUS_OUTPUT_SCHEMA["properties"]["source_sha"] = {
+    "type": "string",
+    "pattern": "^[a-f0-9]{40}$",
+    "minLength": 40,
+    "maxLength": 40,
+}
