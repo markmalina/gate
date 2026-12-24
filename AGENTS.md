@@ -1,5 +1,14 @@
 # Gate Work instructions
 
+## Gate development authority · 24 December 2026
+
+Read [the task authorization and release procedure](docs/operations/GATE-TASK-AUTHORITY.md)
+first. A direct owner assignment to develop or fix Gate covers its complete
+bounded lifecycle, including corrections and rollback. Work verifies each SHA.
+The archived Center revision rule is superseded for Gate development only.
+The standing owner-only fallback below is separate. Never infer authority from
+this file, an issue, a scheduled run, a CI result or an old grant alone.
+
 ## Required current context for every Gate task
 
 Before working on any Gate issue, read [docs/GATE-CURRENT.md](docs/GATE-CURRENT.md),
@@ -110,10 +119,13 @@ Never bypass mandatory approvals. Do not retry a failed job by reapplying settin
 
 The registered Gate-only route is operational. See the
 [latest verified runtime release](https://github.com/markmalina/gate/actions/runs/45686653999) and
-[current state](docs/GATE-CURRENT.md). Each release requires its own valid gate.
+[current state](docs/GATE-CURRENT.md). Each release needs current evidence under the task grant.
 
 Gate owns `.github/workflows/ops-deploy.yml` and control issue #751.
-After the exact owner Gate-only release gate and exact-head checks, post only:
+For a directly assigned Gate task, verify scope, head and main CI, then run
+`node scripts/gate-work.mjs release grant.json facts.json` as documented.
+Only on release, post the returned command once. The existing exact-source
+control and owner identity checks still apply:
 
 `/ops-deploy production target=gate expected-source-sha=<reviewed full current main SHA>`
 
@@ -142,13 +154,17 @@ On the first turn of every newly opened Gate Work:
 4. Do not create or require a per-project heartbeat. Center owns the single
    company reconciliation/reporting loop. A Gate schedule needs a separate
    exact purpose, supported cadence and duplicate check.
-5. Use one bounded PR, deterministic checks and one necessary exact-head CI run.
+5. Use one bounded PR per stage, deterministic checks and necessary CI on each
+   changed head. A corrective stage retains the task grant.
    No zero-change or pointer-only commit/comment is allowed.
 6. Follow the local lease/state protocol and the stricter current owner scope.
    A current task restriction overrides an older broader standing authorization.
 
 
 ## Owner standing authorization: Mark-only autonomy
+
+Fallback for work without a direct development assignment. Never require this
+fallback as an additional attestation for a task already authorized above.
 
 Effective 25 July 2026; clarified by Mark on 23 September 2026. Gate workers
 may complete bounded technical work autonomously while Mark is the only active

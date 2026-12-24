@@ -1,15 +1,13 @@
-# Gate release checks (unmerged owner-gated activation candidate)
+# Gate release checks
 
-Task: https://github.com/markmalina/gate/issues/798
-Assembly/activation source: https://github.com/markmalina/gate/issues/799
-Base: PR797 head b0ac7825d529e3c4c82c5820f7be198d8105526c.
-
-This unmerged PR797 candidate removes only the deploy job's literal `false &&`.
-Main still has literal OFF; no live grant or deployment is implied. W1 defaults
-OFF and all four S1 OFF gates remain. Owner/repository IDs, Gate751 command/manual
-input, main/attempt1, environment, concurrency and token scopes are unchanged.
-No transport, provider request, retry or wait is altered. Exact source/CI review,
-protected facts, quiescence/autoDeploy boundary and recovery precede any live grant.
+The Gate-only #751 route is active. For directly commissioned development,
+follow [Gate task authority](GATE-TASK-AUTHORITY.md) before every release,
+including corrective releases. Run the Work-side release check and use only
+the returned current-main command. After deployment verify installation,
+health and the assigned product scenario independently. The same task covers
+an in-scope correction. Keep the #798/#799 history for provenance only.
+W1 and S1 remain off. Preserve actor, repository, environment, attempt,
+quiescence, recovery and token checks.
 
 Before the credentials-bearing local deploy action, the existing Bash source
 step validates full lowercase SHA40 values and requires approved source = actual
