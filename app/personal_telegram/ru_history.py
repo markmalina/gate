@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AliasChoices, AwareDatetime, Field, PrivateAttr, model_validator
 
+from app.personal_telegram.bot_content import BotContent, describe, visible_text
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.dialog_catalog import (
     CONTROL_GROUP_TITLE,
@@ -173,6 +174,7 @@ class HistoryItem(RxInput):
     entities: list[TextEntity] | None = Field(
         default=None, max_length=100, exclude_if=lambda value: value is None,
     )
+    bot_content: BotContent | None = Field(default=None, exclude_if=lambda value: value is None)
     protected: bool
     reply_to: str | None = None
     forwarded_from: Literal["person", "channel", "hidden"] | None = None
@@ -278,6 +280,7 @@ class ResolvedHistory:
     display_name: str | None = None
     topic_title: str | None = None
     owner_account: OwnerAccount = "ru"
+    bot_username: str = ""
 
 
 def parse_group_message_link(link: str) -> tuple[int | str, int, int | None]:
@@ -715,6 +718,11 @@ def _project(
     author_ref = None if sender_id is None else tokens.encode({
         "purpose": "ru-history-author-v1", "peer": target.peer_id, "sender": sender_id,
     })
+    bot_content = None
+    if (share and dialog.owner_view and grant is None and author == "bot"
+            and not row.out and isinstance(raw, str)):
+        content = visible_text(raw)[:4096] or None
+        bot_content = describe(row, raw, content or "")
     emojis = None
     if dialog.owner_view and grant is None and content and content == raw:
         visible = [TextEntity.model_validate(e) for e in observed(row)
@@ -722,7 +730,7 @@ def _project(
         if 0 < len(visible) <= 100:
             emojis = visible
     return HistoryItem(
-        entities=emojis,
+        entities=emojis, bot_content=bot_content,
         message_ref=message_reference(tokens, target, row.id), message_id=row.id, chat=target.entry,
         sent_at=row.date.astimezone(UTC), edited_at=getattr(row, "edit_date", None),
         direction="outgoing" if row.out or owned_saved else "incoming", author=author,

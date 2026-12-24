@@ -123,6 +123,8 @@ class TelegramRuText:
                     raise CommandRuntimeError("ru_text_peer_unavailable")
                 dialog = replace(
                     dialog, display_name=utils.get_display_name(entity) or target.entry.label,
+                    bot_username=(getattr(entity, "username", None) or "").casefold()
+                    if kind == "bot" else "",
                 )
                 forum = bool(getattr(entity, "forum", False))
 

@@ -7,7 +7,7 @@ COPY constraints/runtime.txt /tmp/runtime.txt
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && pip install -c /tmp/runtime.txt aiosqlite fastapi 'uvicorn[standard]' cryptography Pillow httpx PyJWT \
-    'Telethon==1.44.0' 'qrcode==8.2' sqlalchemy asyncpg alembic pydantic-settings
+    'Telethon==1.44.0' 'qrcode==8.2' 'mechanize==0.4.11' sqlalchemy asyncpg alembic pydantic-settings
 
 COPY app ./app
 COPY alembic.ini ./

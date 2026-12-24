@@ -221,6 +221,7 @@ class RuTextJournal(RxOperations):
         telegram_id: int | None = None, sent_at: datetime | None = None,
         wait_code: str | None = None, wait_seconds: int | None = None,
         forward_confirmed: dict[int, datetime] | None = None, message_ref: str | None = None,
+        link_status: str | None = None,
     ) -> dict[str, Any]:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
@@ -232,6 +233,10 @@ class RuTextJournal(RxOperations):
                 return self.public(row)
             metadata = self.meta(row)
             receipt = metadata["receipt"]
+            if link_status is not None:
+                receipt["link_check_status"] = link_status
+                # state is the existing Telegram receipt, never the web outcome.
+                receipt["login_verified"] = link_status == "verified"
             now = utc_now()
             if row.state == "unknown" and (sent_at is not None or forward_confirmed is not None):
                 if (
