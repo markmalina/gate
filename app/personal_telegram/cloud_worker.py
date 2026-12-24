@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from app.application.personal_telegram_transport import ProviderOutcome, ProviderSendReceipt
+from app.personal_telegram import mtproto_large
 from app.personal_telegram.by_telegram import TelegramBy
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import LeaseToken, SqlCommandStore
@@ -523,6 +524,32 @@ class RuCloudWorker:
                 raise CommandRuntimeError("ru_text_worker_unavailable")
             telegram = client.ru_text(owner_id=self.expected_owner, by_id=by_id, group_id=group_id)
             return await action(telegram)
+
+        if mtproto_large.extended():
+            if self.shared_mode:
+                # The shared loop renews its own lease. Verify again immediately
+                # before arming after a long upload, not just at connection time.
+                async def guarded(client: RuntimeClient, token: LeaseToken) -> T:
+                    if not isinstance(client, TelethonRuntimeClient):
+                        raise CommandRuntimeError("ru_text_worker_unavailable")
+                    telegram = client.ru_text(owner_id=self.expected_owner, by_id=by_id,
+                                              group_id=group_id)
+                    telegram.before_publish = lambda: self.store.check_owner(
+                        token, now=self.clock(),
+                    )
+                    return await action(telegram)
+
+                async with asyncio.timeout(mtproto_large.SESSION_SECONDS):
+                    return await self.shared_call(guarded)
+            # This is a per-request temporary worker. Keep the same on-demand lock
+            # and never modify the shared worker's lease or another request's TTL.
+            from copy import copy
+
+            isolated = copy(self)
+            isolated.ttl = timedelta(seconds=mtproto_large.CLAIM_SECONDS)
+            return await isolated._run_read(
+                call, passthrough=(RPCError,), operation_timeout=mtproto_large.SESSION_SECONDS,
+            )
 
         return await self._run_read(
             call, passthrough=(RPCError,), operation_timeout=operation_timeout,

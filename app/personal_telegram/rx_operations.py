@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import json
 import mimetypes
 import re
@@ -129,7 +130,10 @@ async def load_work_files(
     total = 0
     async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as http:
         for item in items:
-            data = bytearray()
+            # BytesIO.getvalue shares its immutable buffer on CPython. Avoid an
+            # extra full-size copy while finalizing a large Work document.
+            buffer = io.BytesIO()
+            digest = hashlib.sha256()
             async with http.stream("GET", item.download_url) as response:
                 if response.status_code != 200:
                     raise CommandRuntimeError("rx_work_file_unavailable")
@@ -144,14 +148,16 @@ async def load_work_files(
                     total += len(part)
                     if total > limit:
                         raise CommandRuntimeError("rx_work_file_size_limit")
-                    data.extend(part)
+                    buffer.write(part)
+                    digest.update(part)
+            data = buffer.getvalue()
             if not data:
                 raise CommandRuntimeError("rx_work_file_empty")
             ext = mimetypes.guess_extension(mime) or ".bin"
             filename = PurePosixPath((item.file_name or f"work{ext}").replace("\\", "/")).name
             if not filename or re.search(r"[\x00-\x1f\x7f]", filename):
                 raise CommandRuntimeError("rx_work_file_name_invalid")
-            files.append(Upload(filename, mime, hashlib.sha256(data).hexdigest(), bytes(data)))
+            files.append(Upload(filename, mime, digest.hexdigest(), data))
     return files
 
 

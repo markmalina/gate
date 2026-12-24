@@ -12,7 +12,7 @@ from app.personal_telegram.rx_contract import MediaSend
 from app.personal_telegram.rx_operations import load_work_files
 from app.personal_telegram.rx_telegram import Upload
 
-MAX_BATCH = 32 * 1024 * 1024
+MAX_BATCH = 100 * 1024 * 1024
 PART = 512 * 1024
 WINDOW = 4
 
@@ -20,7 +20,7 @@ WINDOW = 4
 async def download_work_files(query: MediaSend, hosts: tuple[str, ...]) -> list[Upload]:
     for attempt in range(2):
         try:
-            async with asyncio.timeout(7):
+            async with asyncio.timeout(15):
                 return await load_work_files(query.files, hosts, limit=MAX_BATCH)
         except (httpx.TransportError, TimeoutError):
             if attempt:
@@ -46,7 +46,7 @@ async def upload_parts(client: Any, file: Upload) -> Any:
         )
         for attempt in range(2):
             try:
-                async with asyncio.timeout(6):
+                async with asyncio.timeout(14 if size > 32 << 20 else 6):
                     if await client(request):
                         return
                 raise CommandRuntimeError("media_part_rejected")

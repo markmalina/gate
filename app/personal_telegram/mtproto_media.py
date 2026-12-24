@@ -7,6 +7,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import UUID, uuid5
 
+from app.personal_telegram import mtproto_large
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import _utc
 from app.personal_telegram.mtproto_contract import MediaExecute, MediaPrepare, MediaResult
@@ -141,7 +142,10 @@ async def send_media(
         operation = UUID(hex=query.operation_id.removeprefix("ru_text_"))
         receipt = await journal.result(operation)
         if query.reconcile and receipt["state"] in {"unknown", "succeeded"}:
-            return await reconcile(operation, journal, refs, connect)
+            return await mtproto_large.verify(
+                (journal.store.scope.binding_id, journal.namespace, operation), receipt,
+                lambda: reconcile(operation, journal, refs, connect),
+            )
         return receipt
 
     target = target_from_peer_ref(query.peer_ref, refs)
@@ -192,6 +196,8 @@ async def send_media(
     row, existing = await journal.claim(operation, digest, f"user:{rx_id}" if rx_id else None)
     if existing is not None:
         return existing
+    if mtproto_large.large(journal.meta(row)["receipt"]):
+        mtproto_large.publish(journal.public(row))
     armed = False
     count = len(query.payload.items) if query.payload.kind == "album" else 1
     random_ids = journal.random_ids(operation, count)
@@ -219,6 +225,12 @@ async def send_media(
                     floor = latest[0].id
                     if not matches_message(dialog, latest[0], floor):
                         raise CommandRuntimeError("media_history_invalid")
+                if mtproto_large.extended():
+                    current, _ = await tg.check_destination(target)
+                    if current.display_name != receipt["display_name"]:
+                        raise CommandRuntimeError("media_destination_changed")
+                    if tg.before_publish is not None:
+                        await tg.before_publish()
                 stage = "journal_arm"
                 start = utc_now()
                 await journal.arm(operation, random_ids[0], media_floor=floor)

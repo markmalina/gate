@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from app.personal_telegram import mtproto_large
 from app.personal_telegram.by_journal import ByStore
 from app.personal_telegram.command_scope import RU_TEXT_CAPABILITY, CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import RuntimeBindingRow, RuntimeOperationRow, _utc
@@ -81,6 +82,8 @@ class RuTextJournal(RxOperations):
             receipt["delivery_status"] = {
                 "succeeded": "confirmed", "unknown": "unknown", "running": "pending",
             }.get(row.state, "not_sent")
+            if row.state == "running" and mtproto_large.large(receipt):
+                receipt.update(retry_after=5, next="Poll media_result with reconcile=true.")
             receipt["retryable"] = bool(
                 row.state == "rejected" and row.attempt_id is None
                 and data.get("safe_retry") and _utc(row.expires_at) > utc_now()
@@ -156,7 +159,10 @@ class RuTextJournal(RxOperations):
             if limited is not None:
                 return row, limited
             row.state = "running"
-            row.available_at = now + _DISPATCH_TTL
+            duration = _DISPATCH_TTL
+            if data["receipt"].get("action") == "media" and mtproto_large.large(data["receipt"]):
+                duration = timedelta(seconds=mtproto_large.CLAIM_SECONDS)
+            row.available_at = now + duration
             if data["receipt"].get("action") == "media":
                 data.pop("safe_retry", None)
                 data["receipt"].pop("diagnostic", None)
@@ -172,6 +178,9 @@ class RuTextJournal(RxOperations):
     async def arm(self, operation: UUID, random_id: int | list[int],
                   *, media_floor: int | None = None) -> None:
         async with self.store.sessions.begin() as db:
+            if media_floor is not None:
+                # The installation may have been revoked during a long upload.
+                await self.lock_binding(db)
             row = await db.scalar(
                 self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
             )

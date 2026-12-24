@@ -282,26 +282,44 @@ async def test_forward_and_reply(account, journal, tmp_path):
 @pytest.mark.anyio
 @pytest.mark.parametrize("account", ["RU", "BY"])
 @pytest.mark.parametrize("lost", [False, True])
-async def test_media_admission_and_replay(account, lost, tmp_path, journal, monkeypatch):
+@pytest.mark.parametrize("background", [False, True])
+async def test_media_admission_and_replay(
+    account, lost, tmp_path, journal, monkeypatch, background,
+):
     from hashlib import sha256
 
-    from app.personal_telegram import mtproto_media
+    from app.personal_telegram import mtproto_large, mtproto_media
     from app.personal_telegram.rx_telegram import Upload
     from telethon.tl import functions, types
 
     from test_personal_ru_history import NOW, message, target, tokens
 
+    release = asyncio.Event()
+    if background:
+        monkeypatch.setattr(mtproto_large, "INLINE", 1)
+
     class Files(Telegram):
+        def iter_download(self, *args, **kw):
+            from test_mtproto_transfer import Stream
+
+            return Stream(body)
+
         async def get_messages(self, peer, *, ids=None, limit=None, **kw):
             if ids is None:
                 return self.rows[:1]
             return await super().get_messages(peer, ids=ids)
 
         async def upload_file(self, data, *, file_name):
+            assert mtproto_large.extended() is background
+            if background:
+                await release.wait()
             assert data == b"original"
             return types.InputFile(1, 1, file_name, "fixture")
 
         async def __call__(self, request):
+            if isinstance(request, functions.users.GetFullUserRequest):
+                full = types.UserFull(BY, types.PeerSettings(), types.PeerNotifySettings(), 0)
+                return types.users.UserFull(full, [], [])
             if not isinstance(request, functions.messages.SendMediaRequest):
                 return await super().__call__(request)
             self.sent.append(request)
@@ -326,7 +344,9 @@ async def test_media_admission_and_replay(account, lost, tmp_path, journal, monk
                       RuReadAdmission(), ())
     async with store_for(account, tmp_path, journal) as store:
         async def run(name, **args):
-            return await session.run(name, INPUTS[name](**args), store)
+            return await mtproto_large.worker_call(
+                name, session.run(name, INPUTS[name](**args), store),
+            )
 
         params = dict(
             peer_ref=target(types.PeerUser(BY), "person"), request_key="media-test",
@@ -343,9 +363,27 @@ async def test_media_admission_and_replay(account, lost, tmp_path, journal, monk
         assert tg.sent == []
         body = b"original"
         receipt = await run("media_execute", **params)
+        if background:
+            assert receipt["state"] == "running" and receipt["retry_after"] > 0
+            assert not receipt["retryable"] and not tg.sent
+            assert (await run("media_execute", **params))["state"] == "running"
+            release.set()
+            async with asyncio.timeout(5):
+                while receipt["state"] == "running":
+                    await asyncio.sleep(.01)
+                    receipt = await run("media_result", operation_id=draft["operation_id"])
         assert receipt["state"] == ("unknown" if lost else "succeeded"), receipt
         assert await run("media_execute", **params) == receipt
         assert await run("media_result", operation_id=draft["operation_id"]) == receipt
+        if background and not lost:
+            check = dict(operation_id=draft["operation_id"], reconcile=True)
+            verifying = await run("media_result", **check)
+            assert verifying["reconciliation"]["status"] == "checking"
+            async with asyncio.timeout(5):
+                while verifying["reconciliation"]["status"] == "checking":
+                    await asyncio.sleep(.01)
+                    verifying = await run("media_result", **check)
+            assert verifying["reconciliation"] == {"status": "verified", "sha256_verified": True}
         assert len(tg.sent) == 1
 
 

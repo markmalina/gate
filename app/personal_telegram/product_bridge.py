@@ -39,6 +39,7 @@ from app.application.personal_telegram_transport import PersonalTelegramTranspor
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.core.mcp_security import Principal
 from app.infrastructure.database import database_runtime_lifespan
+from app.personal_telegram import mtproto_large
 from app.personal_telegram.by_bridge import ByBridge, ByCall, GroupBridge
 from app.personal_telegram.by_contract import (
     BY_BRIDGE_PATH,
@@ -814,9 +815,12 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
             worker = journal._read_worker(config, state.environment)
             if shared:
                 async def use_ru[T](action: Callable[[TelegramRuText], Awaitable[T]]) -> T:
+                    seconds = VIDEO_SESSION_TIMEOUT
+                    if mtproto_large.extended():
+                        seconds = mtproto_large.SESSION_SECONDS
                     return await worker.ru_text_once(
                         action, by_id=config.by_peer_id, group_id=config.group_peer_id,
-                        operation_timeout=VIDEO_SESSION_TIMEOUT,
+                        operation_timeout=seconds,
                     )
 
                 def key(purpose: str) -> bytes:
@@ -830,7 +834,9 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                     config.rx_bot_id, config.ru_channel_grant,
                 )
                 try:
-                    value = await shared_session.run(name, query, journal.store)
+                    value = await mtproto_large.worker_call(
+                        name, shared_session.run(name, query, journal.store),
+                    )
                     return {**value, "account": "RU"}
                 except RuReadLimited as limited:
                     return {"error": "mtproto_rate_limited", "retry_after": limited.retry_after}
