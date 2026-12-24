@@ -1,5 +1,6 @@
 """Build and format the scoped status exposed by the Gate MCP API."""
 
+import re
 from datetime import UTC, datetime
 
 import httpx
@@ -40,6 +41,12 @@ from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID, UNCLASSIFIED_PROJECT_
 from app.worker.watch_voice import operational_status as watch_voice_operational_status
 
 
+def _add_source_sha(snapshot: JsonObject, revision: str) -> None:
+    """Expose only a complete runtime revision consistent with the legacy fingerprint."""
+    if re.fullmatch(r"[a-f0-9]{40}", revision) and snapshot.get("commit") == revision[:12]:
+        snapshot["source_sha"] = revision
+
+
 async def build_status_snapshot(
     *,
     session: AsyncSession,
@@ -62,6 +69,7 @@ async def build_status_snapshot(
         and principal.access_scope.workspace_id == "mark-personal"
         and TELEGRAM_MARK_RU_ACCOUNT_ID in principal.access_scope.account_ids
     ):
+        _add_source_sha(snapshot, settings.deployment_sha)
         if (
             getattr(settings, "gate_env", "") == "production"
             and principal.access_scope.workspace_id == settings.gate_workspace_id
