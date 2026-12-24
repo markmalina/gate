@@ -216,6 +216,14 @@ def text_fence_query(
     )
 
 
+def blocks_dispatch(row: RuntimeOperationRow, peers: set[str], now: datetime) -> bool:
+    return row.peer_key in peers and (
+        row.state == "unknown"
+        or (row.state == "running" and _utc(row.available_at) <= now
+            and (row.capability != RU_TEXT_CAPABILITY or row.attempt_id is not None))
+    )
+
+
 def check_text_fence(
     rows: list[RuntimeOperationRow], peer_keys: set[str], now: datetime,
 ) -> dict[str, Any] | None:
@@ -223,11 +231,7 @@ def check_text_fence(
     for row in rows:
         same_peer = row.peer_key in peer_keys
         until = _utc(row.available_at)
-        if same_peer and (
-            row.state == "unknown"
-            or (row.state == "running" and until <= now
-                and (row.capability != RU_TEXT_CAPABILITY or row.attempt_id is not None))
-        ):
+        if blocks_dispatch(row, peer_keys, now):
             raise CommandRuntimeError("ru_text_reconciliation_required")
         if until > now and (
             row.state == "running"

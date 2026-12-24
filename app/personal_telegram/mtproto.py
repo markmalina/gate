@@ -160,9 +160,12 @@ class Session:
         if store is None or isinstance(store, ByStore) != (self.account == "BY"):
             raise CommandRuntimeError("mtproto_journal_mismatch")
         family = "text" if name == "forward_prepare" else name.split("_")[0]
-        scope = hashlib.sha256(
-            f"mtproto:v1:{self.account}:{family}:{self.namespace}".encode()
-        ).hexdigest()
+        def namespace(route: str) -> str:
+            return hashlib.sha256(
+                f"mtproto:v1:{self.account}:{route}:{self.namespace}".encode()
+            ).hexdigest()
+
+        scope = namespace(family)
         tickets = RxTokens(self.key("approval"), self.owner, scope)
         random_key = self.key("random")
         if isinstance(query, (DocumentPrepare, DocumentExecute, DocumentResult,
@@ -172,6 +175,9 @@ class Session:
                 rx_id=self.bot, file_hosts=self.hosts, video=family == "video",
             ).call(query)
         journal = RuTextJournal(store, tickets, random_key, scope)
+        # Expose only opaque references resolvable by this same account and client.
+        journal.result_routes = {namespace(route): route + "_result"
+                                 for route in ("text", "media", "document", "video")}
         if isinstance(query, (MediaPrepare, MediaResult)):
             return await send_media(query, journal, self.refs, self.connect, self.hosts, self.bot)
         if isinstance(query, (TextPrepare, ForwardPrepare, TextExecute, TextResult)):

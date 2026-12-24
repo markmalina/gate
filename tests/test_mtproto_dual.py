@@ -375,6 +375,43 @@ async def test_media_admission_and_replay(
         assert receipt["state"] == ("unknown" if lost else "succeeded"), receipt
         assert await run("media_execute", **params) == receipt
         assert await run("media_result", operation_id=draft["operation_id"]) == receipt
+        if lost:
+            # Previously both calls raised a bare error and left drafts prepared.
+            next_file = {**params, "request_key": "next-file", "payload": {"kind": "document"}}
+            del next_file["approval"]
+            for route, request in (
+                ("media", next_file),
+                ("text", dict(peer_ref=params["peer_ref"], request_key="next-text", text="ok")),
+            ):
+                another = await run(route + "_prepare", **request)
+                assert another["state"] == "prepared"
+                query = dict(operation_id=another["operation_id"], reconcile=True)
+                probe = await run(route + "_result", **query)
+                assert probe["current_blocker"]["blocking_operation_id"] == draft["operation_id"]
+                args = dict(approval=another["approval"])
+                if route == "media":
+                    args.update(request)
+                refused = await run(route + "_execute", **args)
+                assert refused["state"] == "rejected" and not refused["telegram_message_ids"]
+                assert refused["delivery_status"] == "not_sent" and refused["sent"] is False
+                assert refused["retryable"] is False
+                assert refused["error"] == "ru_text_reconciliation_required"
+                assert refused["diagnostic"] == {
+                    "reason": refused["error"], "stage": "claim", "prior_state": "unknown",
+                    "blocking_operation_id": draft["operation_id"], "result_tool": "media_result",
+                }
+                assert await run(route + "_result", **query) == refused
+                assert await run(route + "_execute", **args) == refused
+                assert await run("media_result", operation_id=draft["operation_id"]) == receipt
+
+            other = Session(account, OWNER, "other", tokens(), lambda _: b"r" * 32, tg.run,
+                            RuReadAdmission(), ())
+            alt = await other.run("text_prepare", INPUTS["text_prepare"](**request), store)
+            deny = await other.run("text_execute", INPUTS["text_execute"](
+                approval=alt["approval"]), store)
+            assert deny["sent"] is False
+            assert "blocking_operation_id" not in deny["diagnostic"]
+            assert "result_tool" not in deny["diagnostic"]
         if background and not lost:
             check = dict(operation_id=draft["operation_id"], reconcile=True)
             verifying = await run("media_result", **check)
