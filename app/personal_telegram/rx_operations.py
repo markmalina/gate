@@ -89,6 +89,13 @@ class RxTokens:
     def decode(self, token: str) -> dict[str, Any]:
         return self._decode(token, ttl=_TICKET_TTL)
 
+    def journal_dialog(self, token: str) -> dict[str, Any]:
+        # Only for a sealed historic receipt, never for a new selection or dispatch.
+        data = self._decode(token, ttl=None)
+        if data.get("purpose") != "ru-dialog-peer-v1":
+            raise CommandRuntimeError("media_receipt_invalid")
+        return data
+
     def decode_owner_attachment(self, token: str) -> dict[str, Any]:
         # An old card identifies the original. The caller must still authorize
         # the current owner and verify the live Telegram attachment on each read.
@@ -112,7 +119,7 @@ async def download_work_files(query: MediaSend, admitted_hosts: tuple[str, ...])
 
 
 async def load_work_files(
-    items: Sequence[WorkFile], admitted_hosts: tuple[str, ...],
+    items: Sequence[WorkFile], admitted_hosts: tuple[str, ...], *, limit: int = MAX_UPLOAD,
 ) -> list[Upload]:
     if not items:
         return []
@@ -135,7 +142,7 @@ async def load_work_files(
                     mime = "application/octet-stream"
                 async for part in response.aiter_bytes(64 * 1024):
                     total += len(part)
-                    if total > MAX_UPLOAD:
+                    if total > limit:
                         raise CommandRuntimeError("rx_work_file_size_limit")
                     data.extend(part)
             if not data:

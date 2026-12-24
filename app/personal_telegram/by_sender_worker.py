@@ -140,7 +140,7 @@ class BySender:
         return personal_client_namespace(principal)
 
     @asynccontextmanager
-    async def connected(self) -> AsyncIterator[Any]:
+    async def connected(self, *, timeout: int = 18) -> AsyncIterator[Any]:
         from fcntl import LOCK_EX, LOCK_NB, flock
 
         from telethon import TelegramClient  # type: ignore[import-untyped]
@@ -171,7 +171,7 @@ class BySender:
                 device_model="Gate BY M",
             )
             try:
-                async with asyncio.timeout(18):
+                async with asyncio.timeout(timeout):
                     await client.connect()
                     verify_owner(
                         await client.get_me(), config.phone,
@@ -224,7 +224,9 @@ class BySender:
             return hmac.digest(self.token.encode(), ("mtproto-by-v1/" + purpose).encode(), "sha256")
 
         async def use_by[T](action: Callable[[TelegramRuText], Awaitable[T]]) -> T:
-            async with self.connected() as client:
+            connection = (self.connected(timeout=26)
+                          if name in {"media_execute", "media_result"} else self.connected())
+            async with connection as client:
                 tg = TelegramRuText(
                     client, owner_id=owner, by_id=self.settings.gate_by_main_ru_user_id,
                     group_id=None,

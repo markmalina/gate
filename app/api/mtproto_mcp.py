@@ -54,8 +54,10 @@ DETAILS = {
     "forward_prepare": "Preview a native forward of selected messages. Use text_execute/result.",
     "document_prepare": "Prepare 1–10 separate documents to a bot. For other dialogs use media.",
     "video_prepare": "Prepare a playable MP4 to a person. For other dialogs use media.",
-    "media_prepare": "Prepare files, photo, audio, voice, video, album, sticker or poll for "
-                     "a selected dialog. Pass payload and matching files on execute as well.",
+    "media_prepare": "Prepare an original Work file to a person, group, bot or Saved Messages "
+                     "as kind=document, or 2–10 as kind=album with document items and captions. "
+                     "32 MiB total. Also supports photo, audio, voice, video, sticker and poll. "
+                     "Keep operation_id. Use identical payload and files on media_execute.",
 }
 OUTPUTS: dict[str, type[BaseModel]] = {
     "dialogs": DialogPage, "messages": HistoryPage, "inbox": InboxPage,
@@ -87,6 +89,13 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
         schema.setdefault("required", []).append("account")
         if op in READS:
             hint = DETAILS[op] + " Report incomplete coverage. Continue with cursor if present."
+        elif op == "media_result":
+            hint = ("Use reconcile=true for unknown delivery or to recheck a confirmed "
+                    "document against Telegram and SHA-256. Never resends.")
+        elif op == "media_execute":
+            hint = ("Send the approved files and caption once. Verify telegram_message_ids. "
+                    "On uncertainty use media_result with reconcile=true on the same account. "
+                    "Never switch accounts or create a new send to recover.")
         elif execute:
             hint = "Execute the unchanged owner-approved preview once. On uncertainty check the "
             hint += "same operation with result. Do not retry."
@@ -116,6 +125,16 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
 
     def fail(code: str, pending: bool = False, wait: Any = None) -> dict[str, Any]:
         detail: dict[str, Any] = {"sent": None if pending else False}
+        if op.startswith("media_"):
+            download = code.startswith(("rx_work_file_", "rx_untrusted_work_file",
+                                        "media_work_download", "work_file_policy"))
+            detail["diagnostic"] = {"stage": "work_download" if download else "bridge",
+                                    "reason": code}
+            detail["retryable"] = False
+            if op == "media_result" or pending:
+                detail.update(sent=None, delivery_status="unknown")
+            else:
+                detail["delivery_status"] = "not_sent"
         if pending:
             detail["state"] = "unknown"
             detail["next"] = "Check the original operation_id. Do not repeat the send."
