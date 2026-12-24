@@ -498,6 +498,7 @@ class TelegramRx:
         random_ids: list[int],
         expected_button: dict[str, str] | None,
         acknowledge: Callable[[list[int]], Awaitable[None]] | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[list[int], dict[str, Any]]:
         from telethon.tl import functions, types
 
@@ -551,7 +552,7 @@ class TelegramRx:
             )
         else:
             if payload.kind == "live_photo":
-                photo = await self.client.upload_file(files[0].data, file_name=files[0].filename)
+                photo = await self.upload_handle(files[0])
                 video = await self.upload(
                     "video", payload.duration, payload.width, payload.height, files[1]
                 )
@@ -583,6 +584,8 @@ class TelegramRx:
                 reply_to=reply_to,
                 entities=_entities(payload.entities) if caption else None,
             )
+        if before_send is not None:
+            await before_send()
         result = await self.client(request)
         ids = [_confirmed_message_id(result, i) for i in random_ids]
         confirmed = [i for i in ids if i is not None and ids.count(i) == 1]
@@ -598,10 +601,13 @@ class TelegramRx:
             raise MediaDeliveryUnknown(confirmed)
         return confirmed, {}
 
+    async def upload_handle(self, file: Upload) -> Any:
+        return await self.client.upload_file(file.data, file_name=file.filename)
+
     async def upload(self, kind: str, duration: int, width: int, height: int, file: Upload) -> Any:
         from telethon.tl import types
 
-        handle = await self.client.upload_file(file.data, file_name=file.filename)
+        handle = await self.upload_handle(file)
         if kind == "photo":
             return types.InputMediaUploadedPhoto(handle)
         attrs: list[Any] = [types.DocumentAttributeFilename(file.filename)]

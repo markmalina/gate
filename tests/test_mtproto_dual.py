@@ -84,7 +84,7 @@ async def test_two_workers_one_work_interface(tmp_path, monkeypatch, journal, em
 
     class ConnectedBy(BySender):
         @asynccontextmanager
-        async def connected(self):
+        async def connected(self, *, timeout=18):
             yield providers["BY"]
 
     async def authorize(**kwargs):
@@ -292,6 +292,11 @@ async def test_media_admission_and_replay(account, lost, tmp_path, journal, monk
     from test_personal_ru_history import NOW, message, target, tokens
 
     class Files(Telegram):
+        async def get_messages(self, peer, *, ids=None, limit=None, **kw):
+            if ids is None:
+                return self.rows[:1]
+            return await super().get_messages(peer, ids=ids)
+
         async def upload_file(self, data, *, file_name):
             assert data == b"original"
             return types.InputFile(1, 1, file_name, "fixture")
@@ -302,8 +307,12 @@ async def test_media_admission_and_replay(account, lost, tmp_path, journal, monk
             self.sent.append(request)
             if lost:
                 raise TimeoutError
+            from app.personal_telegram.command_scope import utc_now
+            doc = types.Document(1, 2, b"x", NOW, "application/pdf", len(body), 2,
+                                 [types.DocumentAttributeFilename("test.pdf")])
             self.rows.append(message(200, types.PeerUser(BY), out=True, text=request.message,
-                                     media=types.MessageMediaDocument()))
+                                     date=utc_now(), media=types.MessageMediaDocument(
+                                         document=doc)))
             return types.UpdateShortSentMessage(200, 1, 1, NOW)
 
     body = b"original"

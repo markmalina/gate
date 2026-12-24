@@ -77,6 +77,15 @@ class RuTextJournal(RxOperations):
             receipt["telegram_message_ids"] = [
                 item["telegram_message_id"] for item in items if item["state"] == "succeeded"
             ]
+        if receipt.get("action") == "media":
+            receipt["delivery_status"] = {
+                "succeeded": "confirmed", "unknown": "unknown", "running": "pending",
+            }.get(row.state, "not_sent")
+            receipt["retryable"] = bool(
+                row.state == "rejected" and row.attempt_id is None
+                and data.get("safe_retry") and _utc(row.expires_at) > utc_now()
+                and _utc(row.available_at) <= utc_now()
+            )
         return receipt
 
     async def lookup(self, operation: UUID) -> RuntimeOperationRow | None:
@@ -130,7 +139,12 @@ class RuTextJournal(RxOperations):
             now = utc_now()
             self.expire(row, now)
             retrying = (
-                is_document and row.state == "rejected" and _utc(row.expires_at) > now
+                row.state == "rejected" and _utc(row.expires_at) > now and (
+                    is_document or (
+                        data["receipt"].get("action") == "media" and data.get("safe_retry")
+                        and row.attempt_id is None and _utc(row.available_at) <= now
+                    )
+                )
             )
             if row.state != "prepared" and not retrying:
                 return row, self.public(row)
@@ -143,13 +157,20 @@ class RuTextJournal(RxOperations):
                 return row, limited
             row.state = "running"
             row.available_at = now + _DISPATCH_TTL
+            if data["receipt"].get("action") == "media":
+                data.pop("safe_retry", None)
+                data["receipt"].pop("diagnostic", None)
+                data["receipt"].pop("retry_at", None)
+                row.error_code = None
+                row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
             if document_claim is not None:
                 row.error_code = None
                 data["active_claim"] = document_claim.hex
                 row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
             return row, None
 
-    async def arm(self, operation: UUID, random_id: int | list[int]) -> None:
+    async def arm(self, operation: UUID, random_id: int | list[int],
+                  *, media_floor: int | None = None) -> None:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
                 self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
@@ -161,6 +182,9 @@ class RuTextJournal(RxOperations):
                 raise CommandRuntimeError("ru_text_approval_expired")
             row.attempt_id = operation
             data = self.meta(row)
+            if media_floor is not None:
+                data["after_id"] = media_floor
+                data["armed_at"] = utc_now().isoformat()
             if isinstance(random_id, list):
                 for element, key in zip(data["elements"], random_id, strict=True):
                     element["random_id"] = key
@@ -222,6 +246,8 @@ class RuTextJournal(RxOperations):
         wait_code: str | None = None, wait_seconds: int | None = None,
         forward_confirmed: dict[int, datetime] | None = None, message_ref: str | None = None,
         link_status: str | None = None,
+        diagnostic: dict[str, Any] | None = None, safe_retry: bool = False,
+        media_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
@@ -233,6 +259,15 @@ class RuTextJournal(RxOperations):
                 return self.public(row)
             metadata = self.meta(row)
             receipt = metadata["receipt"]
+            if receipt.get("action") == "media":
+                if diagnostic is not None:
+                    receipt["diagnostic"] = diagnostic
+                    metadata["safe_retry"] = safe_retry and row.attempt_id is None
+                if state == "succeeded":
+                    receipt.pop("diagnostic", None)
+                    metadata.pop("safe_retry", None)
+                    if media_ids:
+                        receipt["telegram_acknowledged_ids"] = media_ids
             if link_status is not None:
                 receipt["link_check_status"] = link_status
                 # state is the existing Telegram receipt, never the web outcome.
@@ -275,7 +310,7 @@ class RuTextJournal(RxOperations):
                     telegram_sent_at=sent_at.isoformat(),
                 )
             previous_deadline = _utc(row.available_at)
-            row.available_at = now + _SEND_INTERVAL
+            row.available_at = now if safe_retry else now + _SEND_INTERVAL
             if state == "succeeded":
                 receipt.pop("retry_at", None)
                 receipt.pop("delivery_error", None)
