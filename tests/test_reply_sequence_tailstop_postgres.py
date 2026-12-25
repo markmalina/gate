@@ -502,3 +502,144 @@ async def test_confirmed_echo_after_stop_does_not_clear_latch_or_hide_manual_mes
         clock[0] += timedelta(days=1)
         assert await tick(sessions, telegram, clock) == 0
         assert len(telegram.plain_calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_overlapping_workers_share_capacity_and_release_after_commit(clock, limit):
+    async with _postgres_sessions() as sessions:
+        seeds = [await _seed_reply(sessions, draft_count=2) for _ in range(3)]
+        for seed in seeds:
+            await queue(sessions, seed, clock[0])
+        settings = _settings().model_copy(update={"gate_reply_sequence_max_in_flight": limit})
+        occupied, release = asyncio.Event(), asyncio.Event()
+        entered = []
+
+        class Slow(Recorder):
+            async def send_plain_message(self, **kwargs):
+                entered.append(kwargs["business_connection_id"])
+                if len(entered) >= limit:
+                    occupied.set()
+                await release.wait()
+                return await super().send_plain_message(**kwargs)
+
+        telegram = Slow()
+
+        async def run():
+            return await run_reply_sequence_once(
+                settings=settings, session_factory=sessions, telegram=telegram, now=clock[0],
+            )
+
+        first = asyncio.create_task(run())
+        try:
+            async with asyncio.timeout(20):
+                await occupied.wait()
+                # An independent poller sees the third chat but cannot reserve it.
+                assert await run() == 0
+                assert len(set(entered)) == len(entered) == limit
+                async with sessions() as session:
+                    assert await session.scalar(select(func.count()).select_from(
+                        SendAttempt).where(SendAttempt.status == "sending")) == limit
+                release.set()
+                assert await first == 3
+                assert await run() == 0
+                assert sorted(entered) == sorted(s.business_connection_id for s in seeds)
+                clock[0] += timedelta(seconds=60)
+                assert await run() == 3
+                assert len(entered) == 6
+        finally:
+            release.set()
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_bot_pause_keeps_other_series_schedulable_after_restart(clock):
+    async with _postgres_sessions() as sessions:
+        a, b = [await _seed_reply(sessions, draft_count=2) for _ in range(2)]
+        for seed in (a, b):
+            await queue(sessions, seed, clock[0])
+        async with sessions() as session:
+            session.add(AuditLog(
+                actor="telegram", action="business_send_retry_after", bot_id=a.bot_id,
+                metadata_={"until": (clock[0] + timedelta(seconds=45)).isoformat()},
+            ))
+            await session.commit()
+        telegram = Recorder()
+        assert await tick(sessions, telegram, clock) == 1
+        assert telegram.plain_calls[0]["business_connection_id"] == b.business_connection_id
+        assert (await status(sessions, a))["state"] == "scheduled"
+        clock[0] += timedelta(seconds=44)
+        assert await tick(sessions, Recorder(), clock) == 0
+        clock[0] += timedelta(seconds=1)
+        assert await tick(sessions, telegram, clock) == 1
+        assert telegram.plain_calls[1]["business_connection_id"] == a.business_connection_id
+
+
+@pytest.mark.anyio
+async def test_three_preflighted_senders_cannot_race_past_two_reservations(clock):
+    async with _postgres_sessions() as sessions:
+        seeds = [await _seed_reply(sessions, draft_count=2) for _ in range(3)]
+        for seed in seeds:
+            await queue(sessions, seed, clock[0])
+        settings = _settings().model_copy(update={"gate_reply_sequence_max_in_flight": 2})
+        barrier = asyncio.Barrier(3)
+        pids = set()
+
+        async def reserve(seed):
+            async with sessions() as session:
+                command = _command(seed, seed.draft_ids[0])
+                sender = SqlTelegramReplySender(
+                    session=session, telegram=Recorder(), settings=settings,
+                )
+                intent = await sender._preflight(command)
+                probe = await sender._probe_connection(intent)
+                async with session.begin():
+                    pids.add(await session.scalar(text("select pg_backend_pid()")))
+                    await barrier.wait()
+                try:
+                    await sender._reserve(command=command, intent=intent, probe=probe)
+                except ReplySendError as exc:
+                    return exc.code
+                return "reserved"
+
+        async with asyncio.timeout(20):
+            results = await asyncio.gather(*(reserve(seed) for seed in seeds))
+        assert len(pids) == 3
+        assert sorted(results) == ["reserved", "reserved", "sequence_slot_busy"]
+        # Simulate both workers dying after reservation. No automatic replay.
+        telegram = Recorder()
+        clock[0] += timedelta(minutes=10)
+        assert await run_reply_sequence_once(
+            settings=settings, session_factory=sessions, telegram=telegram, now=clock[0],
+        ) == 0
+        assert not telegram.plain_calls
+
+
+@pytest.mark.anyio
+async def test_discovery_ignores_ten_thousand_closed_series_and_keeps_predecessors(clock):
+    async with _postgres_sessions() as sessions:
+        for _ in range(2):
+            seed = await _seed_reply(sessions, draft_count=2)
+            await queue(sessions, seed, clock[0])
+        assert await tick(sessions, Recorder(), clock) == 2
+        async with sessions() as session:
+            await session.execute(text("""
+                INSERT INTO reply_drafts (
+                    id, account_id, project_id, reply_task_id, conversation_id,
+                    trigger_message_id, status, source, draft_text, prompt_context
+                )
+                SELECT gen_random_uuid(), account_id, project_id, reply_task_id, conversation_id,
+                       trigger_message_id, status, source, draft_text,
+                       jsonb_build_object('reply_sequence',
+                           (prompt_context -> 'reply_sequence') || jsonb_build_object(
+                               'id', gen_random_uuid(), 'state', 'sent'
+                           ))
+                FROM (SELECT * FROM reply_drafts LIMIT 1) AS seed
+                CROSS JOIN generate_series(1, 10000)
+            """))
+            await session.commit()
+        rows = await _discover_sequence_rows(sessions)
+        assert len(rows) == 4
+        assert sum(row.attempt_status == "sent" for row in rows) == 2
+        assert await tick(sessions, Recorder(), clock) == 0

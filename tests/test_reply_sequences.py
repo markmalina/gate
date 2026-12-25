@@ -1,3 +1,5 @@
+import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -15,6 +17,7 @@ from app.application.reply_sequences import (
 from app.core.config import Settings
 from app.core.mcp_security import AccessScope, Principal
 from app.infrastructure.reply_sequences import SqlReplySequenceWriter
+from app.worker import reply_sequences as worker
 from app.worker.reply_sequences import (
     _due_items,
     _sequence_row_from_scalars,
@@ -340,3 +343,83 @@ def test_scalar_projection_is_independent_from_mutated_source_metadata() -> None
     assert row.state == "scheduled"
     assert row.position == 0
     assert len(_due_items((row,), now=now)) == 1
+
+
+def test_scheduled_limit_and_peer_selection() -> None:
+    assert Settings(_env_file=None).gate_reply_sequence_max_in_flight == 1
+    for invalid in [0, 3]:
+        with pytest.raises(ValueError):
+            Settings(_env_file=None, GATE_REPLY_SEQUENCE_MAX_IN_FLIGHT=invalid)
+    now = datetime.now(UTC)
+    first = replace(_row(sequence_id="a", position=0, scheduled_at=now),
+                    draft_id=UUID(int=1), expected_recipient_chat_id="007")
+    tie = replace(first, sequence_id="b", draft_id=UUID(int=2),
+                  expected_recipient_chat_id="7")
+    later = replace(tie, sequence_id="c", draft_id=UUID(int=3),
+                    scheduled_at=now + timedelta(seconds=1))
+    other = replace(later, sequence_id="d", draft_id=UUID(int=4), account_id=uuid4())
+    rows = (later, tie, other, first)
+    for order in (rows, rows[::-1]):
+        due = _due_items(order, now=now + timedelta(seconds=2))
+        assert [x.sequence_id for x in due] == ["a", "d"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("limit", "finish_first"), [(1, 0), (2, 0), (2, 1)])
+async def test_independent_scheduled_lanes(monkeypatch, limit, finish_first):
+    now = datetime.now(UTC)
+    settings = Settings(_env_file=None, GATE_REPLY_SEQUENCE_MAX_IN_FLIGHT=limit)
+    async def exercise(turn):
+        rows = [
+            replace(_row(sequence_id=str(i), position=0, scheduled_at=now),
+                    draft_id=UUID(int=i+1), expected_recipient_chat_id=str(i+100))
+            for i in range(3)
+        ]
+        entered = [asyncio.Event() for _ in rows]
+        release = [asyncio.Event() for _ in rows]
+        started, completed = [], []
+
+        async def discovery(factory):
+            return rows[turn % 3:] + rows[:turn % 3]
+
+        async def deliver(item, **kwargs):
+            i = int(item.sequence_id)
+            assert item.expected_recipient_chat_id == str(i+100)
+            started.append(i)
+            assert len(started) - len(completed) <= limit
+            entered[i].set()
+            await release[i].wait()
+            completed.append(i)
+            return int(i != 0)
+
+        monkeypatch.setattr(worker, "_discover_sequence_rows", discovery)
+        monkeypatch.setattr(worker, "_deliver_item", deliver)
+        task = asyncio.create_task(worker.run_reply_sequence_once(
+            settings=settings, session_factory=None, telegram=None, now=now,
+        ))
+        try:
+            async with asyncio.timeout(3):
+                await entered[limit - 1].wait()
+                assert started == list(range(limit))
+                release[finish_first].set()
+                await entered[limit].wait()
+                assert completed == [finish_first]
+                for gate in release:
+                    gate.set()
+                assert await task == 2
+                assert started == [0, 1, 2]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    for turn in range(30):
+        await exercise(turn)
+
+
+@pytest.mark.anyio
+async def test_disabled_loop_does_not_discover_or_send():
+    settings = Settings(_env_file=None, GATE_REPLY_SEQUENCE_WORKER_ENABLED=False,
+                        GATE_REPLY_SEQUENCE_MAX_IN_FLIGHT=2)
+    await worker.run_reply_sequence_worker_loop(
+        settings=settings, session_factory=None, telegram=None,
+    )

@@ -39,7 +39,7 @@ from app.infrastructure.dialog_snapshots import (
     require_dialog_snapshot,
     require_saved_dialog_snapshot,
 )
-from app.infrastructure.reply_sequence_state import stop_sequences
+from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer, stop_sequences
 from app.models.domain import (
     Account,
     AuditLog,
@@ -186,7 +186,9 @@ class SqlTelegramReplySender:
         session: AsyncSession,
         telegram: TelegramClient,
         settings: Settings,
+        scheduled: ScheduledBinding | None = None,
     ) -> None:
+        self._scheduled = scheduled
         self._session = session
         self._telegram = telegram
         self._settings = settings
@@ -530,6 +532,7 @@ class SqlTelegramReplySender:
                     raise ReplySendError(
                         code="context_changed", message="Saved media dialog binding changed",
                     )
+                await self._require_sequence_capacity(draft, context)
                 await self._raise_if_task_send_blocked(
                     conversation_id=context.conversation_id,
                     task_id=context.task_id,
@@ -649,6 +652,32 @@ class SqlTelegramReplySender:
             ),
         )
 
+    async def _require_sequence_capacity(
+        self, draft: ReplyDraft, context: _SendContextSnapshot,
+    ) -> None:
+        sequence = (draft.prompt_context or {}).get("reply_sequence")
+        if not isinstance(sequence, dict) or sequence.get("dispatch_mode") == "work":
+            return
+        # Preflight avoids needless probes. Only the recheck under lock_dialog_ingress
+        # is authoritative. A committed attempt holds capacity across the RPC, even
+        # after a worker crash, until a durable outcome or explicit reconciliation.
+        meta = ReplyDraft.prompt_context["reply_sequence"]
+        limit = self._settings.gate_reply_sequence_max_in_flight
+        active = (await self._session.execute(
+            select(SendAttempt.account_id, SendAttempt.target_chat_id)
+            .join(ReplyDraft, ReplyDraft.id == SendAttempt.reply_draft_id)
+            .where(
+                SendAttempt.status.in_((
+                    SendAttemptStatus.RESERVED.value, SendAttemptStatus.SENDING.value,
+                )),
+                meta["id"].as_string().is_not(None),
+                meta["dispatch_mode"].as_string().is_distinct_from("work"),
+            ).limit(limit)
+        )).all()
+        peer = sequence_peer(context.account_id, context.target_chat_id)
+        if len(active) >= limit or any(sequence_peer(a, c) == peer for a, c in active):
+            raise ReplySendError(code="sequence_slot_busy", message="Scheduled sender busy")
+
     async def _reserve(
         self,
         *,
@@ -697,6 +726,9 @@ class SqlTelegramReplySender:
                         self._session, scope=command.principal.access_scope,
                         draft=draft, conversation=conversation, lock=True,
                     )
+                    await self._require_sequence_capacity(draft, intent.context)
+                    if self._scheduled is not None:
+                        await self._require_no_pause(intent.context.bot_id)
                     await self._raise_if_task_send_blocked(
                         conversation_id=intent.context.conversation_id,
                         task_id=intent.context.task_id,
@@ -1770,6 +1802,8 @@ class SqlTelegramReplySender:
                 message="Reply draft not found in the allowed scope",
             )
         draft, task, conversation, trigger, account = row
+        if self._scheduled is not None:
+            self._scheduled.require_match(draft, command.principal)
         return draft, task, conversation, trigger, account
 
     async def _lock_reservation_conversation(

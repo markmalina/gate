@@ -3,6 +3,7 @@
 No scheduler, inferred text identity or fresh-snapshot rebinding lives here.
 """
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -17,7 +18,7 @@ from app.application.dialog_snapshots import (
 )
 from app.application.reply_sends import ReplySendError
 from app.application.telegram_formatting import FORMAT_KEY
-from app.core.mcp_security import AccessScope
+from app.core.mcp_security import AccessScope, Principal
 from app.models.domain import AuditLog, Message, ReplyDraft, SendAttempt
 
 KEY = "reply_sequence"
@@ -25,6 +26,37 @@ DIALOG_STOP_REASONS = frozenset({
     "context_changed", "recipient_replied", "owner_sent", "dialog_edited", "dialog_deleted",
     "other_work_send",
 })
+
+
+def sequence_peer(account_id: UUID, chat_id: str) -> tuple[UUID, str]:
+    """Normalize numeric Telegram IDs only for exclusion, never for delivery."""
+    value = chat_id.strip()
+    digits = value.removeprefix("-")
+    if len(digits) <= 255 and digits.isascii() and digits.isdecimal():
+        value = str(int(value))
+    return account_id, value
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledBinding:
+    """Reject a stale discovery projection before reserving a different job."""
+
+    task_id: UUID
+    conversation_id: UUID
+    sequence_id: str
+    position: int
+
+    def require_match(self, draft: ReplyDraft, principal: Principal) -> None:
+        meta = (draft.prompt_context or {}).get(KEY)
+        if (
+            draft.reply_task_id != self.task_id or draft.conversation_id != self.conversation_id
+            or not isinstance(meta, dict) or meta.get("id") != self.sequence_id
+            or meta.get("position") != self.position
+            or meta.get("dispatch_mode", "scheduled") != "scheduled"
+            or meta.get("workspace_id") != principal.access_scope.workspace_id
+            or meta.get("principal_subject") != principal.subject
+        ):
+            raise ReplySendError(code="context_changed", message="Scheduled binding changed")
 
 
 async def stop_sequences(
@@ -173,9 +205,9 @@ async def continuation_deadline(
     )).all()
     history: dict[str, list[tuple[ReplyDraft, SendAttempt | None]]] = {}
     children: dict[str, set[str]] = {}
-    for item, attempt in rows:
+    for item, prior_attempt in rows:
         meta = item.prompt_context[KEY]
-        history.setdefault(meta["id"], []).append((item, attempt))
+        history.setdefault(meta["id"], []).append((item, prior_attempt))
         if meta.get("continues_sequence_id"):
             children.setdefault(meta["continues_sequence_id"], set()).add(meta["id"])
     visited = {child}
