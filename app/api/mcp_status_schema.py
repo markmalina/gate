@@ -1561,3 +1561,25 @@ GATE_STATUS_OUTPUT_SCHEMA["properties"]["source_sha"] = {
     "minLength": 40,
     "maxLength": 40,
 }
+
+
+_AUDIO_COUNTS = _object({
+    key: {"type": "integer", "minimum": 0}
+    for key in ("total", "local", "overdue", "expired", "expired_with_text", "no_receipt",
+                "transcribed", "with_text")
+})
+GATE_STATUS_OUTPUT_SCHEMA["properties"]["audio_receipts"] = _object({
+    "watch": _AUDIO_COUNTS,
+    "telegram": _AUDIO_COUNTS,
+    "truncated": {"type": "boolean"},
+    "pending": {
+        "type": "array", "maxItems": 10,
+        "items": _object({
+            "marker_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            **{key: {"type": "boolean"}
+               for key in ("unknown", "text", "work_text", "legacy_link", "legacy_received",
+                           "parts_started", "card", "enrolled", "published", "current_version",
+                           "blocked")},
+        }),
+    },
+})
