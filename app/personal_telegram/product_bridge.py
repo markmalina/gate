@@ -11,6 +11,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
@@ -592,6 +593,50 @@ def lease_fingerprint(row: RuntimeBindingRow) -> str:
     return hashlib.sha256(identity.encode("ascii")).hexdigest()
 
 
+# #1064 Ops receipt. Railway confirmed deployment 54509c1d-d035-4d1d-8780-4f706c7701ca
+# REMOVED at 2026-12-25 00:04:07 UTC. Its replacement observed this exact stranded
+# generation before serving requests. This digest identifies one lease, not a credential.
+_RETIRED_1064 = "2e821b5e8d8c227c116dc7e43c2767fc8fad1603d6163fca04fd78b53151a2cc"
+
+
+async def recover_retired_owner_1064(journal: ProductJournal, env: Mapping[str, str]) -> None:
+    """Single-use incident recovery. Never infer disconnect from a timeout."""
+    if (env.get("RAILWAY_PROJECT_ID") != "4d14a47e-0f3c-47cf-9eb9-893fae7e2044"
+            or env.get("RAILWAY_ENVIRONMENT_ID") != "2a0553a2-7d97-4297-a783-58e154b76730"
+            or env.get("RAILWAY_SERVICE_ID") != "0a53bcba-9be8-459d-bca9-14c55c4b1b96"
+            or not env.get("RAILWAY_DEPLOYMENT_ID")
+            or env["RAILWAY_DEPLOYMENT_ID"] in {
+                "54509c1d-d035-4d1d-8780-4f706c7701ca", "db882470-bc8d-40e1-9e98-59288c23a800",
+            }):
+        return
+    now = utc_now()
+    if not (datetime.fromisoformat("2026-12-25T00:04:08+00:00") < now
+            < datetime.fromisoformat("2026-12-25T02:15:00+00:00")):
+        return
+    store = journal.store
+    async with store.sessions() as db:
+        row = await db.get(RuntimeBindingRow, journal.scope.binding_id)
+        if (row is None or row.custody_state != "prepared" or row.lease_owner is None
+                or row.last_verified_generation != row.lease_generation
+                or row.last_verified_at is None or row.lease_expires_at is None
+                or not hmac.compare_digest(lease_fingerprint(row), _RETIRED_1064)):
+            return
+        start = datetime.fromisoformat("2026-12-24T23:19:00+00:00")
+        end = datetime.fromisoformat("2026-12-24T23:23:00+00:00")
+        if not start < _utc(row.last_verified_at) < _utc(row.lease_expires_at) < end:
+            return
+        running = await db.scalar(select(RuntimeOperationRow.id).where(
+            RuntimeOperationRow.binding_id == row.id, RuntimeOperationRow.state == "running",
+        ).limit(1))
+        if running is not None:
+            return
+        token = LeaseToken(row.lease_owner, row.lease_generation)
+    # This operation locks the scoped binding and rechecks owner AND generation.
+    # A different lease, including one created during inspection, must never be released.
+    await store.release_disconnected_owner(token)
+    LOG.warning("RU retired deployment ownership release confirmed for incident 1064")
+
+
 async def inspect_startup_owner(journal: ProductJournal) -> None:
     async with journal.store.sessions() as db:
         row = await db.get(RuntimeBindingRow, journal.scope.binding_id)
@@ -623,6 +668,7 @@ async def product_lifespan(
         async with asyncio.timeout(15):
             await journal.check_binding()
             await inspect_startup_owner(journal)
+            await recover_retired_owner_1064(journal, environment)
         stop = asyncio.Event()
         wake = asyncio.Event()
         events = None
