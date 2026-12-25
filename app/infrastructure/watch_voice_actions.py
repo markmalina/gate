@@ -594,6 +594,7 @@ async def operational_status(
     delivery_counts: dict[str, int] = {}
     transcription_counts: dict[str, int] = {}
     recovery_counts: dict[str, int] = {}
+    pending_reason_counts: dict[str, int] = {}
     runs = 0
     if scope_allowed and settings.gate_watch_voice_actions_enabled:
         scope = (
@@ -617,8 +618,37 @@ async def operational_status(
             WatchEarlyCard.mark_update_error.is_(None),
         )
         delivery = case((delivered_to_mark, "delivered"), else_=WatchVoiceNote.delivery_state)
-        rows = await session.execute(
-            select(delivery, func.count()).select_from(WatchVoiceNote)
+        # Classify in SQL. Never expose raw error strings, identifiers or note content.
+        transcription = WatchVoiceNote.transcription_state
+        reason = func.coalesce(WatchVoiceNote.transcription_stop_reason, WatchVoiceNote.last_error)
+        pending_reason = case(
+            (transcription == "unknown", "transcription_unknown"),
+            (and_(transcription == "rejected", reason == "telegram_voice_no_speech"),
+             "no_speech"),
+            (and_(transcription == "rejected", reason.in_(sorted(RECOVERY_ERRORS))),
+             "quota_or_rate_limit"),
+            (and_(transcription == "rejected",
+                  reason == "watch_voice_media_unreadable_or_duration_exceeded"),
+             "media_or_duration"),
+            (transcription == "rejected", "other_rejection"),
+            (transcription == "received", "awaiting_transcription"),
+            (transcription == "processing", "transcription_in_progress"),
+            (or_(WatchVoiceNote.transcript.is_(None), WatchVoiceNote.transcript == ""),
+             "missing_text"),
+            (or_(~mark_publication_source(), WatchVoiceNote.mark_publish_version <= 0),
+             "outside_mark_queue"),
+            (WatchEarlyCard.id.is_(None), "no_matching_card"),
+            (WatchEarlyCard.mark_update_blocked.is_(True), "card_blocked"),
+            (WatchEarlyCard.mark_update_error.is_not(None), "card_error"),
+            (WatchEarlyCard.mark_published_version != WatchVoiceNote.mark_publish_version,
+             "card_version_mismatch"),
+            else_="card_receipt_incomplete",
+        )
+        # One snapshot for all three distributions, including legacy deliveries.
+        journal = (
+            select(delivery.label("delivery"), transcription.label("transcription"),
+                   pending_reason.label("reason"))
+            .select_from(WatchVoiceNote)
             .outerjoin(WatchEarlyCard, and_(
                 WatchEarlyCard.id == WatchVoiceNote.id,
                 WatchEarlyCard.workspace_key == WatchVoiceNote.workspace_key,
@@ -626,14 +656,18 @@ async def operational_status(
                 WatchEarlyCard.file_id == WatchVoiceNote.file_id,
                 WatchEarlyCard.revision == WatchVoiceNote.revision,
             ))
-            .where(*scope).group_by(delivery)
+            .where(*scope).subquery()
         )
-        delivery_counts.update({str(state): count for state, count in rows})
-        transcription = WatchVoiceNote.transcription_state
-        rows = await session.execute(
-            select(transcription, func.count()).where(*scope).group_by(transcription)
+        columns = journal.c
+        summary = await session.execute(
+            select(columns.delivery, columns.transcription, columns.reason, func.count())
+            .group_by(columns.delivery, columns.transcription, columns.reason)
         )
-        transcription_counts.update({str(state): count for state, count in rows})
+        for delivered, processed, category, count in summary:
+            delivery_counts[delivered] = delivery_counts.get(delivered, 0) + count
+            transcription_counts[processed] = transcription_counts.get(processed, 0) + count
+            if delivered == "pending":
+                pending_reason_counts[category] = pending_reason_counts.get(category, 0) + count
         runs = int(await session.scalar(select(func.count()).select_from(WatchVoiceDrainRun)) or 0)
         rows = await session.execute(
             select(WatchVoiceRecoveryClaim.outcome, func.count())
@@ -653,5 +687,6 @@ async def operational_status(
         "delivery_counts": delivery_counts,
         "transcription_counts": transcription_counts,
         "recovery_counts": recovery_counts,
+        "pending_reason_counts": pending_reason_counts,
         "private_content_exposed": False,
     }
