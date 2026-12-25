@@ -355,3 +355,57 @@ async def test_short_dialog_slice_repeated_anchor_is_not_complete():
     assert page.next_cursor and page.coverage == "more"
     page = await read(telegram, cursor=page.next_cursor)
     assert page.coverage == "telegram_changed" and not page.items
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("sliced", [False, True])
+async def test_extra_pinned_rows_use_last_consumed_anchor(sliced):
+    first = catalog_segment(0, 53, 53, 52, final=not sliced)
+    for dialog in first.dialogs[:3]:
+        dialog.pinned = True
+    second = catalog_segment(50, 3, 53, 52, final=True)
+    telegram = Telegram(first, second)
+    page = await read(telegram, continue_scan=True, query="needle", folder="main", owner_view=True)
+    assert page.coverage == "more" and page.next_cursor and page.scanned_total == 50
+    result = await read(telegram, cursor=page.next_cursor)
+    assert len(result.items) == 1 and result.coverage == "complete"
+    assert result.scanned_total == 53 and telegram.requests[-1].offset_id == 8951
+    assert telegram.requests[-1].exclude_pinned
+
+
+@pytest.mark.anyio
+async def test_oversize_with_pins_outside_the_window_is_explicitly_partial():
+    first = catalog_segment(0, 51, 51, 50)
+    first.dialogs[-1].pinned = True
+    page = await read(Telegram(first), continue_scan=True, folder="main", query="needle")
+    assert page.coverage == "telegram_changed" and not page.next_cursor
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [399, 400, 401, 405, 800, 801, 1000])
+@pytest.mark.parametrize("page_size", [1, 10, 20])
+async def test_large_catalog_windows_exactly_once(size, page_size):
+    pages = []
+    pos = 0
+    while pos < size:
+        batch = min(50 if pos < 400 else 20, size - pos)
+        pages.append(catalog_segment(pos, batch, size, size - 1, final=pos + batch == size))
+        pos += batch
+    pages.append(catalog_segment(size, 1, 1, size, final=True))
+    telegram = Telegram(*pages)
+    page = await read(telegram, folder="all", query="needle", owner_view=True,
+                      continue_scan=True, page_size=page_size)
+    found = []
+    total = 0
+    while True:
+        assert page.catalog_rpc_count <= 1 and total <= page.scanned_total <= total + 50
+        total = page.scanned_total
+        assert not (page.resume_cursor and page.next_cursor)
+        found.extend(item.folder for item in page.items)
+        cursor = page.resume_cursor or page.next_cursor
+        if not cursor:
+            break
+        assert len(cursor) <= 32000
+        page = await read(telegram, cursor=cursor, page_size=page_size)
+    assert page.coverage == "complete" and total == size + 1
+    assert found == ["main", "archive"] and len(telegram.requests) == len(pages)
