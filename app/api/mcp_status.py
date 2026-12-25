@@ -22,6 +22,7 @@ from app.infrastructure.alpha_canary import (
     alpha_canary_installation_count,
 )
 from app.infrastructure.alpha_model_status import alpha_model_operational_status
+from app.infrastructure.audio_receipts import audio_receipts
 from app.infrastructure.become_controlled_intake import become_controlled_intake_status
 from app.infrastructure.become_i4_connectivity import probe_all_i4_connectivity
 from app.infrastructure.become_i4_recovery import become_i4_recovery_status
@@ -79,6 +80,13 @@ async def build_status_snapshot(
             snapshot["openai_report"] = await openai_report(
                 session, settings.gate_workspace_id, settings.dropbox_call_account_id
             )
+            if settings.gate_watch_voice_actions_enabled:
+                snapshot["audio_receipts"] = await audio_receipts(
+                    session, workspace=settings.gate_workspace_id,
+                    account=settings.dropbox_call_account_id,
+                    accounts=principal.access_scope.account_ids,
+                    projects=principal.access_scope.project_ids,
+                )
         configured = product_available(settings)
         snapshot["personal_telegram_ru_bridge"] = {
             "catalog_enabled": configured and settings.gate_personal_dialog_catalog_enabled,

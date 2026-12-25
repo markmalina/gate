@@ -301,9 +301,13 @@ async def test_backfill_enrolls_only_the_exact_committed_sources(cohort_size):
 
 @pytest.mark.anyio
 async def test_operator_delivery_counts_use_only_current_mark_receipts():
+    from uuid import uuid4
+
+    from app.infrastructure.audio_receipts import audio_receipts
     from app.infrastructure.watch_voice_actions import operational_status
     from app.models.billing import BillingBudgetReservationModel
     from app.models.canonical import Workspace
+    from app.models.domain import TelegramVoiceArchive
     from app.models.watch_voice import WatchVoiceDrainRun, WatchVoiceRecoveryClaim
 
     now = datetime.now(UTC)
@@ -316,7 +320,7 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
         async with engine.begin() as connection:
             for model in (
                 Workspace, BillingBudgetReservationModel, WatchEarlyCard, WatchVoiceNote,
-                WatchVoiceDrainRun, WatchVoiceRecoveryClaim,
+                WatchVoiceDrainRun, WatchVoiceRecoveryClaim, WatchWorkText, TelegramVoiceArchive,
             ):
                 await connection.run_sync(model.__table__.create)
         factory = async_sessionmaker(engine)
@@ -330,7 +334,8 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
             ({}, {"mark_published_at": None}),
             ({}, {"mark_update_blocked": True}),
             ({"webhook_archived": False, "mark_publish_version": 1}, {"mark_published_version": 1}),
-            ({"webhook_archived": False}, {}),
+            ({"webhook_archived": False, "data": None,
+              "original_receipt": {"disposition": "gate_expired_14d_v1"}}, {}),
             ({"transcription_state": "unknown", "transcript": None}, {}),
             ({"workspace_key": "foreign"}, {}),
             ({"transcription_state": "rejected", "transcript": None,
@@ -381,6 +386,25 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
             validate(status, GATE_STATUS_OUTPUT_SCHEMA["properties"]["watch_voice_actions"])
             denied = await operational_status(session, settings, scope_allowed=False)
             assert denied["pending_reason_counts"] == {}
+            ids = frozenset({uuid4()})
+            evidence = await audio_receipts(
+                session, workspace="mark-personal", account="fixture", accounts=ids, projects=ids,
+            )
+            validate(evidence, GATE_STATUS_OUTPUT_SCHEMA["properties"]["audio_receipts"])
+            assert evidence["watch"] == {
+                "total": 14, "local": 13, "overdue": 0, "expired": 1, "expired_with_text": 1,
+                "no_receipt": 0, "transcribed": 10, "with_text": 10,
+            }
+            assert evidence["telegram"]["total"] == 0
+            assert len(evidence["pending"]) == 2
+            assert {item["unknown"] for item in evidence["pending"]} == {True, False}
+            for item in evidence["pending"]:
+                assert item["card"] and item["text"] != item["unknown"]
+            for private in ("fixture", "synthetic", "github.com", card["id"]):
+                assert private not in json.dumps(evidence)
+            assert not await audio_receipts(
+                session, workspace="foreign", account="fixture", accounts=ids, projects=ids,
+            )
             assert status["private_content_exposed"] is False
     finally:
         await engine.dispose()
