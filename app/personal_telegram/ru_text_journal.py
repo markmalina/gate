@@ -89,6 +89,8 @@ class RuTextJournal(RxOperations):
                 confirmed_at = element.get("confirmed_at")
                 items.append({
                     "source_message_id": element["source_message_id"],
+                    **({"document": {k: v for k, v in element["document"].items()
+                                     if k != "identity"}} if "document" in element else {}),
                     "state": "succeeded" if confirmed_at else row.state,
                     "telegram_message_id": element.get("provider_message_id"),
                     "telegram_sent_at": confirmed_at,
@@ -108,6 +110,18 @@ class RuTextJournal(RxOperations):
                 and data.get("safe_retry") and _utc(row.expires_at) > utc_now()
                 and _utc(row.available_at) <= utc_now()
             )
+            if receipt.get("sequence"):
+                intro = receipt.get("intro_message_id")
+                if intro:
+                    if row.state == "succeeded":
+                        receipt["telegram_message_ids"] = [intro, *receipt["telegram_message_ids"]]
+                    else:
+                        receipt.update(delivery_status="partial", telegram_message_ids=[intro],
+                                       sent=True)
+                        if receipt["retryable"]:
+                            receipt["next"] = "Resume only the album with the same approval."
+                elif row.state == "unknown":
+                    receipt["next"] = "Text unconfirmed. Stop. Never retry either part."
         return receipt
 
     async def lookup(self, operation: UUID) -> RuntimeOperationRow | None:
@@ -212,7 +226,7 @@ class RuTextJournal(RxOperations):
             return row, None
 
     async def arm(self, operation: UUID, random_id: int | list[int],
-                  *, media_floor: int | None = None) -> None:
+                  *, media_floor: int | None = None, intro: bool = False) -> None:
         async with self.store.sessions.begin() as db:
             if media_floor is not None:
                 # The installation may have been revoked during a long upload.
@@ -228,6 +242,10 @@ class RuTextJournal(RxOperations):
             row.attempt_id = operation
             data = self.meta(row)
             if media_floor is not None:
+                receipt = data["receipt"]
+                if intro != bool(receipt.get("sequence") and not receipt.get("intro_message_id")):
+                    raise CommandRuntimeError("media_sequence_changed")
+                data.pop("safe_retry", None)
                 data["after_id"] = media_floor
                 data["armed_at"] = utc_now().isoformat()
             if isinstance(random_id, list):
@@ -235,6 +253,24 @@ class RuTextJournal(RxOperations):
                     element["random_id"] = key
             else:
                 data["random_id"] = random_id
+            row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
+
+    async def confirm_intro(self, operation: UUID, message_id: int) -> None:
+        """Only verified text can move a packet to the not-yet-dispatched album step."""
+        async with self.store.sessions.begin() as db:
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == operation).with_for_update()
+            )
+            if row is None or row.state != "running" or row.attempt_id != operation:
+                raise CommandRuntimeError("media_sequence_changed")
+            data = self.meta(row)
+            receipt = data["receipt"]
+            if (not receipt.get("sequence") or receipt.get("intro_message_id")
+                    or message_id <= data["after_id"]):
+                raise CommandRuntimeError("media_sequence_changed")
+            receipt["intro_message_id"] = message_id
+            data["safe_retry"] = True
+            row.attempt_id = None
             row.payload_ciphertext = self.store._cipher.seal(self.store.scope, operation, data)
 
     async def checkpoint(self, operation: UUID, message_id: int | dict[int, int]) -> None:

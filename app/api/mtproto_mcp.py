@@ -55,11 +55,12 @@ DETAILS = {
                     "For entities/rich_text runs set custom_emoji_id to a decimal string "
                     "over one matching fallback emoji. Only use a separate link_check approval "
                     "if the owner explicitly authorized the displayed login check. " + HINT,
-    "forward_prepare": "Preview a native forward of selected messages. Use text_execute/result.",
+    "forward_prepare": "Preview native forwards of text or documents. Use text_execute/result.",
     "document_prepare": "Prepare 1–10 separate documents to a bot. For other dialogs use media.",
     "video_prepare": "Prepare a playable MP4 to a person. For other dialogs use media.",
     "media_prepare": "Prepare an original Work file to a person, group, bot or Saved Messages "
                      "as kind=document, or 2–10 as kind=album with document items and captions. "
+                     "Album text is a separate plain message before the album. Preview both. "
                      "100 MiB total. Also supports photo, audio, voice, video, sticker and poll. "
                      "Keep operation_id. Use identical payload and files on media_execute.",
 }
@@ -99,10 +100,11 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
                     "status checking, wait retry_after seconds and poll again with reconcile=true "
                     "until verified or terminal error. Never resends.")
         elif op == "media_execute":
-            hint = ("Send only the approved files and caption. Verify all IDs and use "
+            hint = ("Send only the approved text, files and captions. Verify all IDs and use "
                     "media_result with reconcile=true to check originals. Large uploads return "
                     "running. Poll the same operation until verified. Retry once only "
                     "if not_sent and retryable=true, same approval, files and request_key. "
+                    "For partial delivery only a retryable receipt can resume the same album. "
                     "On uncertainty use media_result with reconcile=true on the same account. "
                     "Never switch accounts or create a new send to recover.")
         elif execute:

@@ -160,7 +160,9 @@ class RuTextBridge:
                 if self.preview_destination:
                     selected, _ = await telegram.check_destination(destination)
                     destination_details["display_name"] = selected.display_name
-                _, snapshots = await TelegramRuForward(telegram).source(source, ids)
+                _, snapshots = await TelegramRuForward(telegram).source(
+                    source, ids, documents=self.preview_destination,
+                )
                 return snapshots
 
             snapshots = await self.with_telegram(check)
@@ -405,7 +407,9 @@ class RuTextBridge:
         async def dispatch(telegram: TelegramRuText) -> None:
             nonlocal armed, sending, confirmed
             forward = TelegramRuForward(telegram)
-            source_dialog, snapshots = await forward.source(source, ids)
+            source_dialog, snapshots = await forward.source(
+                source, ids, documents=self.preview_destination,
+            )
             if [item["snapshot"] for item in snapshots] != [item["snapshot"] for item in elements]:
                 raise CommandRuntimeError("ru_forward_source_changed")
             destination_dialog, _ = await telegram.check_destination(destination)

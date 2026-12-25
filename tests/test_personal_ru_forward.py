@@ -62,7 +62,7 @@ class ForwardTelegram(Telegram):
             original = await super().get_messages(request.from_peer, ids=source_id)
             number = numbers[position]
             self.rows.append(message(
-                number, destination, text=original.message, out=True,
+                number, destination, text=original.message, out=True, media=original.media,
                 fwd_from=types.MessageFwdHeader(original.date, from_id=original.from_id),
             ))
             if source_id not in self.omit_mapping:
@@ -294,3 +294,47 @@ async def test_postgres_concurrent_forward_claim_only_sends_once(pg_grants):
         telegram.proceed.set()
         receipt = await running
     assert receipt["state"] == "succeeded" and len(telegram.forwards) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["ok", "expired", "protected", "replaced", "wrong_copy"])
+async def test_forward_documents(fault, journal):
+    telegram = ForwardTelegram()
+    ru = bridge(journal.store, telegram)
+    source = next(row for row in telegram.rows if row.id == 14)
+    source.message = ""
+    source.media = types.MessageMediaDocument(document=types.Document(
+        222, 42, b"secret-ref", NOW, "application/zip", 53, 2,
+        [types.DocumentAttributeFilename("synthetic.zip")],
+    ))
+    query = await draft_for(telegram, [13, 14])
+    with pytest.raises(CommandRuntimeError, match="ru_forward_text_required"):
+        await ru.call(query)
+    ru.preview_destination = True
+    if fault == "expired":
+        source.media.ttl_seconds = 8
+        with pytest.raises(CommandRuntimeError, match="ru_forward_protected"):
+            await ru.call(query)
+        return
+    draft = await ru.call(query)
+    assert draft["items"][1]["document"] == {
+        "filename": "synthetic.zip", "size": 53, "mime_type": "application/zip",
+    }
+    assert "secret-ref" not in repr(draft)
+    source.media.document.file_reference = b"refreshed"
+    if fault == "protected":
+        source.noforwards = True
+    if fault == "replaced":
+        source.media.document.id += 1
+    if fault == "wrong_copy":
+        async def switch(_):
+            source.media.document.id += 1
+        telegram.before_send = switch
+    execute = TextExecute(approval=draft["approval"])
+    receipt = await ru.call(execute)
+    assert receipt["state"] == {
+        "ok": "succeeded", "protected": "rejected", "replaced": "rejected",
+        "wrong_copy": "unknown",
+    }[fault]
+    assert await ru.call(execute) == receipt
+    assert len(telegram.forwards) == int(fault in {"ok", "wrong_copy"})
