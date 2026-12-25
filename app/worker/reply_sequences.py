@@ -23,6 +23,7 @@ from app.core.config import Settings
 from app.core.mcp_security import AccessScope, Principal
 from app.infrastructure.dialog_snapshots import dialog_snapshot
 from app.infrastructure.reply_sends import SqlTelegramReplySender
+from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer
 from app.infrastructure.reply_sequences import SEQUENCE_CONTEXT_KEY
 from app.models.domain import (
     AuditLog,
@@ -88,64 +89,95 @@ async def run_reply_sequence_once(
     rows = await _discover_sequence_rows(session_factory)
 
     due = _due_items(rows, now=current_time)
-    sent_count = 0
-    for item in due:
-        # Task age is not a freshness boundary: a newer task can already be
-        # part of the reviewed snapshot. The shared sender checks that exact
-        # snapshot (and sequence progress) before any provider dispatch.
-        principal = Principal(
-            subject=item.principal_subject,
-            auth_method="approved-reply-sequence",
-            scopes=frozenset({"gate:messages:send"}),
-            access_scope=AccessScope(
-                workspace_id=item.workspace_id,
-                account_ids=frozenset({item.account_id}),
-                project_ids=frozenset({item.project_id}),
-            ),
-        )
-        async with session_factory() as send_session:
-            try:
-                result = await SendApprovedReplyService(
-                    SqlTelegramReplySender(
-                        session=send_session,
-                        telegram=telegram,
-                        settings=settings,
-                    )
-                ).execute(
-                    SendApprovedReplyCommand(
-                        principal=principal,
-                        draft_id=item.draft_id,
-                        confirmed=True,
-                        expected_account=item.expected_account,
-                        expected_recipient_chat_id=item.expected_recipient_chat_id,
-                        expected_payload_sha256=item.payload_sha256,
-                    )
-                )
-            except ReplySendError as exc:
-                if exc.code == "sequence_not_due":
-                    continue
-                await _record_sequence_outcome(
-                    session_factory=session_factory,
-                    item=item,
-                    state="stopped",
-                    error_code=exc.code,
-                    stop_remaining=True,
-                )
-                continue
+    if not due:
+        return 0
+    pending = iter(due)
 
-        if result.idempotent_replay or result.status in ("reserved", "sending"):
-            continue
-        await _record_sequence_outcome(
-            session_factory=session_factory,
-            item=item,
-            state="sent" if result.sent else result.status,
-            attempt_id=result.attempt_id,
-            error_code=result.error_code,
-            stop_remaining=not result.sent,
-        )
-        if result.sent:
-            sent_count += 1
-    return sent_count
+    async def consume() -> int:
+        sent = 0
+        # next() has no await. Each candidate belongs to exactly one consumer.
+        for item in pending:
+            sent += await _deliver_item(
+                item, settings=settings, session_factory=session_factory, telegram=telegram,
+            )
+        return sent
+
+    if settings.gate_reply_sequence_max_in_flight == 1 or len(due) == 1:
+        return await consume()
+    # Do not cancel a sibling's in-flight RPC when a consumer loses its DB session.
+    results = await asyncio.gather(consume(), consume(), return_exceptions=True)
+    total = 0
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        total += result
+    return total
+
+
+async def _deliver_item(
+    item: _DueSequenceItem,
+    *,
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    telegram: TelegramClient,
+) -> int:
+    # Task age is not a freshness boundary: a newer task can already be
+    # part of the reviewed snapshot. The shared sender checks that exact
+    # snapshot (and sequence progress) before any provider dispatch.
+    principal = Principal(
+        subject=item.principal_subject,
+        auth_method="approved-reply-sequence",
+        scopes=frozenset({"gate:messages:send"}),
+        access_scope=AccessScope(
+            workspace_id=item.workspace_id,
+            account_ids=frozenset({item.account_id}),
+            project_ids=frozenset({item.project_id}),
+        ),
+    )
+    async with session_factory() as send_session:
+        try:
+            result = await SendApprovedReplyService(
+                SqlTelegramReplySender(
+                    session=send_session,
+                    telegram=telegram,
+                    settings=settings,
+                    scheduled=ScheduledBinding(
+                        item.task_id, item.conversation_id, item.sequence_id, item.position,
+                    ),
+                )
+            ).execute(
+                SendApprovedReplyCommand(
+                    principal=principal,
+                    draft_id=item.draft_id,
+                    confirmed=True,
+                    expected_account=item.expected_account,
+                    expected_recipient_chat_id=item.expected_recipient_chat_id,
+                    expected_payload_sha256=item.payload_sha256,
+                )
+            )
+        except ReplySendError as exc:
+            if exc.code in {"sequence_not_due", "sequence_slot_busy", "telegram_rate_limited"}:
+                return 0
+            await _record_sequence_outcome(
+                session_factory=session_factory,
+                item=item,
+                state="stopped",
+                error_code=exc.code,
+                stop_remaining=True,
+            )
+            return 0
+
+    if result.idempotent_replay or result.status in ("reserved", "sending"):
+        return 0
+    await _record_sequence_outcome(
+        session_factory=session_factory,
+        item=item,
+        state="sent" if result.sent else result.status,
+        attempt_id=result.attempt_id,
+        error_code=result.error_code,
+        stop_remaining=not result.sent,
+    )
+    return int(result.sent)
 
 
 async def _discover_sequence_rows(
@@ -155,6 +187,13 @@ async def _discover_sequence_rows(
 
     rows: list[_SequenceRow] = []
     async with session_factory() as session:
+        # Select whole journals, never a page of individual positions.
+        meta = ReplyDraft.prompt_context[SEQUENCE_CONTEXT_KEY]
+        sequence_id = meta["id"].as_string()
+        active = select(sequence_id).where(
+            meta["state"].as_string() == "scheduled",
+            meta["dispatch_mode"].as_string().is_distinct_from("work"),
+        )
         result = await session.execute(
             select(
                 ReplyDraft.id.label("draft_id"),
@@ -167,7 +206,7 @@ async def _discover_sequence_rows(
                 SendAttempt.finished_at.label("attempt_finished_at"),
             )
             .outerjoin(SendAttempt, SendAttempt.reply_draft_id == ReplyDraft.id)
-            .where(ReplyDraft.prompt_context.has_key(SEQUENCE_CONTEXT_KEY))  # noqa: E711
+            .where(sequence_id.in_(active))
             .order_by(ReplyDraft.created_at, ReplyDraft.id)
         )
         for raw in result.mappings():
@@ -203,7 +242,9 @@ def _sequence_row_from_scalars(
     if prompt_context is None:
         return None
     metadata = prompt_context.get(SEQUENCE_CONTEXT_KEY)
-    if not isinstance(metadata, Mapping) or metadata.get("dispatch_mode") == "work":
+    if not isinstance(metadata, Mapping):
+        return None
+    if metadata.get("dispatch_mode", "scheduled") != "scheduled":
         return None
     try:
         sequence_id = metadata["id"]
@@ -247,8 +288,8 @@ def _due_items(
     for row in rows:
         groups.setdefault(row.sequence_id, []).append(row)
 
-    due: list[_DueSequenceItem] = []
-    for sequence_id, sequence_rows in groups.items():
+    candidates: list[tuple[datetime, _SequenceRow]] = []
+    for sequence_rows in groups.values():
         ordered = sorted(sequence_rows, key=lambda row: row.position)
         candidate: _SequenceRow | None = None
         previous_finished_at: datetime | None = None
@@ -278,12 +319,21 @@ def _due_items(
             )
         if now < earliest:
             continue
+        candidates.append((earliest, candidate))
+
+    due: list[_DueSequenceItem] = []
+    selected: set[tuple[UUID, str]] = set()
+    for _, candidate in sorted(candidates, key=lambda pair: (pair[0], pair[1].draft_id)):
+        peer = sequence_peer(candidate.account_id, candidate.expected_recipient_chat_id)
+        if peer in selected:
+            continue
+        selected.add(peer)
         due.append(
             _DueSequenceItem(
                 draft_id=candidate.draft_id,
                 task_id=candidate.task_id,
                 conversation_id=candidate.conversation_id,
-                sequence_id=sequence_id,
+                sequence_id=candidate.sequence_id,
                 position=candidate.position,
                 account_id=candidate.account_id,
                 project_id=candidate.project_id,
@@ -400,7 +450,7 @@ async def run_reply_sequence_worker_loop(
 ) -> None:
     """Poll durable schedules; cancellation is owned by the application lifespan."""
 
-    while True:
+    while settings.gate_reply_sequence_worker_enabled:
         try:
             sent = await run_reply_sequence_once(
                 settings=settings,

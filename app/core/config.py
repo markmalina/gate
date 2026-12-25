@@ -742,6 +742,10 @@ class Settings(BaseSettings):
         default=False,
         validation_alias="GATE_REPLY_SEQUENCE_WORKER_ENABLED",
     )
+    gate_reply_sequence_max_in_flight: int = Field(
+        default=1, ge=1, le=2,
+        validation_alias="GATE_REPLY_SEQUENCE_MAX_IN_FLIGHT",
+    )
     gate_reply_sequence_poll_seconds: float = Field(
         default=5,
         ge=1,
