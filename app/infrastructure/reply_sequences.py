@@ -25,6 +25,7 @@ from app.application.telegram_formatting import FORMAT_KEY, FormattingError, sto
 from app.application.telegram_rich_media import is_media_draft
 from app.infrastructure.dialog_snapshots import lock_dialog_ingress, require_saved_dialog_snapshot
 from app.infrastructure.reply_sequence_state import DIALOG_STOP_REASONS, continuation_deadline
+from app.infrastructure.sequence_notice import enrollment
 from app.models.domain import (
     Account,
     AuditLog,
@@ -237,6 +238,7 @@ class SqlReplySequenceWriter:
                 payload_digests.append(None)
 
         sequence_id = uuid4()
+        notice = enrollment(scope.workspace_id, first_draft.account_id, account.telegram_user_id)
         root_sequence_id = None
         deadline = None
         if command.continues_sequence_id is not None:
@@ -250,6 +252,7 @@ class SqlReplySequenceWriter:
             scheduled_at = first_due + timedelta(seconds=position * command.interval_seconds)
             context = dict(draft.prompt_context or {})
             context[SEQUENCE_CONTEXT_KEY] = {
+                **notice,
                 "id": str(sequence_id),
                 "position": position,
                 "size": len(ordered),

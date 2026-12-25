@@ -34,6 +34,7 @@ from app.infrastructure.dropbox_call_status import dropbox_call_operational_stat
 from app.infrastructure.historical_debt_diagnostics import historical_debt_diagnostics
 from app.infrastructure.openai_report import openai_report
 from app.infrastructure.owner_voice_recovery import owner_voice_archive_inventory
+from app.infrastructure.sequence_notice import generation, owner_binding
 from app.infrastructure.telegram_business_text_parity import telegram_business_text_parity_status
 from app.infrastructure.telegram_voice_status import telegram_voice_operational_status
 from app.infrastructure.universal_mayak_status import universal_mayak_operational_status
@@ -94,6 +95,15 @@ async def build_status_snapshot(
             "text_enabled": configured and settings.gate_personal_ru_text_enabled,
             "runtime_checked": False,
         }
+        if (getattr(settings, "gate_env", "") == "production"
+                and settings.gate_workspace_id == "mark-personal"
+                and UNCLASSIFIED_PROJECT_ID in principal.access_scope.project_ids):
+            snapshot["sequence_notice"] = {
+                "ru_binding_matches": await owner_binding(session) is not None,
+                "generation_enabled": generation() is not None,
+                "worker_enabled": settings.gate_reply_sequence_worker_enabled,
+                "max_in_flight": settings.gate_reply_sequence_max_in_flight,
+            }
     calls_status, calls_reasons = await dropbox_call_operational_status(
         session,
         workspace_key=principal.access_scope.workspace_id,

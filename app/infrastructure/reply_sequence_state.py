@@ -19,6 +19,7 @@ from app.application.dialog_snapshots import (
 from app.application.reply_sends import ReplySendError
 from app.application.telegram_formatting import FORMAT_KEY
 from app.core.mcp_security import AccessScope, Principal
+from app.infrastructure.sequence_notice import add_notice_status, record_stop
 from app.models.domain import AuditLog, Message, ReplyDraft, SendAttempt
 
 KEY = "reply_sequence"
@@ -131,6 +132,7 @@ async def stop_sequences(
                 metadata_={"sequence_id": identifier, "reason": stop_reason,
                            "event_ref": event_ref, "auto_resume": False},
             ))
+            await record_stop(session, draft, revision_reason or stop_reason)
             stopped.add(identifier)
     await session.flush()
 
@@ -501,4 +503,7 @@ async def scoped_sequence_status(
             current = groups[child]
         else:
             group["current_sequence_id"] = current["sequence_id"]
+    await add_notice_status(
+        session, groups, scope.account_ids, scope.project_ids, scope.workspace_id,
+    )
     return list(groups.values())

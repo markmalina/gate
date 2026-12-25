@@ -318,3 +318,31 @@ def test_catalogue_requires_reviewed_snapshot_and_describes_refusal() -> None:
     assert "current_context" in queue["description"]
     assert queue["inputSchema"]["properties"]["interval_seconds"]["const"] == 60
     assert queue["inputSchema"]["properties"]["draft_ids"]["maxItems"] == 50
+
+
+@pytest.mark.anyio
+async def test_owner_notice_scope_and_manual_cancellation(monkeypatch):
+    from app.infrastructure import sequence_notice as notices
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions, draft_count=2)
+        monkeypatch.setattr(notices, "TELEGRAM_MARK_RU_ACCOUNT_ID", seed.account_id)
+        monkeypatch.setenv("GATE_REPLY_SEQUENCE_NOTICE_GENERATION", str(uuid4()))
+        identifier = str(uuid4())
+        groups = {identifier: {"state": "stopped"}}
+        accounts, projects = frozenset({seed.account_id}), frozenset({seed.project_id})
+        async with sessions.begin() as session:
+            draft = await session.get(ReplyDraft, seed.draft_ids[0])
+            draft.prompt_context = {"reply_sequence": {
+                "id": identifier, "workspace_id": "mark-personal",
+                "stop_reason": "owner_cancelled",
+                **notices.enrollment("mark-personal", seed.account_id, 999),
+            }}
+            await notices.record_stop(session, draft, "failed")
+            await notices.add_notice_status(session, groups, accounts, projects, "other")
+            assert "owner_notice" not in groups[identifier]
+            await notices.add_notice_status(session, groups, accounts, projects, "mark-personal")
+            assert groups[identifier]["owner_notice"] == {"state": "not_requested"}
+            assert not await session.scalar(select(AuditLog).where(
+                AuditLog.action == notices.ACTION,
+            ))

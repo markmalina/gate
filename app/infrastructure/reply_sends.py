@@ -40,6 +40,7 @@ from app.infrastructure.dialog_snapshots import (
     require_saved_dialog_snapshot,
 )
 from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer, stop_sequences
+from app.infrastructure.sequence_notice import failed_attempt
 from app.models.domain import (
     Account,
     AuditLog,
@@ -1001,6 +1002,7 @@ class SqlTelegramReplySender:
             if retry_after:
                 self._record_pause(reservation.context.bot_id, retry_after)
             attempt.status = status
+            await failed_attempt(self._session, attempt)
             attempt.error_code = error_code
             attempt.error_detail = error_detail
             if provider_message_id is not None:

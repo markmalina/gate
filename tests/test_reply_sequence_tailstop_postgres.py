@@ -643,3 +643,148 @@ async def test_discovery_ignores_ten_thousand_closed_series_and_keeps_predecesso
         assert len(rows) == 4
         assert sum(row.attempt_status == "sent" for row in rows) == 2
         assert await tick(sessions, Recorder(), clock) == 0
+
+
+class OwnerBot(Recorder):
+    def __init__(self, mode):
+        super().__init__()
+        self.mode = mode
+        self.notices = []
+
+    async def get_business_connection(self, *, business_connection_id):
+        owner = 998 if self.mode == "changed" else 999
+        return {"ok": True, "result": {
+            "id": business_connection_id, "user": {"id": owner},
+            "user_chat_id": owner, "is_enabled": True, "rights": {"can_reply": True},
+        }}
+
+    async def send_message(self, **kwargs):
+        from app.services.telegram import TelegramApiError
+
+        self.notices.append(kwargs)
+        if self.mode == "timeout":
+            raise httpx.ReadTimeout("synthetic")
+        if self.mode == "429":
+            raise TelegramApiError(error_code=429, description="test", http_status=429,
+                                   retry_after=60)
+        if self.mode == "crash":
+            raise asyncio.CancelledError
+        return {"ok": True, "result": {"message_id": 321}}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("normal", "sent"), ("timeout", "unknown"), ("changed", "unavailable"),
+    ("429", "pending"), ("crash", "sending"),
+])
+async def test_stop_notice_competing_senders_and_restart(monkeypatch, clock, mode, expected):
+    from app.infrastructure import sequence_notice as notices
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions, draft_count=50)
+        monkeypatch.setattr(notices, "TELEGRAM_MARK_RU_ACCOUNT_ID", seed.account_id)
+        monkeypatch.setenv("GATE_REPLY_SEQUENCE_NOTICE_GENERATION", str(uuid4()))
+        queued = await queue(sessions, seed, clock[0])
+        assert await tick(sessions, Recorder(), clock) == 1
+        for _ in range(2):
+            await receive(sessions, seed, update_id=77, content={"text": "synthetic reply"})
+        bot = OwnerBot(mode)
+
+        async def run():
+            await notices.dispatch_notice(sessions, bot, _settings())
+
+        if mode == "crash":
+            with pytest.raises(asyncio.CancelledError):
+                await run()
+        else:
+            await asyncio.gather(run(), run())
+        await run()
+        result = await status(sessions, seed)
+        assert not result["auto_resume"]
+        assert result["owner_notice"]["state"] == expected
+        assert result["owner_notice"]["confirmed"] == (mode == "normal")
+        assert len(bot.notices) == (0 if mode == "changed" else 1)
+        if bot.notices:
+            assert set(bot.notices[0]) == {"chat_id", "text"}
+            assert bot.notices[0]["chat_id"] == "999"
+            assert "1 из 50" in bot.notices[0]["text"] and "Осталось 49" in bot.notices[0]["text"]
+            assert "synthetic" not in bot.notices[0]["text"]
+        key = notices.notice_key(seed.account_id, str(queued.sequence_id))
+        async with sessions() as session:
+            row = await session.get(AuditLog, key)
+            assert row.metadata_["attempts"] == 1
+            if mode == "normal":
+                assert row.metadata_["receipt"] == 321
+            if mode == "429":
+                assert row.metadata_["after"] >= row.metadata_["finished"] + 60
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("position", [0, 1])
+async def test_unknown_item_and_terminal_failure_share_one_notice(monkeypatch, clock, position):
+    from app.infrastructure import sequence_notice as notices
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions, draft_count=2)
+        monkeypatch.setattr(notices, "TELEGRAM_MARK_RU_ACCOUNT_ID", seed.account_id)
+        monkeypatch.setenv("GATE_REPLY_SEQUENCE_NOTICE_GENERATION", str(uuid4()))
+        await queue(sessions, seed, clock[0])
+        if position:
+            assert await tick(sessions, Recorder(), clock) == 1
+            clock[0] += timedelta(seconds=61)
+
+        class Lost(Recorder):
+            async def send_plain_message(self, **kwargs):
+                raise httpx.ReadTimeout("synthetic lost ACK")
+
+        assert await tick(sessions, Lost(), clock) == 0
+        bot = OwnerBot("normal")
+        for _ in range(2):
+            await notices.dispatch_notice(sessions, bot, _settings())
+        assert len(bot.notices) == 1
+        assert "Повтор заблокирован" in bot.notices[0]["text"]
+        assert (await status(sessions, seed))["owner_notice"]["confirmed"]
+        assert await tick(sessions, bot, clock) == 0
+        assert not bot.plain_calls
+
+
+@pytest.mark.anyio
+async def test_stop_notice_rollback_and_disabled_history(monkeypatch, clock):
+    from app.infrastructure import sequence_notice as notices
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions, draft_count=2)
+        monkeypatch.setattr(notices, "TELEGRAM_MARK_RU_ACCOUNT_ID", seed.account_id)
+        monkeypatch.setenv("GATE_REPLY_SEQUENCE_NOTICE_GENERATION", str(uuid4()))
+        await queue(sessions, seed, clock[0])
+        async with sessions() as session:
+            await reply_sequence_state.stop_sequences(session, account_id=seed.account_id)
+            await session.rollback()
+        assert (await status(sessions, seed))["state"] == "scheduled"
+        monkeypatch.delenv("GATE_REPLY_SEQUENCE_NOTICE_GENERATION")
+        await receive(sessions, seed, update_id=71, content={"text": "synthetic"})
+        monkeypatch.setenv("GATE_REPLY_SEQUENCE_NOTICE_GENERATION", str(uuid4()))
+        bot = OwnerBot("normal")
+        await notices.dispatch_notice(sessions, bot, _settings())
+        assert not bot.notices
+        assert (await status(sessions, seed))["owner_notice"]["state"] == "disabled"
+
+
+@pytest.mark.anyio
+async def test_work_notice_one_item_and_generation_change(monkeypatch, clock):
+    from app.infrastructure import sequence_notice as notices
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions, draft_count=1)
+        monkeypatch.setattr(notices, "TELEGRAM_MARK_RU_ACCOUNT_ID", seed.account_id)
+        monkeypatch.setenv("GATE_REPLY_SEQUENCE_NOTICE_GENERATION", str(uuid4()))
+        async with sessions.begin() as session:
+            command = replace(_sequence_command(seed, seed.draft_ids), dispatch_mode="work")
+            await SqlReplySequenceWriter(session, now=clock[0]).queue(command)
+        await receive(sessions, seed, update_id=98)
+        assert (await status(sessions, seed))["owner_notice"]["state"] == "pending"
+        monkeypatch.setenv("GATE_REPLY_SEQUENCE_NOTICE_GENERATION", str(uuid4()))
+        bot = OwnerBot("normal")
+        await notices.dispatch_notice(sessions, bot, _settings())
+        assert not bot.notices
+        assert (await status(sessions, seed))["owner_notice"]["state"] == "disabled"

@@ -1520,6 +1520,14 @@ GATE_STATUS_OUTPUT_SCHEMA["properties"]["become_slice3"] = (
 )
 
 
+GATE_STATUS_OUTPUT_SCHEMA["properties"]["sequence_notice"] = _object({
+    "ru_binding_matches": {"type": "boolean"},
+    "generation_enabled": {"type": "boolean"},
+    "worker_enabled": {"type": "boolean"},
+    "max_in_flight": {"type": "integer", "minimum": 1, "maximum": 2},
+})
+
+
 GATE_STATUS_OUTPUT_SCHEMA["properties"]["watch_voice"] = _object({
     "enabled": {"type": "boolean"},
     "configured": {"type": "boolean"},
