@@ -435,12 +435,17 @@ async def _scan(
     state["seen"] = sorted(seen)
     state["scanned"] += min(len(response.dialogs), limit)
     if extended:
-        if len(response.dialogs) > limit:
+        # Telegram may prepend pins outside the requested limit. Advance only
+        # through the consumed prefix so unprocessed ordinary rows return again.
+        # An unseen pin cannot be recovered with exclude_pinned on the next RPC.
+        overflow = response.dialogs[limit:]
+        if any(not isinstance(item, types.Dialog) or item.pinned for item in overflow):
             state["coverage"], state["exhausted"] = "telegram_changed", True
             return
         state["folder_count"] += min(len(response.dialogs), limit)
-        more = isinstance(response, types.messages.DialogsSlice) and (
-            len(response.dialogs) >= limit or response.count > state["folder_count"]
+        more = bool(overflow) or (
+            isinstance(response, types.messages.DialogsSlice)
+            and (len(response.dialogs) >= limit or response.count > state["folder_count"])
         )
         if more:
             next_offset = _offset_from_page(rows, response.messages, entities)
