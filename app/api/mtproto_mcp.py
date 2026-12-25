@@ -20,8 +20,9 @@ from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCO
 from app.personal_telegram.dialog_catalog import DialogCard, DialogPage
 from app.personal_telegram.group_directory import GroupDirectoryPage
 from app.personal_telegram.mtproto_contract import INPUTS, PATH, READS, TOOLS
+from app.personal_telegram.mtproto_parts import WorkPart, describe_ranges, validated_part
 from app.personal_telegram.ru_channels import ChannelPage
-from app.personal_telegram.ru_group_attachment import GroupAttachment, GroupAttachmentPartData
+from app.personal_telegram.ru_group_attachment import GroupAttachment, GroupAttachmentPart
 from app.personal_telegram.ru_history import HistoryPage, InboxPage
 from app.personal_telegram.rx_contract import valid_work_file_host
 from app.personal_telegram.saved_messages_history import SavedHistoryResult
@@ -30,7 +31,8 @@ from app.services.telegram import TelegramClient
 
 DETAILS = {
     "saved": "Select your Saved Messages directly. Use peer_ref for reading, search or writing.",
-    "saved_list": "List Saved Messages including saved copies. Continue with cursor.",
+    "saved_list": "List Saved Messages. For lookup_required use saved then attachment "
+                  "with peer_ref and telegram_message_id as message_id.",
     "saved_get": "Read one exact Saved Message. Use saved + attachment to download by ID.",
     "dialogs": "Search chats by name, username, folder or kind. Use owner_view=true for names.",
     "messages": "Read or search 1–3 selected chats. Use owner_view=true for visible text and "
@@ -43,10 +45,11 @@ DETAILS = {
     "channel_posts": "Read selected subscriptions. Respect text_status and restricted content.",
     "channel_summary": "Read channel sources for a period. Summarize only available text.",
     "attachment": "Find an original file, voice note, photo or video by message_ref or "
-                  "peer_ref and message_id. Use attachment_part to retrieve bytes.",
-    "attachment_part": "Download one 128 KiB base64 block at offset, starting at zero. "
-                       "Check version, size and offset. Respect retry_after and resume at the "
-                       "same offset.",
+                  "peer_ref and message_id. Use attachment_part with an exact returned reference.",
+    "attachment_part": "Use attachment_ref (128 KiB) or an offered range reference "
+                       "(up to 1 MiB) in attachment_ref. Start at offset 0. Check account, "
+                       "version, size, offset and SHA-256. Resume at next_offset. On error "
+                       "respect retry_after and retry the missing offset, never skip bytes.",
     "text_prepare": "Prepare plain, markdown, entities or rich_text. Use message_ref for reply_to "
                     "or topic_ref. People, bots, groups or Saved Messages. "
                     "For entities/rich_text runs set custom_emoji_id to a decimal string "
@@ -65,7 +68,7 @@ OUTPUTS: dict[str, type[BaseModel]] = {
     "saved": DialogCard, "saved_list": SavedHistoryResult, "saved_get": SavedHistoryResult,
     "members": GroupDirectoryPage, "common_groups": GroupDirectoryPage,
     "channel_posts": ChannelPage, "channel_summary": ChannelPage,
-    "attachment": GroupAttachment, "attachment_part": GroupAttachmentPartData,
+    "attachment": GroupAttachment, "attachment_part": WorkPart,
 }
 
 
@@ -230,7 +233,13 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
         if body.pop("account", None) != account:
             return fail("mtproto_account_mismatch", execute)
         if op in READS:
-            body = OUTPUTS[op].model_validate(body).model_dump(mode="json", exclude={"account"})
+            parsed = OUTPUTS[op].model_validate(body)
+            if isinstance(parsed, WorkPart) and isinstance(query, GroupAttachmentPart):
+                body = validated_part(query, parsed)
+            elif isinstance(parsed, GroupAttachment):
+                body = describe_ranges(parsed)
+            else:
+                body = parsed.model_dump(mode="json", exclude={"account"})
         elif (not re.fullmatch(r"ru_text_[0-9a-f]{32}", str(body.get("operation_id")))
               or body["operation_id"] != params.get("operation_id", body["operation_id"])
               or body.get("state") not in {"prepared", "running", "succeeded", "unknown",

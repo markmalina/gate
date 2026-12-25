@@ -33,6 +33,7 @@ from app.personal_telegram.mtproto_contract import (
     Saved,
 )
 from app.personal_telegram.mtproto_media import send_media
+from app.personal_telegram.mtproto_parts import read_range
 from app.personal_telegram.ru_channels import (
     ChannelPostsQuery,
     ChannelSummaryQuery,
@@ -41,10 +42,8 @@ from app.personal_telegram.ru_channels import (
 from app.personal_telegram.ru_document_bridge import RuDocumentBridge
 from app.personal_telegram.ru_document_journal import RuDocumentJournal
 from app.personal_telegram.ru_group_attachment import (
-    ATTACHMENT_PART_BYTES,
     GroupAttachmentPart,
     GroupAttachmentQuery,
-    GroupAttachmentRead,
     read_group_attachment,
 )
 from app.personal_telegram.ru_history import (
@@ -101,6 +100,7 @@ class Session:
             page = await read_saved_history(
                 client, None, owner_id=self.owner,
                 key=hmac.digest(self.key("saved"), self.namespace.encode(), "sha256"), query=query,
+                original_lookup=True,
             )
         elif isinstance(query, DialogQuery):
             page = await read_dialog_catalog(
@@ -136,10 +136,7 @@ class Session:
             )
         elif isinstance(query, (GroupAttachmentPart, GroupAttachmentQuery)):
             attachment = await read_group_attachment(
-                client, GroupAttachmentRead(
-                    attachment_ref=query.attachment_ref, offset=query.offset,
-                    length=ATTACHMENT_PART_BYTES,
-                ) if isinstance(query, GroupAttachmentPart) else query,
+                client, read_range(query) if isinstance(query, GroupAttachmentPart) else query,
                 refs, owner_id=self.owner, by_id=tg.by_id, bot_id=self.bot,
                 group_peer_id=tg.group_id, owner_media=True,
             )

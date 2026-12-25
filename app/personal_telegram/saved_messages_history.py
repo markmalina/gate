@@ -30,7 +30,7 @@ _CHUNK_SIZE = 128 * 1024
 Cursor = Annotated[str, StringConstraints(pattern=r"^[1-9]\d{0,9}\.[1-9]\d{0,9}\.[a-f0-9]{64}$")]
 MediaRef = Annotated[str, StringConstraints(pattern=r"^[1-9]\d{9}\.[a-f0-9]{64}$")]
 MediaKind = Literal["audio", "voice", "video", "video_note"]
-MediaStatus = Literal["none", "available", "protected", "unsupported"]
+MediaStatus = Literal["none", "available", "protected", "unsupported", "lookup_required"]
 
 
 class SavedList(BaseModel):
@@ -230,7 +230,9 @@ def _attachment(
     ), status, document
 
 
-def _project(message: Any, *, owner_id: int, key: bytes, expires: int) -> SavedHistoryItem:
+def _project(
+    message: Any, *, owner_id: int, key: bytes, expires: int, original_lookup: bool = False,
+) -> SavedHistoryItem:
     from telethon.tl import types
 
     def owner(peer: Any) -> bool:
@@ -244,6 +246,18 @@ def _project(message: Any, *, owner_id: int, key: bytes, expires: int) -> SavedH
     attachment, media_status, _ = _attachment(
         message, owner_id=owner_id, key=key, expires=expires
     )
+    # The shared MTProto path can look up an original by ID. This is not a
+    # permission to download, and must never mint an audio/video viewer token.
+    if original_lookup and media_status == "unsupported":
+        media = message.media
+        if (
+            isinstance(media, types.MessageMediaDocument)
+            and isinstance(media.document, types.Document)
+        ) or (
+            isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
+        ):
+            blocked = message.noforwards or message.ttl_period or media.ttl_seconds
+            media_status = "protected" if blocked else "lookup_required"
     content = message.message or ""
     return SavedHistoryItem(
         telegram_message_id=message.id,
@@ -281,7 +295,7 @@ def _response_messages(response: Any, *, owner_id: int, limit: int) -> tuple[lis
 
 async def _history_page(
     invoke: Callable[[Any], Awaitable[Any]], *, owner_id: int, key: bytes, query: SavedList,
-    expires: int,
+    expires: int, original_lookup: bool = False,
 ) -> SavedHistoryResult:
     from telethon.tl import functions, types
 
@@ -309,7 +323,8 @@ async def _history_page(
         for message in content:
             if message.id not in entries:
                 entries[message.id] = _project(
-                    message, owner_id=owner_id, key=key, expires=expires
+                    message, owner_id=owner_id, key=key, expires=expires,
+                    original_lookup=original_lookup,
                 )
         if len(entries) >= query.limit:
             break
@@ -345,12 +360,13 @@ Download = Callable[[Any, int, int], AbstractAsyncContextManager[AsyncIterator[b
 
 async def read_saved_history(
     invoke: Callable[[Any], Awaitable[Any]], download: Download | None, *, owner_id: int,
-    key: bytes, query: SavedHistoryQuery,
+    key: bytes, query: SavedHistoryQuery, original_lookup: bool = False,
 ) -> SavedHistoryOutput:
     expires = int(utc_now().timestamp()) + MEDIA_REF_TTL
     if isinstance(query, SavedList):
         return await _history_page(
-            invoke, owner_id=owner_id, key=key, query=query, expires=expires
+            invoke, owner_id=owner_id, key=key, query=query, expires=expires,
+            original_lookup=original_lookup,
         )
     if isinstance(query, SavedMediaRequest):
         expires = int(query.attachment_ref.split(".", 1)[0])
@@ -359,7 +375,8 @@ async def read_saved_history(
     message = await _exact_saved_message(invoke, owner_id=owner_id, message_id=query.message_id)
     if not isinstance(query, SavedMediaRequest):
         return SavedHistoryResult(messages=[
-            _project(message, owner_id=owner_id, key=key, expires=expires)
+            _project(message, owner_id=owner_id, key=key, expires=expires,
+                     original_lookup=original_lookup)
         ])
     attachment, status, document = _attachment(
         message, owner_id=owner_id, key=key, expires=expires
