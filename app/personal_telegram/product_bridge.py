@@ -76,6 +76,7 @@ from app.personal_telegram.group_directory import (
 from app.personal_telegram.mtproto import Session as MtSession
 from app.personal_telegram.mtproto_contract import INPUTS as MT_INPUTS
 from app.personal_telegram.mtproto_contract import PATH as MT_PATH
+from app.personal_telegram.mtproto_contract import search_arguments
 from app.personal_telegram.owner_media_bridge import OwnerMediaBridge
 from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_INPUTS,
@@ -853,7 +854,12 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
     if not isinstance(name, str) or name not in models or set(payload) != {"tool", "arguments"}:
         raise HTTPException(422)
     try:
-        query = models[name].model_validate(payload["arguments"])
+        arguments = payload["arguments"]
+        if shared:
+            arguments = search_arguments(
+                name, arguments, request.headers.get("X-Gate-Search-Window")
+            )
+        query = models[name].model_validate(arguments)
     except ValidationError:
         raise HTTPException(422) from None
     try:

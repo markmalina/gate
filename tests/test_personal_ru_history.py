@@ -1268,3 +1268,89 @@ async def test_mcp_history_empty_continuation_does_not_discard_earlier_matches(
     assert last["state"] == "empty" and last["coverage"] == "complete"
     assert not last["items"] and last["next_cursor"] is None
     assert "В оставшейся части диапазона совпадений нет." in summary
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("matched_at", [401, 801, 1201])
+async def test_resumable_search_preserves_visibility_and_window(group_mcp, matched_at):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(*(
+        message(i, peer, out=True, text="needle" if i in (1, matched_at) else "other",
+                noforwards=i == matched_at)
+        for i in range(1, matched_at + 1)
+    ))
+    call = group_mcp(telegram, None)
+    page, summary = await call(
+        HISTORY_TOOL, with_summary=True, peer_ref=target(peer, "saved"), text="needle",
+        owner_view=True, continue_scan=True,
+    )
+    for total in range(50, matched_at, 50):
+        assert page["scanned_total"] == total and page["text_coverage"] == "limited"
+        assert not page["items"] and "совпадений нет" not in summary
+        if total % 400 == 0:
+            assert page["coverage"] == "scan_limit" and page["next_cursor"] is None
+            cursor = page["resume_cursor"]
+            assert "resume_cursor" in summary
+            with pytest.raises(CommandRuntimeError, match="history_cursor_invalid"):
+                await inbox(telegram, cursor=cursor)
+            with pytest.raises(ValidationError):
+                await read(telegram, cursor=cursor, continue_scan=True)
+        else:
+            assert "resume_cursor" not in page
+            cursor = page["next_cursor"]
+        page, summary = await call(HISTORY_TOOL, with_summary=True, cursor=cursor, page_size=2)
+    assert page["coverage"] == "complete" and page["text_coverage"] == "limited"
+    assert page["scanned_total"] == matched_at and page["scanned"] == 1
+    assert [r["message_id"] for r in page["items"]] == [1]
+    assert "скрыта" in summary
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("text", "hidden", "direction", "expected"), [
+    ("hidden-only", True, "outgoing", "limited"),
+    ("hidden-only", True, "incoming", "full"),
+    ("a" * 4096 + "hidden-only", False, "outgoing", "limited"),
+    ("other", False, "outgoing", "full"),
+])
+async def test_visibility_uses_only_projected_eligible_text(
+    group_mcp, text, hidden, direction, expected,
+):
+    peer = types.PeerUser(OWNER)
+    call = group_mcp(FakeTelegram(message(1, peer, out=True, text=text, noforwards=hidden)), None)
+    page, summary = await call(
+        HISTORY_TOOL, with_summary=True, peer_ref=target(peer, "saved"), text="hidden-only",
+        owner_view=True, direction=direction,
+    )
+    assert page["text_coverage"] == expected and not page["items"]
+    assert ("совпадений нет" in summary) == (expected == "full")
+
+
+@pytest.mark.anyio
+async def test_inbox_resume_keeps_count_and_source():
+    peer = types.PeerUser(BY)
+    telegram = FakeTelegram(*(message(i, peer, out=i > 2) for i in range(1, 403)))
+    page = await inbox(
+        telegram, peer_ref=target(peer, "person"), continue_scan=True, count=1,
+        from_at=NOW - timedelta(seconds=1), until=NOW + timedelta(seconds=1),
+    )
+    start = page.snapshot_at
+    for _ in range(7):
+        page = await inbox(telegram, cursor=page.next_cursor)
+    assert page.resume_cursor and not page.next_cursor
+    last = await inbox(telegram, cursor=page.resume_cursor)
+    assert last.scanned_total == 401 and last.snapshot_at == start
+    assert last.coverage == "count_limit" and last.matched == 1
+    assert not last.next_cursor and not last.resume_cursor
+
+
+def test_window_compatibility_and_defaults():
+    from app.personal_telegram.mtproto_contract import search_arguments
+
+    for op in ("dialogs", "messages", "inbox"):
+        assert search_arguments(op, {}, None) == {}
+        assert search_arguments(op, {}, "2") == {"continue_scan": True}
+        for payload in ({"cursor": "cursor"}, {"continue_scan": False}):
+            assert search_arguments(op, payload, "2") == payload
+    for op, payload in (("messages", {"message_ref": "x"}), ("dialogs", {"peer_ref": "x"}),
+                        ("saved", {})):
+        assert search_arguments(op, payload, "2") == payload

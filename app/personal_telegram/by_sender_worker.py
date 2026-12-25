@@ -40,7 +40,7 @@ from app.personal_telegram.local_runtime import _confirmed_message_id
 from app.personal_telegram.mtproto import Session as MtSession
 from app.personal_telegram.mtproto_contract import INPUTS as MT_INPUTS
 from app.personal_telegram.mtproto_contract import PATH as MT_PATH
-from app.personal_telegram.mtproto_contract import READS
+from app.personal_telegram.mtproto_contract import READS, search_arguments
 from app.personal_telegram.ru_history import read_dialog_history
 from app.personal_telegram.ru_read_admission import RuReadAdmission, RuReadLimited
 from app.personal_telegram.ru_text_telegram import TelegramRuText
@@ -410,6 +410,9 @@ async def mtproto_by(request: Request) -> dict[str, Any]:
             if isinstance(body["arguments"], dict) and body["arguments"].get("files"):
                 if not all(valid_work_file_host(host) for host in hosts):
                     raise HTTPException(422)
+            body["arguments"] = search_arguments(
+                name, body["arguments"], request.headers.get("X-Gate-Search-Window")
+            )
             value = await mtproto_large.worker_call(
                 name, runtime.shared(namespace, name, body["arguments"], hosts),
             )

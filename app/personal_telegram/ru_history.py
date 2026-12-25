@@ -62,6 +62,7 @@ _FILTERS = (
 
 
 class HistoryQuery(RxInput):
+    continue_scan: bool = Field(default=False, strict=True)
     peer_ref: str | None = Field(default=None, min_length=1, max_length=1600)
     peer_refs: list[str] | None = Field(default=None, min_length=2, max_length=_MAX_PEERS)
     message_ref: str | None = Field(default=None, min_length=1, max_length=3200)
@@ -111,12 +112,15 @@ class HistoryQuery(RxInput):
 
     def filters(self) -> dict[str, Any]:
         filters = self.model_dump(mode="json", include=set(_FILTERS))
+        if self.continue_scan:
+            filters["continue_scan"] = True
         if self.owner_view:
             filters["owner_view"] = True
         return filters
 
 
 class InboxQuery(RxInput):
+    continue_scan: bool = Field(default=False, strict=True)
     peer_ref: str | None = Field(default=None, min_length=1, max_length=1600)
     peer_refs: list[str] | None = Field(default=None, min_length=2, max_length=_MAX_PEERS)
     cursor: str | None = Field(default=None, min_length=1, max_length=18000)
@@ -154,11 +158,13 @@ class InboxQuery(RxInput):
             start = local.replace(hour=0, minute=0, second=0, microsecond=0)
         return HistoryQuery.model_validate({
             **self.model_dump(include={"peer_ref", "peer_refs", "count", "page_size"}),
+            "continue_scan": self.continue_scan,
             "from_at": start, "until": min(self.until or now, now), "direction": "incoming",
         })
 
 
 class HistoryItem(RxInput):
+    _limited: bool = PrivateAttr(default=False)
     message_ref: str
     message_id: int = Field(gt=0, le=_MAX_ID)
     chat: CatalogEntry
@@ -205,9 +211,29 @@ class HistoryPageFields(RxInput):
     state: Literal["ok", "empty", "partial"]
     items: list[HistoryItem] = Field(max_length=20)
     next_cursor: str | None = Field(max_length=18000)
+    resume_cursor: str | None = Field(default=None, max_length=18000, exclude_if=lambda x: not x)
+    scanned_total: int | None = Field(default=None, ge=0, exclude_if=lambda x: x is None)
     scanned: int = Field(ge=0, le=_SCAN_LIMIT)
     history_rpc_count: int = Field(ge=0, le=4 * _MAX_PEERS)
     applied: dict[str, Any]
+    text_coverage: Literal["not_requested", "full", "limited", "unverified"] | None = Field(
+        default=None, exclude_if=lambda x: x is None,
+    )
+
+    def visibility_note(self) -> str:
+        if self.text_coverage == "limited":
+            return " Поиск только по доступной части текста. Часть текста скрыта или сокращена."
+        if self.text_coverage == "unverified":
+            return " Полнота доступного текста не подтверждена."
+        return ""
+
+    def expose_visibility(self, requested: bool) -> None:
+        # Keep the optional evidence inside applied on the wire to legacy readers.
+        status = self.applied.pop("text_coverage", None)
+        if requested or self.applied.get("text") or status:
+            self.text_coverage = status if status in ("full", "limited") else "unverified"
+        else:
+            self.text_coverage = "not_requested"
 
 
 class HistoryPage(HistoryPageFields):
@@ -236,6 +262,8 @@ class InboxPage(RxInput):
     items: list[InboxItem] = Field(max_length=20)
     sources: list[InboxSource] = Field(min_length=1, max_length=_MAX_PEERS)
     next_cursor: str | None = Field(max_length=18000)
+    resume_cursor: str | None = Field(default=None, max_length=18000, exclude_if=lambda x: not x)
+    scanned_total: int | None = Field(default=None, ge=0, exclude_if=lambda x: x is None)
     coverage: _INBOX_COVERAGE
     from_at: AwareDatetime
     until: AwareDatetime
@@ -729,7 +757,7 @@ def _project(
                    if e["type"] == "custom_emoji"]
         if 0 < len(visible) <= 100:
             emojis = visible
-    return HistoryItem(
+    projected = HistoryItem(
         entities=emojis, bot_content=bot_content,
         message_ref=message_reference(tokens, target, row.id), message_id=row.id, chat=target.entry,
         sent_at=row.date.astimezone(UTC), edited_at=getattr(row, "edit_date", None),
@@ -745,8 +773,13 @@ def _project(
         link=link, topic=topic,
     )
 
+    projected._limited = kind != "service" and (
+        not share or (isinstance(raw, str) and raw != (content or ""))
+    )
+    return projected
 
-def _matches(item: HistoryItem, query: HistoryQuery) -> bool:
+
+def _matches_metadata(item: HistoryItem, query: HistoryQuery) -> bool:
     return (
         (query.from_at is None or item.sent_at >= query.from_at)
         and (query.until is None or item.sent_at < query.until)
@@ -754,8 +787,6 @@ def _matches(item: HistoryItem, query: HistoryQuery) -> bool:
         and (query.kind is None or item.kind == query.kind)
         and (query.author is None or item.author == query.author)
         and (query.topic is None or item.topic == query.topic)
-        and (query.text is None
-             or normalize(query.text) in normalize(item.text or item.caption or ""))
     )
 
 
@@ -867,12 +898,18 @@ class InboxScan:
 
 def _continuation(
     tokens: RxTokens, query: HistoryQuery, now: int, purpose: str, inbox: InboxScan | None,
-) -> tuple[HistoryQuery, list[HistoryTarget], list[HistoryPosition], int, int, int]:
+) -> tuple[HistoryQuery, list[HistoryTarget], list[HistoryPosition], int, int, int, int, str]:
     assert query.cursor is not None
     try:
         data = tokens.decode(query.cursor)
-        if data["purpose"] != purpose or not 0 <= now - data["at"] <= _REFERENCE_TTL:
+        if not 0 <= now - data["at"] <= _REFERENCE_TTL:
             raise ValueError("Expired")
+        extended = data["filter"].get("continue_scan", False)
+        if data["purpose"] != (purpose.removesuffix("v1") + "v2" if extended else purpose):
+            raise ValueError("Wrong scope")
+        if extended and (data["step"] not in {"page", "resume"}
+                         or (data["step"] == "resume") != (data["scanned"] == 0)):
+            raise ValueError("Invalid transition")
         targets = [HistoryTarget.load(x) for x in data["targets"]]
         positions = [HistoryPosition(*x) for x in data["positions"]]
         if not 1 <= len(targets) == len(positions) <= _MAX_PEERS:
@@ -885,7 +922,8 @@ def _continuation(
             inbox.restore(data["inbox"])
             if inbox.sources is None or len(inbox.sources) != len(targets):
                 raise ValueError("Invalid inbox source count")
-        return restored, targets, positions, data["scanned"], data["emitted"], data["at"]
+        return (restored, targets, positions, data["scanned"], data["emitted"], data["at"],
+                data.get("previous", 0), data.get("visibility", "unverified"))
     except (CommandRuntimeError, KeyError, TypeError, ValueError):
         raise CommandRuntimeError("history_cursor_invalid_or_expired") from None
 
@@ -979,8 +1017,9 @@ async def _read_history(
             state="ok", items=[exact], coverage="complete", next_cursor=None,
             scanned=1, history_rpc_count=dialog.rpc_count + 1, applied={},
         )
+    previous, visibility = 0, "full"
     if query.cursor:
-        query, targets, positions, scanned, emitted, now = _continuation(
+        query, targets, positions, scanned, emitted, now, previous, visibility = _continuation(
             tokens, query, now, purpose, inbox,
         )
     else:
@@ -1154,13 +1193,18 @@ async def _read_history(
         item = _project(selected.dialog, row, tokens)
         if (
             item is not None and (not subscription or item.kind != "service")
-            and _matches(item, query)
+            and _matches_metadata(item, query)
             and (author_id is None or _sender_id(selected.dialog, row, item.author) == author_id)
             and (
                 inbox is None or inbox.after is None
                 or (item.sent_at, selected.dialog.target.peer_id, item.message_id) > inbox.after
             )
         ):
+            if query.text is not None:
+                if item._limited:
+                    visibility = "limited"
+                if normalize(query.text) not in normalize(item.text or item.caption or ""):
+                    continue
             items.append(item)
             if inbox is not None:
                 inbox.item_refs.append(source_refs[selected.dialog.target.peer_id])
@@ -1177,8 +1221,8 @@ async def _read_history(
                 source.coverage = "complete" if position.exhausted else "partial"
     if pending:
         coverage = "scan_limit" if scanned >= _SCAN_LIMIT else "more"
-        if coverage == "more":
-            data = {
+        if coverage == "more" or query.continue_scan:
+            data: dict[str, Any] = {
                 "purpose": purpose,
                 "at": now,
                 "targets": [target.dump() for target in targets],
@@ -1191,13 +1235,28 @@ async def _read_history(
             }
             if inbox is not None:
                 data["inbox"] = inbox.dump()
+            if query.text is not None:
+                data["visibility"] = visibility
+            if query.continue_scan:
+                resume = coverage == "scan_limit"
+                data.update(purpose=purpose.removesuffix("v1") + "v2",
+                            step="resume" if resume else "page",
+                            previous=previous + (scanned if resume else 0),
+                            scanned=0 if resume else scanned)
             cursor = tokens.encode(data)
+            if len(cursor) > 18000:
+                raise CommandRuntimeError("history_cursor_capacity")
     state: Literal["ok", "empty", "partial"] = (
         "partial" if pending and len(items) < cap else "ok" if items else "empty"
     )
     page = HistoryPage(
-        state=state, items=items, next_cursor=cursor, coverage=coverage, scanned=scanned,
-        history_rpc_count=calls, applied=query.filters(),
+        state=state, items=items, coverage=coverage, scanned=scanned,
+        next_cursor=cursor if coverage == "more" else None,
+        resume_cursor=cursor if coverage == "scan_limit" else None,
+        scanned_total=previous + scanned if query.continue_scan else None,
+        history_rpc_count=calls, applied={
+            **query.filters(), **({"text_coverage": visibility} if query.text else {}),
+        },
     )
     page._channel_text_reason = channel_text_reason
     return page
@@ -1271,6 +1330,7 @@ async def read_ru_inbox(
         ],
         sources=inbox.sources,
         next_cursor=history.next_cursor, coverage=coverage,
+        resume_cursor=history.resume_cursor, scanned_total=history.scanned_total,
         from_at=history.applied["from_at"], until=history.applied["until"],
         timezone=inbox.timezone, snapshot_at=inbox.snapshot_at, after_message_ref=inbox.after_ref,
         matched=inbox.matched, scanned=history.scanned,
