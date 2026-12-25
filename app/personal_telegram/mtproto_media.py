@@ -21,7 +21,7 @@ from app.personal_telegram.ru_history import (
 )
 from app.personal_telegram.ru_text_bridge import WithTelegramText
 from app.personal_telegram.ru_text_journal import RuTextJournal
-from app.personal_telegram.ru_text_telegram import TelegramRuText, text_peer
+from app.personal_telegram.ru_text_telegram import TelegramRuText, TextDraft, text_peer
 from app.personal_telegram.rx_operations import (
     RU_TEXT_FLOOD_WAIT,
     RxTokens,
@@ -57,6 +57,7 @@ def reason(exc: BaseException) -> str:
     if isinstance(exc, RPCError):
         return type(exc).__name__[:60]
     if isinstance(exc, CommandRuntimeError) and str(exc) in {
+        "media_intro_unconfirmed", "media_sequence_changed", "ru_text_delivery_unknown",
         "media_part_rejected", "media_destination_changed", "media_readback_failed",
         "media_history_incomplete", "media_no_verified_match", "media_content_unverified",
         "media_ack_mismatch", "media_ambiguous", "media_receipt_invalid",
@@ -101,6 +102,12 @@ async def reconcile(operation: UUID, journal: RuTextJournal, refs: RxTokens,
     )
 
 
+def purpose(query: MediaPrepare) -> str:
+    # Old album approvals covered captions only. An old worker must also reject the new intent.
+    return ("mtproto-sequence-v1" if query.payload.kind == "album" and query.payload.text
+            else "mtproto-media-v1")
+
+
 async def work_failure(
     query: MediaExecute, operation: UUID, journal: RuTextJournal, code: str,
 ) -> dict[str, Any]:
@@ -108,7 +115,7 @@ async def work_failure(
     # Only the sealed operation can distinguish these cases.
     row = await journal.lookup(operation)
     if row is None or journal.tokens.decode(query.approval) != {
-        "purpose": "mtproto-media-v1", "operation": operation.hex, "digest": row.fingerprint,
+        "purpose": purpose(query), "operation": operation.hex, "digest": row.fingerprint,
     }:
         raise CommandRuntimeError("media_approval_changed")
     receipt = await journal.result(operation)
@@ -123,7 +130,8 @@ async def work_failure(
     refresh = code in {"rx_untrusted_work_file", "rx_work_file_unavailable",
                        "media_work_download_timeout"}
     receipt.update(error=code, diagnostic={"stage": "work_download", "reason": code},
-                   retryable=refresh, sent=False, expires_at=_utc(row.expires_at).isoformat())
+                   retryable=refresh, sent=bool(receipt.get("intro_message_id")),
+                   expires_at=_utc(row.expires_at).isoformat())
     if refresh:
         receipt["next"] = (
             "Reattach the identical originals via Work once with the same account, "
@@ -164,7 +172,10 @@ async def send_media(
     manifest = [file.public() for file in files]
     payload = query.payload.model_dump(mode="json", exclude_defaults=True)
     digest = sha256(canonical([target.peer_id, target.entry.kind, manifest, payload])).hexdigest()
-    ticket = {"purpose": "mtproto-media-v1", "operation": operation.hex, "digest": digest}
+    sequence = purpose(query) == "mtproto-sequence-v1"
+    if sequence and target.entry.kind == "channel":
+        raise CommandRuntimeError("media_sequence_unsupported")
+    ticket = {"purpose": purpose(query), "operation": operation.hex, "digest": digest}
     if not isinstance(query, MediaExecute):
         async def preview(tg: TelegramRuText) -> tuple[str | None, bool]:
             dialog, _ = await tg.check_destination(target)
@@ -180,9 +191,12 @@ async def send_media(
                 "peer_kind": target.entry.kind, "display_name": name, "label": target.entry.label,
                 "action": "media", "files": manifest, "payload": payload,
                 "verified_owner_pair": owner_pair,
+                **({"sequence": ["text", "album"]} if sequence else {}),
                 "telegram_message_ids": [],
             },
         })
+        if sequence != bool(journal.meta(row)["receipt"].get("sequence")):
+            raise CommandRuntimeError("request_key_payload_conflict")
         if row.fingerprint != digest:
             raise CommandRuntimeError("request_key_payload_conflict")
         receipt = await journal.result(operation)
@@ -200,7 +214,8 @@ async def send_media(
         mtproto_large.publish(journal.public(row))
     armed = False
     count = len(query.payload.items) if query.payload.kind == "album" else 1
-    random_ids = journal.random_ids(operation, count)
+    random_ids = journal.random_ids(operation, count + int(sequence))
+    intro_nonce = random_ids.pop() if sequence else None
 
     stage = "connect"
     failure: str | None = None
@@ -225,10 +240,33 @@ async def send_media(
                     floor = latest[0].id
                     if not matches_message(dialog, latest[0], floor):
                         raise CommandRuntimeError("media_history_invalid")
-                if mtproto_large.extended():
+                if mtproto_large.extended() or sequence:
                     current, _ = await tg.check_destination(target)
                     if current.display_name != receipt["display_name"]:
                         raise CommandRuntimeError("media_destination_changed")
+                    if tg.before_publish is not None:
+                        await tg.before_publish()
+                if intro_nonce is not None:
+                    draft = TextDraft(target, query.payload.text, None, None)
+                    intro = receipt.get("intro_message_id")
+                    if intro is None:
+                        stage = "text_arm"
+                        await journal.arm(operation, intro_nonce, media_floor=floor, intro=True)
+                        armed = True
+                        stage = "text"
+                        intro = await tg.send(dialog, draft, None, intro_nonce)
+                        if not intro or intro <= floor:
+                            raise CommandRuntimeError("media_intro_unconfirmed")
+                        await tg.verify(dialog, draft, None, intro)
+                        await journal.confirm_intro(operation, intro)
+                        armed = False
+                        await asyncio.sleep(1)
+                    stage = "text_recheck"
+                    current, _ = await tg.check_destination(target)
+                    if current.display_name != receipt["display_name"]:
+                        raise CommandRuntimeError("media_destination_changed")
+                    await tg.verify(current, draft, None, intro)
+                    floor = max(floor, intro)
                     if tg.before_publish is not None:
                         await tg.before_publish()
                 stage = "journal_arm"

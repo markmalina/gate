@@ -517,3 +517,108 @@ async def test_saved_copy_without_forward_header(account, case, journal, tmp_pat
             assert verified["state"] == "unknown"
         assert await run("text_execute", approval=preview["approval"]) == verified
         assert len(tg.forwards) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("account", ["RU", "BY"])
+@pytest.mark.parametrize("fault", ["ok", "before_album", "text_lost", "album_lost", "changed"])
+async def test_ordered_packet(account, fault, journal, tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    from app.personal_telegram import mtproto_media
+    from app.personal_telegram.command_scope import utc_now
+    from app.personal_telegram.rx_telegram import Upload
+    from telethon.tl import functions, types
+
+    from test_personal_ru_history import NOW, message, target, tokens
+
+    class Files(Telegram):
+        def __init__(self):
+            super().__init__()
+            self.intro_reads = 0
+            self.albums = []
+
+        async def get_messages(self, peer, *, ids=None, limit=None, **kw):
+            if ids is None:
+                return self.rows[:1]
+            if ids == 101:
+                self.intro_reads += 1
+                if self.intro_reads == 2:
+                    if fault == "before_album":
+                        raise OSError
+                    if fault == "changed":
+                        self.rows[-1].message = "edited"
+            return await super().get_messages(peer, ids=ids)
+
+        async def upload_file(self, data, *, file_name):
+            return types.InputFile(int(file_name[0]), 1, file_name, "fixture")
+
+        def media(self, num):
+            doc = types.Document(num, 2, b"x", NOW, "application/pdf", 3, 2,
+                                 [types.DocumentAttributeFilename(f"{num}.pdf")])
+            return types.MessageMediaDocument(document=doc)
+
+        async def __call__(self, request):
+            if isinstance(request, functions.messages.UploadMediaRequest):
+                return self.media(request.media.file.id)
+            if not isinstance(request, functions.messages.SendMultiMediaRequest):
+                return await super().__call__(request)
+            self.albums.append(request)
+            if fault == "album_lost":
+                raise TimeoutError
+            updates = []
+            for n, item in enumerate(request.multi_media, 1):
+                assert item.media.id.id == n
+                self.rows.append(message(200+n, types.PeerUser(BY), out=True, text=item.message,
+                                         date=utc_now(), media=self.media(n), grouped_id=7))
+                updates.append(types.UpdateMessageID(200+n, item.random_id))
+            return types.Updates(updates, [], [], NOW, 1)
+
+    async def files(query, hosts):
+        return [Upload(f"{i}.pdf", "application/pdf", sha256(b"doc").hexdigest(), b"doc")
+                for i in [1, 2]]
+
+    monkeypatch.setattr(mtproto_media, "download_work_files", files)
+    tg = Files()
+    tg.lose_receipt = fault == "text_lost"
+    session = Session(account, OWNER, "test", tokens(), lambda _: b"r" * 32, tg.run,
+                      RuReadAdmission(), ())
+    async with store_for(account, tmp_path, journal) as store:
+        async def run(name, **args):
+            return await session.run(name, INPUTS[name](**args), store)
+
+        params = dict(
+            peer_ref=target(types.PeerUser(BY), "person"), request_key="ordered",
+            payload={"kind": "album", "text": "Standalone", "items": [
+                {"kind": "document", "caption": "First"}, {"kind": "document"}]},
+            files=[{"download_url": f"https://files.oaiusercontent.com/fixture?key={i}",
+                    "file_id": f"file_fixture{i}", "file_name": f"{i}.pdf"} for i in [1, 2]],
+        )
+        draft = await run("media_prepare", **params)
+        assert draft["sequence"] == ["text", "album"]
+        params["approval"] = draft["approval"]
+        changed = dict(params, payload={**params["payload"], "text": "new"})
+        with pytest.raises(RuntimeError, match="approval_changed"):
+            await run("media_execute", **changed)
+        assert tg.sent == []
+        receipt = await run("media_execute", **params)
+        check = {"operation_id": draft["operation_id"]}
+        assert await run("media_result", **check) == receipt
+        if fault == "before_album":
+            assert receipt["retryable"] and receipt["delivery_status"] == "partial"
+            assert receipt["telegram_message_ids"] == [101]
+            assert not tg.albums
+            receipt = await run("media_execute", **params)
+        if fault in {"ok", "before_album"}:
+            assert receipt["state"] == "succeeded", receipt
+            assert receipt["telegram_message_ids"] == [101, 201, 202]
+        elif fault == "changed":
+            assert receipt["state"] == "rejected" and not receipt["retryable"]
+        else:
+            assert receipt["state"] == "unknown" and not receipt["retryable"]
+            if fault == "text_lost":
+                proof = await run("media_result", **check, reconcile=True)
+                assert proof["reconciliation"]["reason"] == "media_intro_unconfirmed"
+        assert await run("media_execute", **params) == receipt
+        assert len(tg.sent) == 1 and tg.sent[0].message == "Standalone"
+        assert len(tg.albums) == int(fault not in {"text_lost", "changed"})

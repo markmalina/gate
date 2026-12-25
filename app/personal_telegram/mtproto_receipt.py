@@ -16,7 +16,7 @@ from app.personal_telegram.ru_history import (
     message_protection_reason,
     resolve_history_target,
 )
-from app.personal_telegram.ru_text_telegram import TelegramRuText, text_peer
+from app.personal_telegram.ru_text_telegram import TelegramRuText, TextDraft, text_peer
 from app.personal_telegram.rx_operations import RxTokens, canonical
 
 LIMIT = 100
@@ -127,6 +127,11 @@ async def inspect_history(tg: TelegramRuText, target: HistoryTarget,
     dialog = await tg.resolve_readback(target)
     receipt = data["receipt"]
     payload = receipt["payload"]
+    if receipt.get("sequence"):
+        intro = receipt.get("intro_message_id")
+        if not intro or data.get("after_id", 0) < intro:
+            raise CommandRuntimeError("media_intro_unconfirmed")
+        await tg.verify(dialog, TextDraft(target, payload["text"], None, None), None, intro)
     count = len(payload["items"]) if payload["kind"] == "album" else 1
     ack = receipt.get("telegram_acknowledged_ids", [])
     floor = data.get("after_id", 0)

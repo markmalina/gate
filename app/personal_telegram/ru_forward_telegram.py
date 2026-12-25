@@ -7,13 +7,16 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.ru_group_attachment import checked_attachment_filename
 from app.personal_telegram.ru_history import (
     HistoryTarget,
     ResolvedHistory,
     matches_message,
+    message_protection_reason,
 )
 from app.personal_telegram.ru_text_telegram import TelegramRuText
 from app.personal_telegram.rx_operations import canonical
+from app.personal_telegram.rx_telegram import _file
 from app.personal_telegram.saved_messages_read import is_owned_saved_message
 
 
@@ -21,10 +24,34 @@ def _text_digest(row: Any) -> str:
     return hashlib.sha256(row.message.encode()).hexdigest()
 
 
+def _document(row: Any) -> dict[str, Any] | None:
+    """Bind the Telegram document identity, never temporary credentials or file references."""
+    from telethon.tl import types  # type: ignore[import-untyped]
+
+    media = getattr(row, "media", None)
+    if isinstance(media, (type(None), types.MessageMediaEmpty, types.MessageMediaWebPage)):
+        return None
+    attached = _file(row)
+    if not attached or attached[0] != "document" or getattr(media, "spoiler", False):
+        raise CommandRuntimeError("ru_forward_text_required")
+    _, info, doc = attached
+    names = [a.file_name for a in doc.attributes if isinstance(a, types.DocumentAttributeFilename)]
+    try:
+        if len(names) != 1 or not doc.id or doc.size <= 0 or len(names[0]) > 180:
+            raise ValueError
+        name = checked_attachment_filename(names[0])
+    except (ValueError, TypeError):
+        raise CommandRuntimeError("ru_forward_document_invalid") from None
+    return {"filename": name, "size": doc.size, "mime_type": info["mime_type"],
+            "identity": hashlib.sha256(canonical([doc.id, names[0]])).hexdigest()}
+
+
 def _snapshot(row: Any) -> str:
+    doc = _document(row)
     return hashlib.sha256(canonical([
         _text_digest(row), str(row.date), str(row.edit_date), str(row.from_id),
         str(row.fwd_from), str(row.post_author), [str(entity) for entity in row.entities or []],
+        *([doc, row.grouped_id] if doc else []),
     ])).hexdigest()
 
 
@@ -46,10 +73,10 @@ class TelegramRuForward:
         return {identifier: row for identifier, row in rows.items() if identifier not in duplicates}
 
     async def source(
-        self, target: HistoryTarget, ids: list[int],
+        self, target: HistoryTarget, ids: list[int], *, documents: bool = False,
     ) -> tuple[ResolvedHistory, list[dict[str, Any]]]:
         from telethon import utils  # type: ignore[import-untyped]
-        from telethon.tl import types  # type: ignore[import-untyped]
+        from telethon.tl import types
 
         dialog = await self.telegram.resolve_readback(target)
         if dialog.restricted:
@@ -72,15 +99,16 @@ class TelegramRuForward:
         snapshots = []
         for identifier in ids:
             row = rows[identifier]
-            if getattr(row, "noforwards", False) or getattr(row, "ttl_period", None):
+            if message_protection_reason(dialog, row):
                 raise CommandRuntimeError("ru_forward_protected")
-            if (
-                not isinstance(row, types.Message) or not row.message.strip()
-                or not isinstance(row.media, (type(None), types.MessageMediaEmpty,
-                                              types.MessageMediaWebPage))
-            ):
+            if not isinstance(row, types.Message):
                 raise CommandRuntimeError("ru_forward_text_required")
-            snapshots.append({"snapshot": _snapshot(row), "text_digest": _text_digest(row)})
+            doc = _document(row)
+            if ((doc and (not documents or target.entry.kind == "channel"))
+                    or (not doc and not row.message.strip())):
+                raise CommandRuntimeError("ru_forward_text_required")
+            snapshots.append({"snapshot": _snapshot(row), "text_digest": _text_digest(row),
+                              **({"document": doc} if doc else {})})
         return dialog, snapshots
 
     async def forward(
@@ -131,7 +159,7 @@ class TelegramRuForward:
                 if (
                     original is not None and is_owned_saved_message(original, dialog.owner_id)
                     and _snapshot(original) == item["snapshot"]
-                    and not original.noforwards and not original.ttl_period
+                    and not message_protection_reason(dialog, original)
                 ):
                     saved_sources.add(mapped_id)
         confirmed = {}
@@ -147,10 +175,9 @@ class TelegramRuForward:
                         and is_owned_saved_message(row, dialog.owner_id)
                         and (row.out or row.saved_peer_id is not None)
                         and row.edit_date is None
-                        and isinstance(row.media, (type(None), types.MessageMediaEmpty,
-                                                   types.MessageMediaWebPage))
                     )
                 )
+                and _document(row) == element.get("document")
                 and _text_digest(row) == element["text_digest"]
                 and isinstance(row.date, datetime) and row.date.utcoffset() is not None
             ):

@@ -30,6 +30,14 @@ class MediaPrepare(MediaSend):
     def media_kind(self) -> "MediaPrepare":
         if self.payload.kind in {"text", "button"}:
             raise ValueError("Use a text command or the dedicated bot route")
+        if self.payload.kind == "album":
+            if self.payload.entities or self.payload.preview:
+                raise ValueError("Use plain text for a separate message before an album")
+            if self.payload.text and (
+                not self.payload.text.strip() or self.payload.reply_to is not None
+                or len(self.payload.text.encode("utf-16-le")) > 8192
+            ):
+                raise ValueError("Choose a standalone plain message without a reply")
         return self
 
 
