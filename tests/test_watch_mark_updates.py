@@ -333,6 +333,13 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
             ({"webhook_archived": False}, {}),
             ({"transcription_state": "unknown", "transcript": None}, {}),
             ({"workspace_key": "foreign"}, {}),
+            ({"transcription_state": "rejected", "transcript": None,
+              "last_error": "telegram_voice_no_speech"}, None),
+            ({"transcription_state": "rejected", "transcript": None,
+              "transcription_stop_reason": "openai_transcription_quota_unavailable",
+              "last_error": "private-fixture"}, None),
+            ({"transcription_state": "rejected", "transcript": None,
+              "last_error": "private-fixture"}, None),
         )
         async with factory.begin() as session:
             for number, (note_changes, card_changes) in enumerate(cases, 1):
@@ -359,8 +366,21 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
 
         async with factory() as session:
             status = await operational_status(session, settings, scope_allowed=True)
-            assert status["delivery_counts"] == {"delivered": 4, "pending": 7}
-            assert status["transcription_counts"] == {"transcribed": 10, "unknown": 1}
+            assert status["delivery_counts"] == {"delivered": 4, "pending": 10}
+            assert status["transcription_counts"] == {
+                "transcribed": 10, "unknown": 1, "rejected": 3,
+            }
+            assert status["pending_reason_counts"] == {
+                "transcription_unknown": 1, "no_speech": 1, "quota_or_rate_limit": 1,
+                "other_rejection": 1, "card_version_mismatch": 1, "no_matching_card": 2,
+                "card_receipt_incomplete": 1, "card_blocked": 1, "outside_mark_queue": 1,
+            }
+            assert "private-fixture" not in json.dumps(status)
+            from app.api.mcp_status_schema import GATE_STATUS_OUTPUT_SCHEMA
+            from jsonschema import validate
+            validate(status, GATE_STATUS_OUTPUT_SCHEMA["properties"]["watch_voice_actions"])
+            denied = await operational_status(session, settings, scope_allowed=False)
+            assert denied["pending_reason_counts"] == {}
             assert status["private_content_exposed"] is False
     finally:
         await engine.dispose()

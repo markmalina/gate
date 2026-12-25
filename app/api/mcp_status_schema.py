@@ -1538,6 +1538,9 @@ GATE_STATUS_OUTPUT_SCHEMA["properties"]["watch_voice_actions"] = _object({
     "run_claim_count": {"type": "integer", "minimum": 0},
     "delivery_counts": {"type": "object", "additionalProperties": {"type": "integer"}},
     "transcription_counts": {"type": "object", "additionalProperties": {"type": "integer"}},
+    "pending_reason_counts": {
+        "type": "object", "additionalProperties": {"type": "integer", "minimum": 0},
+    },
     "recovery_counts": {"type": "object", "additionalProperties": {"type": "integer"}},
     "private_content_exposed": {"type": "boolean", "enum": [False]},
 })
