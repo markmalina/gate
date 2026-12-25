@@ -93,6 +93,14 @@ def visible_text(body: str) -> str:
     return _LINK.sub(clean, body)
 
 
+def ordinary_callback(button: Any) -> bool:
+    # Gate delivery, consent and pilot controls have their own approval routes.
+    data = getattr(button, "data", None)
+    return bool(isinstance(data, bytes) and 0 < len(data) <= 64
+                and not getattr(button, "requires_password", False)
+                and not data.startswith((b"gate:", b"beta:", b"b1:", b"b2:", b"b3:")))
+
+
 def describe(row: Any, raw: str, content: str) -> BotContent:
     markup = getattr(row, "reply_markup", None)
     keyboard = _KEYBOARDS.get(type(markup).__name__, "unknown" if markup else "none")
@@ -117,6 +125,10 @@ def describe(row: Any, raw: str, content: str) -> BotContent:
             if dest is not None and dest.withheld:
                 action = "restricted_link"
             label = str(getattr(button, "text", ""))
+            if (kind == "callback" and not ordinary_callback(button)) or (
+                kind in {"callback", "text"} and (not label.strip() or visible_text(label) != label)
+            ):
+                action = "stop"
             if len(label) > 256 or kind == "unsupported":
                 result.incomplete = True
                 action = "stop"

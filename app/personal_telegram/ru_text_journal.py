@@ -340,7 +340,7 @@ class RuTextJournal(RxOperations):
         forward_confirmed: dict[int, datetime] | None = None, message_ref: str | None = None,
         link_status: str | None = None,
         diagnostic: dict[str, Any] | None = None, safe_retry: bool = False,
-        media_ids: list[int] | None = None,
+        media_ids: list[int] | None = None, button_outcome: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         async with self.store.sessions.begin() as db:
             row = await db.scalar(
@@ -361,6 +361,8 @@ class RuTextJournal(RxOperations):
                     metadata.pop("safe_retry", None)
                     if media_ids:
                         receipt["telegram_acknowledged_ids"] = media_ids
+            if button_outcome is not None and receipt.get("action") == "bot_button":
+                receipt["button_outcome"] = button_outcome
             if link_status is not None:
                 receipt["link_check_status"] = link_status
                 # state is the existing Telegram receipt, never the web outcome.

@@ -149,6 +149,8 @@ async def send_media(
     if isinstance(query, MediaResult):
         operation = UUID(hex=query.operation_id.removeprefix("ru_text_"))
         receipt = await journal.result(operation, inspect_peer=query.reconcile)
+        if receipt.get("action") == "bot_button":
+            return receipt
         if query.reconcile and receipt["state"] in {"unknown", "succeeded"}:
             return await mtproto_large.verify(
                 (journal.store.scope.binding_id, journal.namespace, operation), receipt,
@@ -156,6 +158,9 @@ async def send_media(
             )
         return receipt
 
+    if query.payload.kind == "button":
+        from app.personal_telegram.mtproto_button import button
+        return await button(query, journal, refs, connect, rx_id)
     target = target_from_peer_ref(query.peer_ref, refs)
     operation = uuid5(journal.store.scope.binding_id,
                       f"media:{journal.namespace}:{query.request_key}")

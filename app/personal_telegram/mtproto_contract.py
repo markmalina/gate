@@ -28,7 +28,13 @@ class MediaPrepare(MediaSend):
 
     @model_validator(mode="after")
     def media_kind(self) -> "MediaPrepare":
-        if self.payload.kind in {"text", "button"}:
+        if self.payload.kind == "button":
+            allowed = {"kind", "text", "button_message_id", "button_row", "button_column"}
+            if (not {"button_row", "button_column"} <= self.payload.model_fields_set
+                    or not self.payload.text.strip() or len(self.payload.text) > 256
+                    or self.payload.model_dump(exclude_defaults=True).keys() - allowed):
+                raise ValueError("Choose one exact label and position")
+        if self.payload.kind == "text":
             raise ValueError("Use a text command or the dedicated bot route")
         if self.payload.kind == "album":
             if self.payload.entities or self.payload.preview:
