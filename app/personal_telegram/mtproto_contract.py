@@ -1,6 +1,6 @@
 """One owner tool catalogue. No default account and no account-specific operations."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -16,6 +16,18 @@ from app.personal_telegram.saved_messages_history import SavedGet, SavedList
 PATH = "/gate-m/personal/mtproto"
 PREFIX = "gate_mtproto_"
 Account = Literal["RU", "BY"]
+
+
+def search_arguments(name: str, arguments: Any, version: str | None) -> Any:
+    """Enable resumable windows only for a compatible common bridge."""
+    if (
+        version == "2" and name in {"dialogs", "messages", "inbox"}
+        and isinstance(arguments, dict) and "continue_scan" not in arguments
+        and not any(arguments.get(k) for k in ("cursor", "message_link", "message_ref"))
+        and not (name == "dialogs" and arguments.get("peer_ref"))
+    ):
+        return {**arguments, "continue_scan": True}
+    return arguments
 
 
 class Saved(RxInput):

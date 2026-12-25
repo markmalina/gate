@@ -335,7 +335,9 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "Find or list personal Telegram RU dialogs by name, kind and folder. "
                 "Supports Saved Messages, people, bots, groups, supergroups and channels. "
                 "If several candidates match, ask which one. Select an exact candidate "
-                "with its peer_ref. For 'more' or 'ещё', pass only the last next_cursor. "
+                "with its peer_ref. For 'more' or 'ещё', pass the last next_cursor. "
+                "Set continue_scan=true on first page for resume_cursor at the scan limit. "
+                "Pass resume_cursor as cursor for the next window. "
                 "For a direct owner request to view their dialog names, set owner_view=true "
                 "on the initial list, search or exact selection. It returns names, available "
                 "usernames and the latest Telegram activity metadata for people, bots and "
@@ -368,6 +370,9 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "Pass one peer_ref, two or three explicitly selected peer_refs, one "
                 "message_ref, one Telegram group message_link with owner_view=true, "
                 "or the last next_cursor. Use cursor alone for more. "
+                "Set continue_scan=true on first page for resume_cursor at the scan limit. "
+                "Pass resume_cursor as cursor for the next window. "
+                "With limited or unverified text_coverage, absence is inconclusive. "
                 "Dates require a UTC offset. The start is inclusive and the end exclusive. "
                 "Filter a single dialog by an author_ref from a previous result if needed. "
                 "For a direct owner request to read messages in a selected person, bot or "
@@ -455,7 +460,9 @@ def product_tools(settings: Settings) -> list[dict[str, Any]]:
                 "Default period is from local midnight to the request time, Europe/Moscow "
                 "unless the owner names another IANA timezone. For a specific period, pass "
                 "offset-aware from and until timestamps. Output is newest first. "
-                "For 'покажи ещё', use only next_cursor from the last inbox page. "
+                "For 'покажи ещё', use next_cursor from the last inbox page. "
+                "Set continue_scan=true on first page for resume_cursor at the scan limit. "
+                "Pass resume_cursor as cursor for the next window. "
                 "For 'что пришло после этого', pass the same selected dialogs with "
                 "after_message_ref of the chosen incoming item to open a fresh snapshot. "
                 "Report an empty inbox only when coverage is complete and state is empty. "
@@ -1256,6 +1263,7 @@ def _ru_history_result(
     request_id: Any, query: HistoryQuery, page: McpHistoryPage, stop: str | None,
 ) -> dict[str, Any]:
     note = _ru_history_note(query, page)
+    page.expose_visibility(query.text is not None)
     if query.is_exact():
         summary = "Точное сообщение найдено." if page.items else "Сообщение не получено."
         if query.owner_view and page.items and page.items[0].link:
@@ -1299,6 +1307,12 @@ def _ru_history_result(
             else f"Сообщений на странице истории RU — {size}."
         )
         summary = f"{prefix} {details[page.coverage]}"
+    if page.visibility_note():
+        if page.coverage == "complete":
+            summary = f"Совпадений на последней странице — {size}."
+        note += page.visibility_note()
+    if page.resume_cursor:
+        note += " Передайте resume_cursor в cursor для продолжения."
     return tool_result(
         page.model_dump(mode="json"), f"{_RU_SOURCE} {summary}{note}", request_id,
     )
@@ -1446,6 +1460,14 @@ async def dialog_product_call(
                 "Цель RU выбрана." if page.state == "selected"
                 else f"Каталог RU: {len(page.items)}. Охват: {page.coverage}."
             )
+            if page.scanned_total is not None:
+                text += f" Просмотрено — {page.scanned_total}."
+                if not page.items and page.coverage != "complete":
+                    text += " В просмотренной части совпадений пока нет."
+                if page.resume_cursor:
+                    text += " Передайте resume_cursor в cursor для продолжения."
+                elif page.next_cursor:
+                    text += " Продолжите поиск с next_cursor."
             return tool_result(page.model_dump(mode="json"), f"{_RU_SOURCE} {text}", request_id)
     if is_directory:
         if payload.get("error") == "group_directory_rate_limited":
@@ -1512,6 +1534,8 @@ async def dialog_product_call(
                     ),
                     "no_access": "Нет доступа к выбранным диалогам RU.",
                 }
+                if inbox.resume_cursor:
+                    summary[inbox.state] += " Передайте resume_cursor в cursor для продолжения."
                 return tool_result(inbox.model_dump(mode="json"), summary[inbox.state], request_id)
             if is_channel:
                 try:

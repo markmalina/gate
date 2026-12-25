@@ -310,3 +310,48 @@ async def test_product_discovery_and_owner_only_bridge(monkeypatch):
     result = await product.dialog_product_call(settings, 4, DIALOGS_TOOL, {}, "Bearer fixture")
     assert result["result"]["structuredContent"]["error"] == "ru_scope_denied"
     assert len(calls) == 3
+
+
+def catalog_segment(offset, size, total, match, *, final=False):
+    users = [
+        types.User(20000 + i, bot=True, first_name="needle" if i == match else "other",
+                   access_hash=10000 + i)
+        for i in range(offset, offset + size)
+    ]
+    rows = [row(types.PeerUser(user.id), 9000 - i) for i, user in enumerate(users, offset)]
+    args = (rows, list(map(msg, rows)), [], users)
+    return types.messages.Dialogs(*args) if final else types.messages.DialogsSlice(total, *args)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("archive", [True, False])
+async def test_resume_across_dialog_window(archive):
+    total = 400 if archive else 405
+    telegram = Telegram(*(
+        catalog_segment(i, 50, total, -1, final=archive and i == 350)
+        for i in range(0, 400, 50)
+    ), catalog_segment(400, 1 if archive else 5, total, 400 if archive else 404, final=True))
+    page = await read(telegram, continue_scan=True, query="needle",
+                      folder="all" if archive else "main", owner_view=True)
+    for _ in range(7):
+        assert not page.items and page.next_cursor
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.scanned_total == 400 and page.coverage == "scan_limit"
+    assert page.resume_cursor and not page.next_cursor
+    with pytest.raises(CommandRuntimeError, match="dialog_cursor_invalid"):
+        await read(telegram, cursor=page.resume_cursor, owner_view=False)
+    result = await read(telegram, cursor=page.resume_cursor)
+    assert len(result.items) == 1 and result.coverage == "complete"
+    assert result.scanned_total == (401 if archive else 405)
+    assert telegram.requests[-1].folder_id == int(archive)
+    assert telegram.requests[-1].offset_id == (0 if archive else 8601)
+
+
+@pytest.mark.anyio
+async def test_short_dialog_slice_repeated_anchor_is_not_complete():
+    segment = catalog_segment(0, 3, 5, -1)
+    telegram = Telegram(segment, segment)
+    page = await read(telegram, continue_scan=True, folder="main")
+    assert page.next_cursor and page.coverage == "more"
+    page = await read(telegram, cursor=page.next_cursor)
+    assert page.coverage == "telegram_changed" and not page.items

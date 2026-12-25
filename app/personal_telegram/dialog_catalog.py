@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import struct
 import unicodedata
+import zlib
 from datetime import UTC, datetime
 from re import fullmatch
 from typing import Any, Literal
@@ -29,6 +32,7 @@ Coverage = Literal["complete", "more", "scan_limit", "telegram_changed"]
 
 
 class DialogQuery(RxInput):
+    continue_scan: bool = Field(default=False, strict=True)
     query: str | None = Field(default=None, min_length=1, max_length=128)
     kind: DialogKind | None = None
     folder: Literal["all", "main", "archive"] = "all"
@@ -41,6 +45,8 @@ class DialogQuery(RxInput):
     def validate_selection(self) -> DialogQuery:
         if self.query is not None and not normalize(self.query).strip():
             raise ValueError("A search query must contain a name")
+        if self.continue_scan and (self.cursor or self.peer_ref):
+            raise ValueError("Choose continuation mode on the first scan only")
         if self.cursor is not None and self.peer_ref is not None:
             raise ValueError("Choose either a page or one target")
         if self.peer_ref is not None and (
@@ -92,6 +98,8 @@ class DialogPage(RxInput):
     items: list[OwnerDialogCard | DialogCard] = Field(max_length=20)
     next_cursor: str | None = Field(max_length=32000)
     scanned: int = Field(ge=0, le=SCAN_LIMIT)
+    resume_cursor: str | None = Field(default=None, max_length=32000, exclude_if=lambda x: not x)
+    scanned_total: int | None = Field(default=None, ge=0, exclude_if=lambda x: x is None)
     catalog_rpc_count: int = Field(ge=0, le=2)
 
 
@@ -236,17 +244,42 @@ def _offset_from_page(
     return None
 
 
+def _seal(state: dict[str, Any], tokens: RxTokens, resume: bool) -> str:
+    if state["purpose"] == "ru-dialog-page-v2":
+        # Exact signed peer IDs, including type. No probabilistic deduplication.
+        raw = b"".join(struct.pack(">q", peer) for peer in state["seen"])
+        compact = base64.b64encode(zlib.compress(raw)).decode()
+        state = {**state, "seen": compact, "step": "resume" if resume else "page"}
+        if resume:
+            state["previous"] += state["scanned"]
+            state["scanned"] = 0
+    token = tokens.encode(state)
+    if len(token) > 32000:
+        raise CommandRuntimeError("dialog_cursor_capacity")
+    return token
+
+
 def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, Any]:
     filters = query.filters()
     if query.cursor is None:
         folder = "archive" if query.folder == "archive" else "main"
         return {
-            "purpose": "ru-dialog-page-v1", "as_of": now, "filter": filters,
+            "purpose": "ru-dialog-page-v2" if query.continue_scan else "ru-dialog-page-v1",
+            "previous": 0, "folder_count": 0, "as_of": now, "filter": filters,
             "folder": folder, "offset": None, "seen": [], "pending": [],
             "coverage": "more", "exhausted": False, "scanned": 0,
         }
     try:
         state = tokens.decode(query.cursor)
+        if state.get("purpose") == "ru-dialog-page-v2":
+            if (query.model_fields_set - {"cursor", "page_size"}
+                    or not 0 <= now - state["as_of"] <= SNAPSHOT_SECONDS
+                    or state.get("step") not in {"page", "resume"}
+                    or (state["step"] == "resume") != (state["scanned"] == 0)):
+                raise ValueError("Invalid continuation")
+            raw = zlib.decompress(base64.b64decode(state["seen"], validate=True))
+            state["seen"] = [peer for peer, in struct.iter_unpack(">q", raw)]
+            return state
         filters_in_request = query.model_fields_set & (filters.keys() | {"owner_view"})
         if (
             state.get("purpose") == "ru-dialog-page-v1"
@@ -256,7 +289,7 @@ def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, A
             )
         ):
             return state
-    except (CommandRuntimeError, KeyError, TypeError):
+    except (CommandRuntimeError, KeyError, TypeError, ValueError, zlib.error, struct.error):
         pass
     raise CommandRuntimeError("dialog_cursor_invalid_or_expired")
 
@@ -344,7 +377,10 @@ async def _scan(
 
     offset = state["offset"]
     offset_id, offset_time, offset_peer = offset or (0, None, None)
+    extended = state["purpose"] == "ru-dialog-page-v2"
     limit = min(SCAN_SIZE, SCAN_LIMIT - state["scanned"])
+    if extended and len(state["seen"]) >= SCAN_LIMIT:
+        limit = min(limit, 20 if len(state["seen"]) < 1500 else 5)
     response = await client(functions.messages.GetDialogsRequest(
         offset_date=datetime.fromtimestamp(offset_time, UTC) if offset_time is not None else None,
         offset_id=offset_id, offset_peer=_get_offset_peer(offset_peer), limit=limit,
@@ -372,6 +408,8 @@ async def _scan(
         seen.add(peer_id)
         entity = entities.get(peer_id)
         if entity is None:
+            if extended:
+                state["coverage"] = "telegram_changed"
             continue
         kind = _classify(entity, owner_id)
         if kind is None or (filters["kind"] is not None and kind != filters["kind"]):
@@ -396,6 +434,25 @@ async def _scan(
         state["pending"].append(pending)
     state["seen"] = sorted(seen)
     state["scanned"] += min(len(response.dialogs), limit)
+    if extended:
+        if len(response.dialogs) > limit:
+            state["coverage"], state["exhausted"] = "telegram_changed", True
+            return
+        state["folder_count"] += min(len(response.dialogs), limit)
+        more = isinstance(response, types.messages.DialogsSlice) and (
+            len(response.dialogs) >= limit or response.count > state["folder_count"]
+        )
+        if more:
+            next_offset = _offset_from_page(rows, response.messages, entities)
+            if next_offset is None or next_offset == offset or not rows:
+                state["coverage"], state["exhausted"] = "telegram_changed", True
+            else:
+                state["offset"] = next_offset
+        elif state["folder"] == "main" and filters["folder"] == "all":
+            state.update(folder="archive", offset=None, folder_count=0)
+        else:
+            state["exhausted"] = True
+        return
     if isinstance(response, types.messages.DialogsSlice) and len(response.dialogs) >= limit:
         next_offset = _offset_from_page(rows, response.messages, entities)
         if state["scanned"] >= SCAN_LIMIT:
@@ -465,7 +522,12 @@ async def read_dialog_catalog(
     pending = state["pending"][:query.page_size]
     state["pending"] = state["pending"][query.page_size:]
     has_next = bool(state["pending"]) or not state["exhausted"]
+    extended = state["purpose"] == "ru-dialog-page-v2"
+    resume = (extended and has_next and not state["pending"]
+              and state["scanned"] == SCAN_LIMIT)
     coverage = state["coverage"]
+    if resume and coverage == "more":
+        coverage = "scan_limit"
     if not has_next and coverage == "more":
         coverage = "complete"
     items = []
@@ -486,6 +548,8 @@ async def read_dialog_catalog(
     return DialogPage(
         state="ok", as_of=datetime.fromtimestamp(state["as_of"], UTC), coverage=coverage,
         items=items,
-        next_cursor=tokens.encode(state) if has_next else None,
+        next_cursor=_seal(state, tokens, False) if has_next and not resume else None,
+        resume_cursor=_seal(state, tokens, True) if resume else None,
+        scanned_total=state["previous"] + state["scanned"] if extended else None,
         scanned=state["scanned"], catalog_rpc_count=calls,
     )
