@@ -329,3 +329,153 @@ async def test_new_same_id_event_invalidates_prepared_continuation(monkeypatch):
             assert latest["context_revision"] != current["context_revision"]
             assert sequence_status(latest, first)["continued_by"] is None
             assert telegram.plain_calls == []
+
+
+def stop_request(seed, sequence):
+    from uuid import uuid4
+
+    return {
+        "request_id": str(uuid4()), "reply_task_id": str(seed.task_id),
+        "sequence_id": sequence["sequence_id"], "expected_account": "RU",
+        "expected_recipient_chat_id": seed.recipient_chat_id, "intent": "stop",
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("source", ["scheduled", "work"])
+@pytest.mark.parametrize("dest", ["scheduled", "work"])
+async def test_minute_follows_approved_tail_across_modes(
+    source, dest, monkeypatch, sequence_clock,  # noqa: F811
+):
+    now = sequence_clock
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        telegram = Recorder()
+        async with mcp(sessions, seed, telegram, monkeypatch) as call:
+            review = await context(call, seed)
+            drafts = await prepare(call, seed, review, "A", "B")
+            initial = await approve(call, seed, review, drafts, source)
+            first = datetime.fromisoformat(initial["items"][0]["scheduled_at"])
+            now[0] = first + timedelta(seconds=2, microseconds=125000)
+            if source == "work":
+                assert (await send(call, drafts[0], initial))["sent"]
+            else:
+                assert await tick(sessions, telegram, now) == 1
+            finished = now[0]
+            await receive(sessions, seed, update_id=1011)
+            latest = await context(call, seed)
+            tail = await prepare(call, seed, latest, "B")
+            second = await approve(call, seed, latest, tail, dest, previous=initial)
+            due = datetime.fromisoformat(second["items"][0]["scheduled_at"])
+            assert due == finished + timedelta(seconds=60)
+            replaced = await call("gate_stop_reply_sequence", stop_request(seed, initial))
+            assert replaced["state"] == "replaced"
+            assert replaced["continued_by"] == second["sequence_id"]
+            for elapsed in (0, 5, 59.999):
+                now[0] = finished + timedelta(seconds=elapsed)
+                if dest == "work":
+                    refused = await send(call, tail[0], second)
+                    assert refused["error"] == "sequence_not_due" and refused["sent"] is False
+                assert await tick(sessions, telegram, now) == 0
+                assert len(telegram.plain_calls) == 1
+            now[0] = due
+            if dest == "work":
+                assert (await send(call, tail[0], second))["sent"]
+            else:
+                assert await tick(sessions, telegram, now) == 1
+            now[0] += timedelta(seconds=1)
+            assert await tick(sessions, telegram, now) == 0
+            assert [x["text"] for x in telegram.plain_calls] == ["A", "B"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["scheduled", "work"])
+async def test_exact_owner_stop_is_sticky_and_idempotent(
+    mode, monkeypatch, sequence_clock,  # noqa: F811
+):
+    now = sequence_clock
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        telegram = Recorder()
+        async with mcp(sessions, seed, telegram, monkeypatch) as call:
+            review = await context(call, seed)
+            drafts = await prepare(call, seed, review, "A", "B", "C")
+            original = await approve(call, seed, review, drafts, mode)
+            now[0] = datetime.fromisoformat(original["items"][0]["scheduled_at"])
+            if mode == "work":
+                assert (await send(call, drafts[0], original))["sent"]
+            else:
+                assert await tick(sessions, telegram, now) == 1
+            args = stop_request(seed, original)
+            for change in ({"expected_account": "BY"}, {"expected_recipient_chat_id": "23456"}):
+                result = await call("gate_stop_reply_sequence", {**args, **change})
+                assert result == {"error": "sequence_unavailable"}
+            for replay in (False, True):
+                result = await call("gate_stop_reply_sequence", args)
+                assert result["sent_count"] == 1 and result["stopped_count"] == 2
+                assert result["idempotent_replay"] is replay
+            now[0] += timedelta(minutes=5)
+            assert await tick(sessions, telegram, now) == 0
+            assert await tick(sessions, telegram, now) == 0
+            if mode == "work":
+                assert (await send(call, drafts[1], original))["error"] == "context_changed"
+            status = sequence_status(await context(call, seed), original)
+            assert status["stop_reason"] == "owner_cancelled" and not status["auto_resume"]
+            assert status["stopped_count"] == 2 and status["pending_count"] == 0
+            assert [x["text"] for x in telegram.plain_calls] == ["A"]
+
+
+@pytest.mark.anyio
+async def test_empty_middle_tail_keeps_first_receipt(
+    monkeypatch, sequence_clock,  # noqa: F811
+):
+    now = sequence_clock
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        telegram = Recorder()
+        async with mcp(sessions, seed, telegram, monkeypatch) as call:
+            review = await context(call, seed)
+            drafts = await prepare(call, seed, review, "A", "B")
+            original = await approve(call, seed, review, drafts, "work")
+            now[0] = datetime.fromisoformat(original["items"][0]["scheduled_at"])
+            assert (await send(call, drafts[0], original))["sent"]
+            due = now[0] + timedelta(minutes=1)
+            previous = original
+            for update in (1011, 1012):
+                await receive(sessions, seed, update_id=update)
+                latest = await context(call, seed)
+                tail = await prepare(call, seed, latest, "B")
+                previous = await approve(call, seed, latest, tail, "work", previous=previous)
+                assert datetime.fromisoformat(previous["items"][0]["scheduled_at"]) == due
+            assert (await send(call, tail[0], previous))["error"] == "sequence_not_due"
+            args = stop_request(seed, original)
+            assert (await call("gate_stop_reply_sequence", args))["state"] == "replaced"
+            conflict = await call("gate_stop_reply_sequence", {
+                **args, "sequence_id": previous["sequence_id"],
+            })
+            assert conflict["error"] == "sequence_unavailable"
+            now[0] = due
+            assert (await send(call, tail[0], previous))["sent"]
+            assert [x["text"] for x in telegram.plain_calls] == ["A", "B"]
+
+
+@pytest.mark.anyio
+async def test_owner_stop_before_final_admission(monkeypatch):
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        telegram = Recorder()
+        async with mcp(sessions, seed, telegram, monkeypatch) as call:
+            review = await context(call, seed)
+            drafts = await prepare(call, seed, review, "A", "B")
+            initial = await approve(call, seed, review, drafts, "work")
+            admit = SqlTelegramReplySender._admit_dispatch
+
+            async def stop_first(self, **kwargs):
+                status = await call("gate_stop_reply_sequence", stop_request(seed, initial))
+                assert status["in_flight_count"] == 1 and status["stopped_count"] == 1
+                return await admit(self, **kwargs)
+
+            monkeypatch.setattr(SqlTelegramReplySender, "_admit_dispatch", stop_first)
+            result = await send(call, drafts[0], initial)
+            assert result["error"] == "context_changed" and result["sent"] is False
+            assert telegram.plain_calls == []

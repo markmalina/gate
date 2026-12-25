@@ -57,6 +57,7 @@ async def test_oauth_protected_resource_metadata() -> None:
         "gate_send_approved_reply",
         "gate_send_approved_document",
         "gate_queue_approved_reply_sequence",
+        "gate_stop_reply_sequence",
         "gate_alpha_send_review",
     ]
     assert payload["mcp"]["send_requires_explicit_confirmation"] is True
@@ -143,6 +144,7 @@ async def test_mcp_metadata_debug_endpoint(monkeypatch: pytest.MonkeyPatch) -> N
         "gate_send_approved_reply",
         "gate_send_approved_document",
         "gate_queue_approved_reply_sequence",
+        "gate_stop_reply_sequence",
         "gate_alpha_send_review",
     ]
     assert payload["tools"]["send_requires_explicit_confirmation"] is True

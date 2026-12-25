@@ -154,6 +154,115 @@ async def confirmed_echo_sequence(
     return str(metadata.get("root_sequence_id", metadata["id"]))
 
 
+async def continuation_deadline(
+    session: AsyncSession, draft: ReplyDraft, *, parent: str, child: str, root: str,
+    binding: dict[str, Any], new_child: bool = False,
+) -> datetime | None:
+    """Follow exact stopped tails to the root, retaining the last proven send."""
+    invalid = ReplySendError(code="context_changed", message="Invalid continuation journal")
+    rows = (await session.execute(
+        select(ReplyDraft, SendAttempt)
+        .outerjoin(SendAttempt, SendAttempt.reply_draft_id == ReplyDraft.id)
+        .where(
+            ReplyDraft.account_id == draft.account_id,
+            ReplyDraft.project_id == draft.project_id,
+            ReplyDraft.conversation_id == draft.conversation_id,
+            ReplyDraft.reply_task_id == draft.reply_task_id,
+            ReplyDraft.prompt_context[KEY]["id"].as_string().is_not(None),
+        )
+    )).all()
+    history: dict[str, list[tuple[ReplyDraft, SendAttempt | None]]] = {}
+    children: dict[str, set[str]] = {}
+    for item, attempt in rows:
+        meta = item.prompt_context[KEY]
+        history.setdefault(meta["id"], []).append((item, attempt))
+        if meta.get("continues_sequence_id"):
+            children.setdefault(meta["continues_sequence_id"], set()).add(meta["id"])
+    visited = {child}
+    last: datetime | None = None
+    sent: dict[str, str] = {}
+    while True:
+        if parent in visited or parent not in history:
+            raise invalid
+        visited.add(parent)
+        expected = set() if new_child else {child}
+        if children.get(parent, set()) != expected:
+            raise invalid
+        new_child = False
+        group = history[parent]
+        previous = group[0][0].prompt_context[KEY].get("continues_sequence_id")
+        positions: set[int] = set()
+        delivered: set[int] = set()
+        for item, attempt in group:
+            data = item.prompt_context[KEY]
+            pos = data.get("position")
+            if (
+                type(pos) is not int or data.get("size") != len(group)
+                or data.get("interval_seconds") != 60
+                or data.get("root_sequence_id", parent) != root
+                or data.get("continues_sequence_id") != previous
+                or any(data.get(k) != binding.get(k) for k in (
+                    "workspace_id", "principal_subject", "expected_account",
+                    "expected_recipient_chat_id",
+                ))
+            ):
+                raise invalid
+            positions.add(pos)
+            if attempt is not None and (
+                attempt.account_id != draft.account_id or attempt.project_id != draft.project_id
+                or attempt.conversation_id != draft.conversation_id
+                or attempt.reply_task_id != draft.reply_task_id
+                or attempt.target_chat_id != binding["expected_recipient_chat_id"]
+                or attempt.principal_subject != binding["principal_subject"]
+            ):
+                raise invalid
+            if attempt is not None and attempt.status == "sent":
+                if (not attempt.provider_message_id or not attempt.finished_at
+                        or not attempt.business_connection_id or data.get("continued_by")):
+                    raise invalid
+                delivered.add(pos)
+                sent[str(attempt.id)] = str(item.id)
+                last = max(last or attempt.finished_at, attempt.finished_at)
+            elif (
+                data.get("continued_by") != child
+                or data.get("stop_reason") not in DIALOG_STOP_REASONS
+                or (attempt is not None and not (
+                    attempt.status == "failed" and attempt.error_code == "context_changed"
+                ))
+            ):
+                raise invalid
+        if (positions != set(range(len(group))) or delivered != set(range(len(delivered)))
+                or len(delivered) == len(group)):
+            raise invalid
+        if not previous:
+            if parent != root:
+                raise invalid
+            break
+        child, parent = parent, previous
+    if not last:
+        return None
+    proofs = (await session.scalars(select(AuditLog.metadata_).where(
+        AuditLog.action == "reply_send_reserved_from_mcp",
+        AuditLog.account_id == draft.account_id, AuditLog.project_id == draft.project_id,
+        AuditLog.metadata_["attempt_id"].as_string().in_(list(sent)),
+    ))).all()
+    if len(proofs) != len(sent) or {p["attempt_id"]: p.get("draft_id") for p in proofs} != sent:
+        raise invalid
+    return last + timedelta(seconds=60)
+
+
+async def require_continuation_due(session: AsyncSession, draft: ReplyDraft) -> None:
+    meta = draft.prompt_context[KEY]
+    parent = meta.get("continues_sequence_id")
+    if parent:
+        deadline = await continuation_deadline(
+            session, draft, parent=parent, child=meta["id"], root=meta.get("root_sequence_id"),
+            binding=meta,
+        )
+        if deadline and datetime.now(UTC) < deadline:
+            raise ReplySendError(code="sequence_not_due", message="Wait after confirmed send")
+
+
 async def sequence_progress(
     session: AsyncSession, *, draft: ReplyDraft, current_attempt_id: UUID | None = None,
 ) -> tuple[set[UUID], set[str]]:
@@ -309,6 +418,10 @@ async def scoped_sequence_status(
                          or attempt.error_code or "ambiguous_attempt")
         item = {
             "draft_id": str(draft.id), "position": metadata["position"],
+            "ordinal": metadata["position"] + 1,
+            "stop_reason": metadata.get("stop_reason"),
+            "dispatch_mode": metadata.get("dispatch_mode", "scheduled"),
+            "scheduled_at": metadata.get("scheduled_at"),
             "state": attempt.status if attempt else metadata["state"],
             "attempt_id": str(attempt.id) if attempt else None,
             "provider_message_id": attempt.provider_message_id if attempt else None,
@@ -335,4 +448,25 @@ async def scoped_sequence_status(
             group["state"] = "sent"
         elif group["state"] == "stopped" and group["stop_reason"] in DIALOG_STOP_REASONS:
             group["stop_message"] = CONTEXT_CHANGED_REPLY_TEXT
+        states = [item["state"] for item in group["items"]]
+        group.update(
+            pending_count=states.count("scheduled"),
+            in_flight_count=states.count("sending") + states.count("reserved"),
+            unknown_count=states.count("unknown"), failed_count=states.count("failed"),
+            stopped_count=states.count("stopped") + states.count("cancelled"),
+        )
+    for identifier, group in groups.items():
+        seen = {identifier}
+        current = group
+        while current["continued_by"]:
+            child = current["continued_by"]
+            if child in seen or child not in groups or (
+                groups[child]["continues_sequence_id"] != current["sequence_id"]
+            ):
+                group["current_sequence_id"] = None
+                break
+            seen.add(child)
+            current = groups[child]
+        else:
+            group["current_sequence_id"] = current["sequence_id"]
     return list(groups.values())

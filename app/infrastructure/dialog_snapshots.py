@@ -287,6 +287,10 @@ async def require_saved_dialog_snapshot(
         lock=lock,
         own_messages=own_messages, own_receipts=own_receipts,
     )
+    if isinstance(sequence, dict):
+        from app.infrastructure.reply_sequence_state import require_continuation_due
+
+        await require_continuation_due(session, draft)
 
 
 async def recent_dialog_events(
