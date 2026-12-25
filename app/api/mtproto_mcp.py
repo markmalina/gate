@@ -61,6 +61,8 @@ DETAILS = {
     "media_prepare": "Prepare an original Work file to a person, group, bot or Saved Messages "
                      "as kind=document, or 2–10 as kind=album with document items and captions. "
                      "Album text is a separate plain message before the album. Preview both. "
+                     "For a selected bot use kind=button with button_message_id, button_row, "
+                     "button_column (zero-based), text=exact label, no files. Review effect. "
                      "100 MiB total. Also supports photo, audio, voice, video, sticker and poll. "
                      "Keep operation_id. Use identical payload and files on media_execute.",
 }
@@ -98,9 +100,11 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
             hint = ("Use reconcile=true for unknown delivery or to recheck a confirmed "
                     "document against Telegram and SHA-256. While running or reconciliation "
                     "status checking, wait retry_after seconds and poll again with reconcile=true "
-                    "until verified or terminal error. Never resends.")
+                    "until verified or terminal error. Button results report the original "
+                    "observation. Check fresh replies separately. Never resends.")
         elif op == "media_execute":
-            hint = ("Send only the approved text, files and captions. Verify all IDs and use "
+            hint = ("A bot button requires specific approval. Never repeat a callback. "
+                    "Send only the approved text, files and captions. Verify all IDs and use "
                     "media_result with reconcile=true to check originals. Large uploads return "
                     "running. Poll the same operation until verified. Retry once only "
                     "if not_sent and retryable=true, same approval, files and request_key. "
