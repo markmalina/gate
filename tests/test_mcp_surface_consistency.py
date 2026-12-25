@@ -112,6 +112,10 @@ TOOL_CONTRACTS = (
         "_gate_queue_approved_reply_sequence_tool",
     ),
     ToolContract(
+        "gate_stop_reply_sequence", "gate:messages:send", "send_tools",
+        "_gate_stop_reply_sequence_tool",
+    ),
+    ToolContract(
         "gate_alpha_list_installations",
         "gate:status:read",
         "read_only_tools",
@@ -204,7 +208,7 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
     expected_names = [contract.name for contract in TOOL_CONTRACTS]
     expected_scopes = {contract.name: contract.scope for contract in TOOL_CONTRACTS}
 
-    assert len(TOOL_CONTRACTS) == 21
+    assert len(TOOL_CONTRACTS) == 22
     assert [tool["name"] for tool in advertised_tools] == expected_names
     assert mcp_routes.MCP_TOOL_NAMES == expected_names
     expected_legacy_core = [
@@ -212,6 +216,7 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
         for name in expected_names
         if name
         not in {
+            "gate_stop_reply_sequence",
             "gate_get_owner_reply_readiness",
             "gate_prepare_reply_media",
             "gate_preview_reply_media",

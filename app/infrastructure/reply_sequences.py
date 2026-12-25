@@ -24,7 +24,7 @@ from app.application.reply_sequences import (
 from app.application.telegram_formatting import FORMAT_KEY, FormattingError, stored_preview
 from app.application.telegram_rich_media import is_media_draft
 from app.infrastructure.dialog_snapshots import lock_dialog_ingress, require_saved_dialog_snapshot
-from app.infrastructure.reply_sequence_state import DIALOG_STOP_REASONS
+from app.infrastructure.reply_sequence_state import DIALOG_STOP_REASONS, continuation_deadline
 from app.models.domain import (
     Account,
     AuditLog,
@@ -238,14 +238,16 @@ class SqlReplySequenceWriter:
 
         sequence_id = uuid4()
         root_sequence_id = None
+        deadline = None
         if command.continues_sequence_id is not None:
-            root_sequence_id = await self._link_continuation(
+            root_sequence_id, deadline = await self._link_continuation(
                 command, sequence_id=sequence_id, drafts=[draft for draft, *_ in ordered],
             )
         queued_at = self._now or datetime.now(UTC)
+        first_due = max(queued_at, deadline) if deadline else queued_at
         items: list[QueuedReplySequenceItem] = []
         for position, (draft, *_rest) in enumerate(ordered):
-            scheduled_at = queued_at + timedelta(seconds=position * command.interval_seconds)
+            scheduled_at = first_due + timedelta(seconds=position * command.interval_seconds)
             context = dict(draft.prompt_context or {})
             context[SEQUENCE_CONTEXT_KEY] = {
                 "id": str(sequence_id),
@@ -313,7 +315,7 @@ class SqlReplySequenceWriter:
     async def _link_continuation(
         self, command: QueueApprovedReplySequenceCommand, *, sequence_id: UUID,
         drafts: list[ReplyDraft],
-    ) -> str:
+    ) -> tuple[str, datetime | None]:
         """Consume exactly one stopped tail under the same fence as ingress."""
         key = SEQUENCE_CONTEXT_KEY
         first = drafts[0]
@@ -409,4 +411,16 @@ class SqlReplySequenceWriter:
             context = dict(original.prompt_context or {})
             context[key] = {**context[key], "continued_by": str(sequence_id)}
             original.prompt_context = context
-        return root_ids.pop()
+        root = root_ids.pop()
+        await self._session.flush()
+        try:
+            deadline = await continuation_deadline(
+                self._session, first, parent=str(command.continues_sequence_id),
+                child=str(sequence_id), root=root, binding=remaining[0][1].prompt_context[key],
+                new_child=True,
+            )
+        except ReplySendError as exc:
+            raise ReplySequenceError(
+                code="continuation_unavailable", message="Check previous receipts",
+            ) from exc
+        return root, deadline

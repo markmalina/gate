@@ -1031,6 +1031,15 @@ MCP_TOOL_OUTPUT_SCHEMAS: dict[str, JsonObject] = {
     "gate_send_approved_reply": GATE_SEND_OUTPUT_SCHEMA,
     "gate_send_approved_document": GATE_DOCUMENT_SEND_OUTPUT_SCHEMA,
     "gate_queue_approved_reply_sequence": GATE_SEQUENCE_OUTPUT_SCHEMA,
+    "gate_stop_reply_sequence": _success_or_error(_object({
+        "sequence_id": {"type": "string", "format": "uuid"},
+        "continued_by": {"type": ["string", "null"]},
+        "state": {"type": "string", "enum": ["stopped", "replaced", "sent"]},
+        "auto_resume": {"const": False},
+        "idempotent_replay": {"type": "boolean"},
+        **{name + "_count": {"type": "integer", "minimum": 0, "maximum": 50}
+           for name in ("sent", "stopped", "failed", "in_flight", "unknown")},
+    }), {}),
     "gate_alpha_list_installations": ALPHA_INSTALLATIONS_OUTPUT_SCHEMA,
     "gate_alpha_get_webhook_status": ALPHA_WEBHOOK_STATUS_OUTPUT_SCHEMA,
     "gate_alpha_control_installation": ALPHA_CONTROL_OUTPUT_SCHEMA,

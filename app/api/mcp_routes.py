@@ -197,6 +197,7 @@ MCP_TOOL_NAMES = [
     "gate_send_approved_reply",
     "gate_send_approved_document",
     "gate_queue_approved_reply_sequence",
+    "gate_stop_reply_sequence",
     "gate_alpha_list_installations",
     "gate_alpha_get_webhook_status",
     "gate_alpha_control_installation",
@@ -211,7 +212,7 @@ MCP_TOOL_NAMES = [
 # Preserve the closed status schema used by previously registered clients.
 # This is a supported core subset; tools/list is the exhaustive current catalog.
 MCP_LEGACY_STATUS_TOOL_NAMES = [
-    name for name in MCP_TOOL_NAMES if name not in {OWNER_REPLY_READINESS_TOOL_NAME, "gate_prepare_reply_media", "gate_preview_reply_media"}
+    name for name in MCP_TOOL_NAMES if name not in {"gate_stop_reply_sequence", OWNER_REPLY_READINESS_TOOL_NAME, "gate_prepare_reply_media", "gate_preview_reply_media"}
 ]
 MCP_AUTH_MODE_TEMPORARY_BEARER = "temporary_bearer"
 MCP_AUTH_MODE_OAUTH = "oauth"
@@ -231,6 +232,7 @@ MCP_TOOL_SCOPES = {
     "gate_send_approved_reply": "gate:messages:send",
     "gate_send_approved_document": "gate:messages:send",
     "gate_queue_approved_reply_sequence": "gate:messages:send",
+    "gate_stop_reply_sequence": "gate:messages:send",
     "gate_alpha_list_installations": "gate:status:read",
     "gate_alpha_get_webhook_status": "gate:status:read",
     "gate_alpha_control_installation": "gate:agents:manage",
@@ -577,6 +579,8 @@ async def mcp_endpoint(
                 telegram=telegram,
                 settings=settings,
             )
+        if tool_name == "gate_stop_reply_sequence":
+            return await _stop_sequence_result(request_id, principal, arguments, session)
         if tool_name == "gate_queue_approved_reply_sequence":
             return await _queue_approved_reply_sequence_tool_result(
                 request_id=request_id,
@@ -930,6 +934,7 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
         _gate_send_approved_reply_tool(settings),
         _gate_send_approved_document_tool(settings),
         _gate_queue_approved_reply_sequence_tool(settings),
+        _gate_stop_reply_sequence_tool(settings),
         _gate_alpha_list_installations_tool(settings),
         _gate_alpha_get_webhook_status_tool(settings),
         _gate_alpha_control_installation_tool(settings),
@@ -1752,6 +1757,60 @@ def _gate_send_approved_document_tool(settings: Settings) -> JsonObject:
     return _with_security_scheme(tool=tool, settings=settings, scope="gate:messages:send")
 
 
+def _gate_stop_reply_sequence_tool(settings: Settings) -> JsonObject:
+    from app.infrastructure.reply_sequence_stop import StopRequest
+
+    return _with_security_scheme(tool={
+        "name": "gate_stop_reply_sequence",
+        "title": "Stop one selected Business reply sequence",
+        "description": (
+            "Only on an explicit stop request for this exact task, sequence, account and "
+            "recipient. Reuse the same request_id UUID for a retry. Stops unsent items only. "
+            "No Telegram send. A started request can finish later. Replaced IDs do not "
+            "stop a continuation. Read the current context to verify the result."
+        ),
+        "inputSchema": StopRequest.model_json_schema(),
+        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_stop_reply_sequence"],
+        "annotations": {
+            "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    }, settings=settings, scope="gate:messages:send")
+
+
+async def _stop_sequence_result(
+    request_id: Any, principal: Principal, arguments: JsonObject, session: AsyncSession,
+) -> JsonObject:
+    from pydantic import ValidationError
+
+    from app.infrastructure.reply_sequence_stop import StopRequest, Unavailable, stop
+
+    try:
+        request = StopRequest.model_validate(arguments)
+    except ValidationError:
+        return _tool_error_result(
+            request_id=request_id, code="invalid_arguments", message="Select one exact sequence",
+        )
+    try:
+        result = await stop(session, principal, request)
+        await session.commit()
+    except Unavailable:
+        await session.rollback()
+        return _tool_error_result(
+            request_id=request_id, code="sequence_unavailable", message="Sequence unavailable",
+        )
+    note = {
+        "sent": "Все отправки подтверждены.",
+        "replaced": "Серия заменена. Продолжение не остановлено.",
+        "stopped": "Остановка зафиксирована. Начатый запрос может завершиться позже.",
+    }[result["state"]]
+    return _tool_result(result, (
+        f"{note} Подтверждено {result['sent_count']}. Остановлено {result['stopped_count']}. "
+        f"В работе {result['in_flight_count']}. Неизвестно {result['unknown_count']}. "
+        f"Ошибок {result['failed_count']}."
+    ), request_id)
+
+
 def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
     tool = {
         "name": "gate_queue_approved_reply_sequence",
@@ -1775,7 +1834,7 @@ def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
             "series may also continue with just one remaining item. "
             "Call only after showing Mark the account, recipient and every final "
             "message in order and receiving one explicit confirmation of the whole "
-            "sequence. The first item becomes due immediately and later items no "
+            "sequence. New sequences can start immediately. Continued items are due no "
             "sooner than 60 seconds after the preceding confirmed delivery. "
             "A new foreign dialog event durably stops the unsent tail. Read reply_sequences "
             "in scoped reply context; no automatic resume or implicit approval of remaining drafts."
@@ -2047,6 +2106,7 @@ async def _send_approved_reply_tool_result(
             request_id=request_id,
             code=exc.code,
             message=exc.message,
+            details={"sent": False} if exc.code == "sequence_not_due" else None,
         )
 
     content = {
