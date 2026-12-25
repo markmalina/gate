@@ -8,6 +8,7 @@ from app.application.reply_send_recovery import (
     ReplySendRecovery,
     ReplySendRecoveryResult,
 )
+from app.infrastructure.sequence_notice import failed_attempt
 from app.models.domain import AuditLog, SendAttempt, SendAttemptStatus
 
 _RECOVERY_ACTOR = "gate-reply-send-recovery"
@@ -64,6 +65,7 @@ class SqlReplySendRecovery(ReplySendRecovery):
                     reserved_cancelled += 1
                 attempt.error_detail = None
                 attempt.finished_at = command.recovered_at
+                await failed_attempt(self._session, attempt)
 
             recovery = ReplySendRecoveryResult(
                 recovered=len(attempts),

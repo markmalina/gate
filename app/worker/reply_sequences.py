@@ -25,6 +25,7 @@ from app.infrastructure.dialog_snapshots import dialog_snapshot
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer
 from app.infrastructure.reply_sequences import SEQUENCE_CONTEXT_KEY
+from app.infrastructure.sequence_notice import dispatch_notice, record_stop
 from app.models.domain import (
     AuditLog,
     Conversation,
@@ -405,6 +406,8 @@ async def _record_sequence_outcome(
             metadata = dict(metadata)
             position = metadata.get("position")
             if draft.id == item.draft_id:
+                if stop_remaining:
+                    await record_stop(session, draft, error_code or "failed")
                 metadata["state"] = state
                 if stop_remaining:
                     metadata.setdefault("stop_reason", error_code or "prior_sequence_send_failed")
@@ -474,4 +477,8 @@ async def run_reply_sequence_worker_loop(
                     observed_at=datetime.now(UTC),
                 )
             logger.exception("Reply-sequence worker iteration failed safely")
+        try:
+            await dispatch_notice(session_factory, telegram, settings)
+        except Exception:
+            logger.warning("Sequence notice unavailable, preserving the delivery latch")
         await asyncio.sleep(settings.gate_reply_sequence_poll_seconds)
