@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gate · ключ восстановления</title>
+<style>
+*{box-sizing:border-box}body{background:#eef3f6;color:#122833;max-width:620px;margin:6vh auto;padding:0 18px;font:16px/1.5 system-ui}h1{font-size:clamp(24px,6vw,34px);line-height:1.15;letter-spacing:-.04em}header{font-weight:bold;font-size:13px;letter-spacing:.15em;color:#146358}section{background:white;border:1px solid #d5e0e6;border-radius:16px;padding:20px;margin-top:16px}h2{font-size:18px;margin:0 0 10px}button,input,textarea{font:inherit;max-width:100%;width:100%;padding:12px;border:1px solid #9db3bd;border-radius:8px;margin:6px 0}button{background:#09685a;color:white;font-weight:650;cursor:pointer}button:disabled{opacity:.55}textarea{font:16px/1.5 monospace;word-break:break-all}#note{color:#8f3211;font-weight:600}small{color:#435967}details{margin-top:16px}summary{cursor:pointer}label{display:block}
+</style>
+<header>GATE &nbsp; / &nbsp; ВОССТАНОВЛЕНИЕ</header>
+<h1>Ключ от резервных копий</h1>
+<p>Откройте скачанный HTML в свежем Chrome или Edge на личном устройстве. После открытия можно отключить интернет. Все операции выполняются локально.</p>
+<section><h2>1. Сохраните ключ один раз</h2>
+<p>Создайте уникальную длинную фразу и сохраните её в менеджере паролей. Она потребуется при аварии. Если ключ уже есть, переходите к проверке.</p>
+<label>Фраза от 16 символов<input id="pass" type="password" autocomplete="off" spellcheck="false" maxlength="512"></label>
+<button id="make">Создать и скачать защищённый ключ</button>
+<small>Оставьте два экземпляра файла .gatekey в надёжных местах вне Railway, Dropbox и GitHub. Без файла и фразы копии нельзя открыть. Сохраните также эту страницу.</small></section>
+<section><h2>2. Проверьте скачанный файл</h2>
+<p>Заново введите фразу в поле выше. Выберите свой файл .gatekey и нажмите «Проверить».</p>
+<input type="file" id="file" aria-label="Защищённый ключ">
+<button id="verify">Проверить</button>
+<p id="note" role="status"></p>
+<div id="ok" hidden><h2>3. Передайте только открытый ключ</h2>
+<textarea id="pub" readonly rows="4" aria-label="Открытый ключ"></textarea>
+<button id="copy">Скопировать age1…</button>
+<small>Отправьте в чат только эту строку. Файл и фразу оставьте у себя.</small>
+<details><summary>Только для аварийного восстановления</summary>
+<p>На изолированной машине повторно введите фразу в поле выше. При выгрузке появится незашифрованный файл owner.agekey. Не отправляйте его никому. Перенесите в закрытый каталог, установите права 0600 и удалите временный экземпляр после работы.</p>
+<button id="open">Выгрузить закрытый ключ для восстановления</button></details></div>
+</section>
+<p><small>age X25519 · AES-256-GCM · PBKDF2-HMAC-SHA256, 600 000 итераций. Сеть и внешние зависимости отключены.</small></p>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), te=new TextEncoder(), sub=globalThis.crypto?.subtle;
+const bytes=b=>new Uint8Array(b), cat=(...chunks)=>Uint8Array.from(chunks.flatMap(c=>Array.from(c)));
+const magic=te.encode('GateKey-v1'), prefix=Uint8Array.from([48,46,2,1,0,48,5,6,3,43,101,110,4,34,4,32]);
+function bech(hrp,data){
+ const alphabet='qpzry9x8gf2tvdw0s3jn54khce6mua7l',words=[];
+ let n=0,v=0,c=1;
+ for(const b of data){v=(v<<8)|b;n+=8;while(n>=5){n-=5;words.push((v>>>n)&31)}}
+ if(n)words.push((v<<(5-n))&31);
+ const h=Array.from(te.encode(hrp));
+ for(const b of [...h.map(x=>x>>5),0,...h.map(x=>x&31),...words,0,0,0,0,0,0]){
+  const t=c>>>25;c=((c&33554431)<<5)^b;
+  [0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3].forEach((g,i)=>{if(t&(1<<i))c^=g});
+ }
+ c^=1;for(let i=5;i>=0;i--)words.push((c>>>(i*5))&31);
+ return hrp+'1'+words.map(i=>alphabet[i]).join('');
+}
+async function derive(salt){
+ const p=$('pass').value;$('pass').value='';
+ if(p.length<16)throw Error('Введите фразу длиной от 16 символов.');
+ const base=await sub.importKey('raw',te.encode(p),'PBKDF2',false,['deriveKey']);
+ return sub.deriveKey({name:'PBKDF2',hash:'SHA-256',salt,iterations:600000},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+function save(data,name){
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type:'application/octet-stream'}));
+ a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+}
+function reset(){$('ok').hidden=true;$('pub').value='';$('note').textContent=''}
+$('file').onchange=reset;
+async function unlock(){
+ const file=$('file').files[0];
+ if(!file||file.size!==86)throw Error('Выберите файл .gatekey, созданный здесь.');
+ const data=bytes(await file.arrayBuffer());
+ if(!magic.every((b,i)=>b===data[i]))throw Error('Формат файла не поддерживается.');
+ const key=await derive(data.slice(10,26));
+ let raw;
+ try{raw=bytes(await sub.decrypt({name:'AES-GCM',iv:data.slice(26,38),additionalData:magic},key,data.slice(38)))}
+ catch{throw Error('Фраза неверна или файл повреждён. Проверьте файл и фразу.')}
+ const priv=await sub.importKey('pkcs8',cat(prefix,raw),'X25519',true,['deriveBits']);
+ const {x}=await sub.exportKey('jwk',priv);
+ const pub=bech('age',Uint8Array.from(atob(x.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)));
+ return {pub,raw};
+}
+function action(id,fn){$(id).onclick=async()=>{
+ const buttons=document.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);
+ $('note').textContent='Подождите…';
+ try{if(!sub)throw Error('Скачайте файл и откройте в свежем браузере на компьютере.');await fn()}
+ catch(e){reset();$('note').textContent=e.name==='Error'?e.message:'Не удалось выполнить операцию. Откройте скачанный файл в свежем Chrome или Edge.'}
+ finally{buttons.forEach(b=>b.disabled=false);if(created)$('make').disabled=true}
+}}
+let created=false;
+action('make',async()=>{
+ reset();
+ const salt=crypto.getRandomValues(bytes(16)),iv=crypto.getRandomValues(bytes(12)),key=await derive(salt);
+ const pair=await sub.generateKey('X25519',true,['deriveBits']),pk=bytes(await sub.exportKey('pkcs8',pair.privateKey));
+ if(pk.length!==48||!prefix.every((b,i)=>pk[i]===b))throw Error('Браузер не поддерживает нужный формат X25519.');
+ const enc=bytes(await sub.encrypt({name:'AES-GCM',iv,additionalData:magic},key,pk.slice(16)));pk.fill(0);
+ save(cat(magic,salt,iv,enc),'Gate-'+bech('age',bytes(await sub.exportKey('raw',pair.publicKey))).slice(-10)+'.gatekey');
+ created=true;$('note').textContent='Проверьте загрузки. Введите фразу ещё раз и выберите сохранённый файл.';
+});
+action('verify',async()=>{reset();const {raw,pub}=await unlock();raw.fill(0);$('pub').value=pub;$('ok').hidden=false;$('note').textContent='Файл открыт успешно.'});
+$('copy').onclick=async()=>{$('pub').select();try{await navigator.clipboard.writeText($('pub').value);$('copy').textContent='Скопировано'}catch{$('copy').textContent='Выделено. Скопируйте строку вручную'}};
+action('open',async()=>{
+ const {pub,raw}=await unlock();if(pub!==$('pub').value)throw Error('Проверьте выбранный ключ повторно.');
+ save(bech('age-secret-key-',raw).toUpperCase()+'\n','owner.agekey');raw.fill(0);reset();$('note').textContent='Закрытый ключ выгружен. Уберите его из загрузок в защищённый каталог.';
+});
+</script></html>
