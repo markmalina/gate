@@ -128,6 +128,7 @@ def main():
     parser.add_argument("--identity", type=Path)
     parser.add_argument("--target", type=Path)
     parser.add_argument("--access", type=Path)
+    parser.add_argument("--legacy", action="store_true", help="read historical archive only")
     args = parser.parse_args()
     require(os.environ.get("GATE_RECOVERY_JOB") == args.action + "-" + args.scope, "disabled")
     scratch = Path(os.environ["RECOVERY_SCRATCH"]).resolve(strict=True)
@@ -140,7 +141,12 @@ def main():
         "not a clean worker",
     )
     require(not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"), "persistent volume on job")
-    store = Dropbox(args.scope)
+    require(not args.legacy or args.action in ("recover", "check"), "legacy is read only")
+    store = Dropbox(
+        args.scope,
+        legacy=args.legacy,
+        originals=args.scope == "main" and args.action in ("backup", "recover"),
+    )
     if args.action == "check":
         print(json.dumps({"age_seconds": freshness(store.inventory(), datetime.now(UTC))}))
     elif args.action == "retention":

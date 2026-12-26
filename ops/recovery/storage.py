@@ -66,42 +66,68 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Dropbox:
-    def __init__(self, scope):
+    """Archive paths are relative to the app folder. Never fall back for writes."""
+
+    def __init__(self, scope, *, legacy=False, originals=False):
         require(scope in ("main", "ru"), "scope")
-        self.root = "/Gate-Recovery-v1/" + scope
+        require(not originals or scope == "main", "no originals for ru")
+        self.root = ("/Gate-Recovery-v1/" if legacy else "/") + scope
         self.http = urllib.request.build_opener(NoRedirect)
-        pair = os.environ["DBX_KEY"] + ":" + os.environ["DBX_SECRET"]
-        body = urllib.parse.urlencode(
-            dict(grant_type="refresh_token", refresh_token=os.environ["DBX_REFRESH"])
-        ).encode()
-        auth = "Basic " + base64.b64encode(pair.encode()).decode()
-        with self.http.open(
-            urllib.request.Request(
-                "https://api.dropboxapi.com/oauth2/token", body, {"Authorization": auth}
-            ),
-            timeout=30,
-        ) as reply:
-            grant = json.load(reply)
-        self.auth = "Bearer " + grant["access_token"]
-        account = self.rpc("users/get_current_account", None)
-        self.account = os.environ["DBX_ACCOUNT"]
-        self.workspace = os.environ.get("SOURCE_WORKSPACE")
-        require(account["account_id"] == self.account, "Dropbox account")
+        self.workspace = os.environ.get("SOURCE_WORKSPACE") if originals else None
+        self.legacy = legacy
+        self.original_auth = None
+        if legacy:
+            self.account = os.environ["DBX_ACCOUNT"]
+            self.auth = self.reader()
+        else:
+            pair = json.loads(os.environ["RECOVERY_DBX_PAIR"])
+            self.account = pair["account"]
+            self.auth = self.refresh(pair["refresh"], {"client_id": pair["key"]}, {})
+        require(self.account and self.account == self.current_account(), "Dropbox account")
+        if originals:
+            require(self.workspace and self.account == os.environ["DBX_ACCOUNT"], "reader account")
+            self.original_auth = self.auth if legacy else self.reader()
+            require(self.current_account(self.original_auth) == self.account, "Dropbox reader")
         meta = self.rpc("files/get_metadata", {"path": self.root})
         require(
             meta[".tag"] == "folder"
             and not meta.get("sharing_info")
+            and not meta.get("parent_shared_folder_id")
             and not meta.get("shared_folder_id"),
             "private folder required",
         )
         links = self.rpc("sharing/list_shared_links", {"path": self.root})
         require(not links["links"] and not links.get("has_more"), "shared link")
 
-    def rpc(self, method, args):
+    def refresh(self, token, fields, headers):
+        body = urllib.parse.urlencode(
+            dict(grant_type="refresh_token", refresh_token=token, **fields)
+        ).encode()
+        with self.http.open(
+            urllib.request.Request("https://api.dropboxapi.com/oauth2/token", body, headers),
+            timeout=30,
+        ) as reply:
+            grant = json.load(reply)
+        return "Bearer " + grant["access_token"]
+
+    def reader(self):
+        pair = os.environ["DBX_KEY"] + ":" + os.environ["DBX_SECRET"]
+        auth = "Basic " + base64.b64encode(pair.encode()).decode()
+        scopes = "account_info.read files.content.read files.metadata.read"
+        if self.legacy:
+            scopes += " sharing.read"
+        return self.refresh(os.environ["DBX_REFRESH"], {"scope": scopes}, {"Authorization": auth})
+
+    def current_account(self, auth=None):
+        if auth is None:
+            return self.rpc("users/get_current_account", None)["account_id"]
+        return self.rpc("users/get_current_account", None, auth=auth)["account_id"]
+
+    def rpc(self, method, args, *, auth=None):
         request = urllib.request.Request(
             "https://api.dropboxapi.com/2/" + method,
             json.dumps(args).encode(),
-            {"Authorization": self.auth, "Content-Type": "application/json"},
+            {"Authorization": auth or self.auth, "Content-Type": "application/json"},
         )
         with self.http.open(request, timeout=60) as reply:
             return json.load(reply)
@@ -111,7 +137,14 @@ class Dropbox:
         return self.root + "/" + name
 
     def request(self, method, args, data=None):
-        headers = {"Authorization": self.auth, "Dropbox-API-Arg": json.dumps(args)}
+        auth = self.auth
+        if method == "download":
+            if args["path"].startswith("id:"):
+                require(self.original_auth is not None, "original reader required")
+                auth = self.original_auth
+        else:
+            require(not self.legacy, "legacy is read only")
+        headers = {"Authorization": auth, "Dropbox-API-Arg": json.dumps(args)}
         if data is not None:
             headers["Content-Type"] = "application/octet-stream"
         request = urllib.request.Request(
