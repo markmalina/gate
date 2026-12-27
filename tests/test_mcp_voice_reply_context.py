@@ -7,14 +7,14 @@ from uuid import UUID
 
 import pytest
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
-from app.application.mcp_inbox import (
+from app.application.inbox_projection import (
     _decode_reply_context_cursor,
     _encode_reply_context_cursor,
     _serialize_voice_message,
     _voice_counterparty_id,
     _voice_transcription_status,
-    get_reply_context,
 )
+from app.application.mcp_inbox import get_reply_context
 from app.core.mcp_security import AccessScope
 from jsonschema import Draft202012Validator, FormatChecker
 
