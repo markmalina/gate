@@ -177,6 +177,7 @@ class _Reservation:
     attempt: _AttemptSnapshot
     business_connection_id: str
     covered_task_ids: tuple[UUID, ...]
+    connections: tuple[_ConnectionCandidate, ...]
     sequence_id: str | None = None
 
 
@@ -546,6 +547,17 @@ class SqlTelegramReplySender:
             if flags is None or not flags.is_active or not flags.send_enabled:
                 raise ReplySendError(
                     code="account_send_disabled", message="Sending is disabled for this account",
+                )
+            # The reserve transaction has ended. Catch a revoke or a
+            # same-id reconnect committed before this final admission.
+            current = await self._load_connection_candidates(
+                command=command, account_id=reservation.context.account_id,
+                origin_id=reservation.context.origin_connection_id or "",
+                for_update=True,
+            )
+            if not current or current != reservation.connections:
+                raise ReplySendError(
+                    code="send_context_changed", message="Business connection changed",
                 )
             await self._require_no_pause(reservation.context.bot_id)
             await self._require_reserved_execution_budget(command, reservation)
@@ -936,10 +948,19 @@ class SqlTelegramReplySender:
                 message="Validated Telegram connection is no longer available",
             )
 
-        await self._apply_connection_probe(
-            account_id=current.account_id,
-            probe=probe,
-        )
+        # Keep the full equality check above. Revalidating unchanged
+        # rights must not invalidate another chat's preflight or admission
+        # by refreshing only last_update_at and updated_at.
+        if not _unchanged_connection(current_candidates, probe):
+            await self._apply_connection_probe(account_id=current.account_id, probe=probe)
+            current_candidates = await self._load_connection_candidates(
+                command=command, account_id=current.account_id,
+                origin_id=origin_id, for_update=True,
+            )
+            if not _unchanged_connection(current_candidates, probe):
+                raise ReplySendError(
+                    code="send_context_changed", message="Business connection changed",
+                )
         covered_task_ids = await self._load_covered_task_ids(
             conversation_id=current.conversation_id,
             account_id=current.account_id,
@@ -1043,6 +1064,7 @@ class SqlTelegramReplySender:
             business_connection_id=probe.business_connection_id,
             covered_task_ids=covered_task_ids,
             sequence_id=sequence.get("id") if isinstance(sequence, dict) else None,
+            connections=current_candidates,
         )
 
     async def _load_concurrent_replay(
@@ -1948,6 +1970,7 @@ class SqlTelegramReplySender:
     ) -> tuple[_ConnectionCandidate, ...]:
         statement = (
             select(TelegramBusinessConnection)
+            .execution_options(populate_existing=True)
             .where(
                 TelegramBusinessConnection.account_id == account_id,
                 TelegramBusinessConnection.account_id.in_(
@@ -2490,6 +2513,19 @@ def _send_fingerprint(context: _SendContextSnapshot) -> tuple[Any, ...]:
         _canonical_json_fingerprint(context.formatting.to_dict())
         if context.formatting is not None
         else None,
+    )
+
+
+def _unchanged_connection(
+    candidates: tuple[_ConnectionCandidate, ...], probe: _ConnectionProbe,
+) -> bool:
+    enabled = [row for row in candidates if row.is_enabled]
+    return (
+        len(enabled) == 1
+        and enabled[0].id == probe.connection_id
+        and enabled[0].business_connection_id == probe.business_connection_id
+        and enabled[0].last_error is None
+        and enabled[0].rights_fingerprint == _canonical_json_fingerprint(probe.rights_dict())
     )
 
 
