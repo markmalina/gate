@@ -68,3 +68,48 @@ async def test_access_log_never_formats_identifiers_or_query(monkeypatch):
         assert lines[-1][0] == '- - "- /[private] HTTP/-" 404'
     finally:
         logger.setLevel(old)
+
+
+def test_access_filter_rebuilds_extended_records_before_formatting(monkeypatch):
+    create_app()
+    logger = logging.getLogger("uvicorn.access")
+    captured = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            captured.append(record)
+
+    monkeypatch.setattr(logger, "handlers", [Capture(), Capture()])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "disabled", False)
+    marker = "unexpected-extra-field"
+    record = logging.LogRecord(
+        logger.name,
+        logging.INFO,
+        marker,
+        1,
+        marker,
+        (marker, "GET", "/live?" + marker, "1.1", 200),
+        None,
+    )
+    for key in (
+        "exc_text",
+        "payload",
+        "color_message",
+        "request_line",
+        "client_addr",
+        "taskName",
+        "processName",
+        "threadName",
+        "message",
+    ):
+        vars(record)[key] = marker
+    logger.handle(record)
+    assert len(captured) == 2
+    for safe in captured:
+        assert safe is not record
+        assert marker not in repr(vars(safe))
+        assert logging.Formatter().format(safe) == '- - "GET /live HTTP/1.1" 200'
+        for colors in (False, True):
+            formatted = AccessFormatter("%(request_line)s", use_colors=colors).format(safe)
+            assert marker not in formatted
