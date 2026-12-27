@@ -1,0 +1,1 @@
+"""Gate public contract checks."""

@@ -115,6 +115,8 @@ module = "app.services.telegram"
 ignore_errors = true
 
 [tool.pytest.ini_options]
+# The CLI and python -m pytest must resolve the same checkout, even for one test.
+pythonpath = [".", "tests"]
 testpaths = ["tests"]
 addopts = "-q"
 
