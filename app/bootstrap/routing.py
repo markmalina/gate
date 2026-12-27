@@ -16,9 +16,11 @@ from app.api.ru_group_attachment import router as ru_group_attachment_router
 from app.api.sprint12_routes import router as sprint12_router
 from app.api.telegram_ingress import include_telegram_ingress
 from app.api.watch_voice_routes import router as watch_voice_router
+from app.bootstrap.access_log import install_access_log_policy
 
 
 def install_routes(app: FastAPI) -> None:
+    install_access_log_policy()
     app.include_router(health_router)
     app.include_router(contact_snapshot_router)
     app.include_router(dropbox_call_router)
