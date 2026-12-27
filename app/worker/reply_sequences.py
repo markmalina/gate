@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import RowMapping, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.reply_sends import (
@@ -28,6 +28,7 @@ from app.core.config import Settings
 from app.core.mcp_security import AccessScope, Principal
 from app.infrastructure.dialog_snapshots import dialog_snapshot
 from app.infrastructure.reply_sends import SqlTelegramReplySender
+from app.infrastructure.reply_sequence_discovery import journal_pages
 from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer
 from app.infrastructure.reply_sequences import SEQUENCE_CONTEXT_KEY
 from app.infrastructure.sequence_notice import dispatch_notice, generation, record_stop
@@ -35,7 +36,6 @@ from app.models.domain import (
     AuditLog,
     Conversation,
     ReplyDraft,
-    SendAttempt,
     SendAttemptStatus,
 )
 from app.services.telegram import TelegramClient
@@ -92,9 +92,7 @@ async def run_reply_sequence_once(
     """Deliver at most one due draft per sequence and return the sent count."""
 
     current_time = now or datetime.now(UTC)
-    rows = await _discover_sequence_rows(session_factory)
-
-    due = _due_items(rows, now=current_time)
+    due = await _discover_due_items(session_factory, now=current_time)
     if not due:
         return 0
     pending = iter(due)
@@ -186,56 +184,49 @@ async def _deliver_item(
     return int(result.sent)
 
 
+def _page_rows(page: Sequence[RowMapping]) -> list[_SequenceRow]:
+    rows: list[_SequenceRow] = []
+    for raw in page:
+        row = _sequence_row_from_scalars(
+            draft_id=raw["draft_id"],
+            task_id=raw["reply_task_id"],
+            conversation_id=raw["conversation_id"],
+            account_id=raw["account_id"],
+            project_id=raw["project_id"],
+            prompt_context={SEQUENCE_CONTEXT_KEY: raw["metadata"]},
+            attempt_status=raw["attempt_status"],
+            attempt_finished_at=raw["attempt_finished_at"],
+        )
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
 async def _discover_sequence_rows(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> tuple[_SequenceRow, ...]:
-    """Return scalar snapshots only after the discovery session has been closed."""
-
+    """Detached diagnostic snapshot, including future and blocked journals."""
     rows: list[_SequenceRow] = []
     async with session_factory() as session:
-        # Select whole journals, never a page of individual positions.
-        meta = ReplyDraft.prompt_context[SEQUENCE_CONTEXT_KEY]
-        # A UUID collision in a different approval must neither hide a ready
-        # item nor pull a closed or unrelated journal into this selection.
-        journal = (
-            ReplyDraft.account_id, ReplyDraft.project_id, ReplyDraft.conversation_id,
-            ReplyDraft.reply_task_id, meta["workspace_id"].as_string(),
-            meta["principal_subject"].as_string(), meta["id"].as_string(),
-        )
-        active = select(*journal).where(
-            meta["state"].as_string() == "scheduled",
-            meta["dispatch_mode"].as_string().is_distinct_from("work"),
-        )
-        result = await session.execute(
-            select(
-                ReplyDraft.id.label("draft_id"),
-                ReplyDraft.reply_task_id.label("task_id"),
-                ReplyDraft.conversation_id.label("conversation_id"),
-                ReplyDraft.account_id.label("account_id"),
-                ReplyDraft.project_id.label("project_id"),
-                ReplyDraft.prompt_context.label("prompt_context"),
-                SendAttempt.status.label("attempt_status"),
-                SendAttempt.finished_at.label("attempt_finished_at"),
-            )
-            .outerjoin(SendAttempt, SendAttempt.reply_draft_id == ReplyDraft.id)
-            .where(tuple_(*journal).in_(active))
-            .order_by(ReplyDraft.created_at, ReplyDraft.id)
-        )
-        for raw in result.mappings():
-            row = _sequence_row_from_scalars(
-                draft_id=raw["draft_id"],
-                task_id=raw["task_id"],
-                conversation_id=raw["conversation_id"],
-                account_id=raw["account_id"],
-                project_id=raw["project_id"],
-                prompt_context=raw["prompt_context"],
-                attempt_status=raw["attempt_status"],
-                attempt_finished_at=raw["attempt_finished_at"],
-            )
-            if row is not None:
-                rows.append(row)
+        async for page in journal_pages(session, now=None):
+            rows.extend(_page_rows(page))
         await session.rollback()
     return tuple(rows)
+
+
+_Winners = dict[tuple[UUID, str], tuple[datetime, _SequenceRow]]
+
+
+async def _discover_due_items(
+    session_factory: async_sessionmaker[AsyncSession], *, now: datetime,
+) -> tuple[_DueSequenceItem, ...]:
+    """Keep only one winner per eligible peer. Close the snapshot before dispatch."""
+    winners: _Winners = {}
+    async with session_factory() as session:
+        async for page in journal_pages(session, now=now):
+            _choose_winners(_page_rows(page), now=now, winners=winners)
+        await session.rollback()
+    return _ordered_items(winners)
 
 
 def _sequence_row_from_scalars(
@@ -296,6 +287,14 @@ def _due_items(
     *,
     now: datetime,
 ) -> tuple[_DueSequenceItem, ...]:
+    winners: _Winners = {}
+    _choose_winners(rows, now=now, winners=winners)
+    return _ordered_items(winners)
+
+
+def _choose_winners(
+    rows: Sequence[_SequenceRow], *, now: datetime, winners: _Winners,
+) -> None:
     groups: dict[tuple[UUID, UUID, UUID, UUID, str, str, str], list[_SequenceRow]] = {}
     for row in rows:
         journal = (
@@ -304,7 +303,6 @@ def _due_items(
         )
         groups.setdefault(journal, []).append(row)
 
-    candidates: list[tuple[datetime, _SequenceRow]] = []
     for sequence_rows in groups.values():
         ordered = sorted(sequence_rows, key=lambda row: row.position)
         if any(row.position != index for index, row in enumerate(ordered)):
@@ -329,21 +327,26 @@ def _due_items(
             break
         if blocked or candidate is None:
             continue
-        earliest = next_sequence_time(
-            candidate.scheduled_at, previous_finished_at=previous_finished_at,
-            interval_seconds=candidate.interval_seconds,
-        )
+        try:
+            earliest = next_sequence_time(
+                candidate.scheduled_at, previous_finished_at=previous_finished_at,
+                interval_seconds=candidate.interval_seconds,
+            )
+        except OverflowError:
+            # An impossible deadline blocks only this journal. Never clamp it
+            # to an earlier time or skip directly to its next position.
+            continue
         if now < earliest:
             continue
-        candidates.append((earliest, candidate))
-
-    due: list[_DueSequenceItem] = []
-    selected: set[tuple[UUID, str]] = set()
-    for _, candidate in sorted(candidates, key=lambda pair: (pair[0], pair[1].draft_id)):
         peer = sequence_peer(candidate.account_id, candidate.expected_recipient_chat_id)
-        if peer in selected:
-            continue
-        selected.add(peer)
+        current = winners.get(peer)
+        if current is None or (earliest, candidate.draft_id) < (current[0], current[1].draft_id):
+            winners[peer] = earliest, candidate
+
+
+def _ordered_items(winners: _Winners) -> tuple[_DueSequenceItem, ...]:
+    due: list[_DueSequenceItem] = []
+    for _, candidate in sorted(winners.values(), key=lambda pair: (pair[0], pair[1].draft_id)):
         due.append(
             _DueSequenceItem(
                 draft_id=candidate.draft_id,

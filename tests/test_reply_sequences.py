@@ -379,8 +379,8 @@ async def test_independent_scheduled_lanes(monkeypatch, limit, finish_first):
         release = [asyncio.Event() for _ in rows]
         started, completed = [], []
 
-        async def discovery(factory):
-            return rows[turn % 3:] + rows[:turn % 3]
+        async def discovery(factory, *, now):
+            return worker._due_items(rows[turn % 3:] + rows[:turn % 3], now=now)
 
         async def deliver(item, **kwargs):
             i = int(item.sequence_id)
@@ -392,7 +392,7 @@ async def test_independent_scheduled_lanes(monkeypatch, limit, finish_first):
             completed.append(i)
             return int(i != 0)
 
-        monkeypatch.setattr(worker, "_discover_sequence_rows", discovery)
+        monkeypatch.setattr(worker, "_discover_due_items", discovery)
         monkeypatch.setattr(worker, "_deliver_item", deliver)
         task = asyncio.create_task(worker.run_reply_sequence_once(
             settings=settings, session_factory=None, telegram=None, now=now,
@@ -423,3 +423,22 @@ async def test_disabled_loop_does_not_discover_or_send():
     await worker.run_reply_sequence_worker_loop(
         settings=settings, session_factory=None, telegram=None,
     )
+
+
+@pytest.mark.parametrize("extreme_time", [False, True])
+def test_corrupt_deadline_does_not_starve_an_unrelated_journal(extreme_time):
+    now = datetime(2026, 12, 27, tzinfo=UTC)
+    first = _row(
+        sequence_id="broken", position=0, scheduled_at=now, attempt_status="sent",
+        attempt_finished_at=datetime.max.replace(tzinfo=UTC) if extreme_time else now,
+    )
+    second = replace(
+        _row(sequence_id="broken", position=1, scheduled_at=now),
+        interval_seconds=60 if extreme_time else 10**30,
+    )
+    valid = replace(
+        _row(sequence_id="independent", position=0, scheduled_at=now),
+        expected_recipient_chat_id="2",
+    )
+    for rows in ([first, second, valid], [valid, second, first]):
+        assert [x.draft_id for x in _due_items(rows, now=now)] == [valid.draft_id]
