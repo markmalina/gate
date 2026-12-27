@@ -23,6 +23,7 @@ from app.application.acceptance_plan import (
     require,
 )
 from app.application.acceptance_trial import synthetic_text, validate_trial
+from app.application.delivery_outcome import Dispatch, Projection, Receipt, classify_delivery
 from app.application.dialog_snapshots import REVISION_KEY, SNAPSHOT_KEY
 from app.application.reply_sends import ReplySendError
 from app.application.telegram_ack import clean_success
@@ -618,7 +619,9 @@ async def _finish(
             )
             if duplicate is not None:
                 message_id = None
-        outcome = "unknown" if message_id is None else "sent"
+        evidence = Receipt.NONE if message_id is None else Receipt.ACCEPTED
+        delivery = classify_delivery(evidence, Dispatch.POSSIBLE, Projection.UNOBSERVED)
+        outcome = "sent" if delivery.accepted else "unknown"
         await ledger.settle(session, token, outcome)
         attempt.status = outcome
         attempt.finished_at = (await session.execute(select(func.clock_timestamp()))).scalar_one()
@@ -664,6 +667,11 @@ async def _finish(
             )
     except Exception:
         # Even a lost local commit acknowledgement cannot retract the first receipt.
+        projection = Projection.PENDING
+    else:
+        projection = Projection.COMPLETE
+    result = classify_delivery(evidence, Dispatch.POSSIBLE, projection)
+    if result.accepted and result.projection is Projection.PENDING:
         return "sent_projection_pending"
     return outcome
 

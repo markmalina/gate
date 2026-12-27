@@ -1,0 +1,73 @@
+# D2. Исход отправки и доказательства
+
+Основание — [D2](https://github.com/markmalina/gate/blob/f206bf5fc395466f562ddbf9b238fbd55e975661/docs/design/2026-12-12/D.md#d2) и [DESIGN, § 4](https://github.com/markmalina/gate/blob/f206bf5fc395466f562ddbf9b238fbd55e975661/docs/design/2026-12-12/DESIGN.md) из [исходного ТЗ](https://github.com/markmalina/gate/tree/f206bf5fc395466f562ddbf9b238fbd55e975661/docs/design/2026-12-12). Срез журналов — [2e825a1b](https://github.com/markmalina/gate/commit/2e825a1bd58b319a3054706c272279556f5e6b05). Таблицы описывают интерпретацию записей. Схемы хранения и внешние ответы сохраняют свои имена.
+
+## Как пользоваться классификацией
+
+[Чистая функция classify_delivery](../../app/application/delivery_outcome.py) принимает только нормализованные доказательства одного намерения после проверки конкретным адаптером. Возвращает исход и отдельно состояние локальной проекции. Отсутствие проекции не разрешает повтор. Состояние «подготовлен» тоже не даёт разрешения. Полный набор позиций хранится в исходном журнале, без копирования текста и идентификаторов в общий классификатор.
+
+[Матрица](../../tests/test_delivery_outcome.py) перебирает 64 сочетания квитанции, стадии передачи и проекции. Приоритет у зафиксированной точной квитанции, включая принятую часть пакета. Для конфликтующих целей или неподтверждённого соответствия нельзя передавать в классификатор признак принятия. В рабочем коде функция используется при чтении квитанций Business, локальной блокировки, BY, медиа RU/BY и при фиксации результата пробного текста. Для остальных журналов таблица определяет интерпретацию при сверке. Она не включает новые состояния БД, автоматическое исправление старых записей или право выбора другого транспорта.
+
+## Одно намерение, одна позиция
+
+Сначала сверить область, владельца и исполнителя, аккаунт, операцию, точную цель и соединение, версию контекста, содержание, вложения, порядок и согласие. Повтор с тем же ключом и изменённой привязкой даёт `conflict`. Это отказ в новом запросе, исход прежней попытки остаётся прежним. Новое осознанное согласие на тот же текст имеет собственную идентичность. Оно не снимает блокировку неопределённой отправки.
+
+| Общий код | Достаточное доказательство | Действие |
+|---|---|---|
+| `not_started` | Доказан отказ или отмена до передачи | Заново проверить допуск и актуальность перед возможным исполнением |
+| `prepared` | Есть подготовка или резерв, окончательный допуск к внешнему вызову ещё не выдан | Сверить владельца и отсутствие уже начатой попытки |
+| `unknown` | Вызов мог начаться. Надёжной привязанной квитанции или доказанного отказа нет | Остановить намерение. Сверять исходную попытку без отправки |
+| `rejected` | Доказан окончательный отказ без внешнего эффекта | Показать причину. Право на исправление проверить отдельно |
+| `partial` | Для пакета подтверждена часть результатов | Вернуть доказанную часть. Остаток оценить по позициям. Не повторять пакет |
+| `confirmed` | Принятие зафиксировано по точной квитанции, независимое чтение отсутствует или пока недоступно | Вернуть сохранённый результат и ограничение проверки |
+| `verified` | Независимое чтение Telegram сопоставило результат с той же целью и согласованной операцией | Вернуть прежний результат |
+
+Таймер, отзыв, истечение аренды, потеря соединения или отсутствие строки при неопределённой фиксации не доказывают отсутствие эффекта. Полученный только в памяти ответ при сбое фиксации оставляет `unknown` до сверки. При потере ответа на commit сначала прочитать исходный журнал. Подтверждённое принятие сохраняется при сбое проекции, карточки, ответа MCP или последующего чтения. Чтение собственной БД само по себе не даёт `verified`. Переключение Business → MTProto допустимо только при доказанном отсутствии эффекта и действительных правах на новый маршрут.
+
+## Business и обычные уведомления
+
+| Журнал и источник | Фактическая запись | Общий исход и доказательство |
+|---|---|---|
+| [SendAttempt](../../app/models/replies.py), PostgreSQL `send_attempts`, одна попытка на `reply_draft_id` | `reserved` → `sending` | `prepared` до последнего допуска. После фиксации `sending` уже `unknown` без более сильного доказательства |
+| [Восстановление](../../app/infrastructure/reply_send_recovery.py) | Устаревший `reserved` → `cancelled`, устаревший `sending` → `unknown` | Соответственно `not_started` и `unknown`. Восстановление не отправляет сообщение |
+| [Отправитель](../../app/infrastructure/reply_sends.py), `_admit_dispatch`, `_delivery_failure`, `_finalize_failure` | `failed` при отказе допуска или `media_pre_dispatch_rejected` | `not_started` при доказанном отсутствии внешнего вызова. Одного поля `failed` недостаточно |
+| Тот же отправитель | `failed` с отказом Telegram 4xx без серверной ошибки, `unknown` при 5xx, таймауте, транспортной ошибке или сомнительном ответе | Доказанный отказ без эффекта даёт `rejected`. Неясный исход даёт `unknown`. Само наличие `provider_message_id` в неуспешной записи не подтверждает совпадение |
+| [Проверка ответа](../../app/application/telegram_ack.py), `_finalize_success` | `sent` и зафиксированный положительный ID проверенной квитанции той же попытки | `confirmed`. Для текста сверяются маршрут, Business-соединение, отправитель, текст и разметка. У документа, rich и медиа собственные проверки. Локальная запись сообщения не доказывает независимого чтения |
+| [Медиа](../../app/models/reply_media.py), `reply_media_packages.receipt_json`, `_assess_media_provider_result` | `items[].outcome` равен `sent`, `unknown` или `failed`. Возможен `SendAttempt.unknown` с `media_ack_unconfirmed` | Привязанные принятые позиции дают `confirmed`, их подмножество даёт `partial`. При неверном количестве ответов, группе или порядке позиции альбома сбрасываются в `unknown`. Принятая часть сообщений даёт `partial` по пакету, даже когда нельзя установить конкретные позиции. Идентификаторы показывать отдельно без назначения позициям. `confirmed_message_count` не заменяет `confirmed_item_count` |
+| [Остановка серии](../../app/infrastructure/sequence_notice.py), `AuditLog.action=reply_sequence_owner_notice`, ключ по RU и серии | `not_requested` в представлении, `disabled`, `unavailable` до отправки, `pending` | При отсутствии запроса или недоступности до вызова — `not_started`. Ожидающее уведомление — `prepared`. Собственная отмена владельцем не создаёт уведомление |
+| Там же, `claim`, `dispatch_notice` | `sending`, `unknown`, `rejected`, `sent` | После захвата без результата — `unknown`. Через 120 секунд старое `sending` отображается как `unknown` без повторного захвата. Доказанный отказ — `rejected`. Только 429 с HTTP 200 или 429 и `retry_after` допускает возврат в `pending` до трёх попыток всего. `sent` с положительным `receipt` после проверки чата владельца и текста — `confirmed` |
+
+## Личные подключения RU и BY
+
+| Журнал и источник | Фактическая запись | Общий исход и доказательство |
+|---|---|---|
+| [Команды](../../app/personal_telegram/command_store.py), `personal_command_operations`, `personal_command_attempts` | `prepared`, `queued`, `cancelled`, `expired` | Подготовка и очередь — `prepared`. Отмена и истечение до допуска — `not_started`. Уникальность операции учитывает binding, владельца, пространство клиента и ключ запроса |
+| Там же, попытка привязана к операции, владельцу аренды и поколению | `running`, попытка изначально `unknown`, итоги `succeeded`, `rejected`, `unknown` | После допуска без доказательства — `unknown`. Отказ до вызова — `not_started`, доказанный отказ провайдера — `rejected`. Для успеха и ожидающей сверки смотреть квитанции конкретной операции |
+| [Избранное](../../app/personal_telegram/saved_messages_dispatch.py) | `unknown` с `saved_message_readback_pending`, затем `succeeded` | Доказанное принятие с совпадающими `telegram_<id>` и общей записью `sent` — `confirmed`. Без доказательства остаётся `unknown`. После сверки сообщения владельца и `confirm_saved_readback` — `verified` |
+| [RU и общий механизм BY](../../app/personal_telegram/ru_text_journal.py), [локальный журнал BY](../../app/personal_telegram/by_journal.py) | `prepared`, `expired`, `running`, `unknown`, `rejected`, `succeeded`. В зашифрованной записи сохранён `provider_message_id` или `telegram_acknowledged_ids` | У текстов до `arm` состояние `running` без `attempt_id` означает `prepared`. При истечении без попытки — `rejected` с `ru_text_dispatch_interrupted` и исход `not_started`. Если попытка уже начата — `unknown`. В `running` или `unknown` привязанный сохранённый ID позволяет вернуть `confirmed` даже при ожидающем чтении. `transfer_state=accepted` отражает принятие. После точной сверки — `verified` |
+| Там же, пересылки, медиа, кнопки | `elements[].provider_message_id`, `confirmed_at`, `intro_message_id`, `delivery_status` из `pending`, `unknown`, `confirmed`, `partial`, `not_sent` | Сверять каждую пересылку по паре исходного сообщения и `random_id`. Принято только вступление или часть вложений — `partial`. Внешняя проверка ссылки и `login_verified` не меняют исход действия Telegram |
+| [Документы](../../app/personal_telegram/ru_document_journal.py), `documents[].status` | `pending`, перед передачей `unknown`, затем `failed` либо `delivered` с ID и временем | Ожидание — `prepared`. После допуска — `unknown`. [Исполнитель](../../app/personal_telegram/ru_document_bridge.py) сохраняет привязанный `message_id` через `acknowledge` до чтения — уже `confirmed` при ещё видимом `unknown`. После `verify` запись `delivered` означает `verified`. Для `failed` различать ранний отказ и доказанный отказ без эффекта. Часть доставлена — `partial` даже при `rejected` операции с `ru_document_batch_incomplete` |
+| [RX](../../app/personal_telegram/rx_operations.py), [сверка](../../app/personal_telegram/rx_bridge.py) | Подготовка `prepared`, резерв `running`, исходы `unknown`, `rejected`, `succeeded`. В квитанции `telegram_acknowledged_ids` либо `bot_api_message_ids` | `transfer_state=partial` — `partial`, `accepted` с полным набором привязанных ID — `confirmed`. После сверки — `verified`. Попытка записать отказ после принятия оставляет `unknown` на уровне операции и сохраняет доказанные позиции |
+| [Отдельный BY SQLite](../../app/personal_telegram/by_sender_store.py), `by_text_operation`, [исполнитель](../../app/personal_telegram/by_sender_worker.py) | `prepared`, отображаемое `expired`, `sending` отображается как `unknown`, сохранённое `unknown`, `accepted`, `verified` | До вызова — `prepared` или `not_started` при истечении. После захвата без результата — `unknown`. `accepted` с `message_id` — `confirmed`. После совпадения при повторном чтении записывается `verified` с `sent_at`. Состояния `sending`, `unknown`, `accepted` блокируют новую отправку тому же адресату |
+| [Точное согласие SQLite](../../app/personal_telegram/durable_send.py), `approvals`, `attempts` | `consumed=0/1`, `outcome=unknown/sent/rejected` | Согласие и его расход сами по себе не доказывают вызов. Резерв попытки с возможным вызовом — `unknown`. `sent` с `external_effect=1` и `receipt_ref` — `confirmed`. `rejected` с `external_effect=0` без квитанции подтверждает отсутствие эффекта. Отказ до вызова учитывать отдельно |
+| [Общая блокировка PostgreSQL](../../app/infrastructure/personal_telegram_fence.py), `personal_telegram_send_fences` | `unknown`, `sent`, `rejected`, `finished_at`, `receipt_ref` | Проверять то же намерение, эффект и квитанцию. Противоречие между локальной и общей записью блокирует исполнение до сверки. Доказательство принятия сохранить. Один SQLite-файл не обеспечивает координацию разных узлов |
+
+## Проба владельца #1008
+
+| Журнал и источник | Фактическая запись | Общий исход и доказательство |
+|---|---|---|
+| [AuditLog](../../app/infrastructure/acceptance_ledger.py), префикс `gate.acceptance.1008.v1.` | `proposal`, `source`, `approved`, `revoked` | Это план, источник согласия, допуск и отзыв. Они не подтверждают передачу. Отзыв запрещает дальнейшие действия, уже начатый вызов сверяется отдельно |
+| [Пробный текст](../../app/infrastructure/acceptance_text.py) | `reserved` вместе с `SendAttempt.status=unknown`, исход `unknown`, `sent` или предусмотренный журналом `rejected` | В отличие от обычного `SendAttempt.reserved`, здесь вызов уже возможен. Без квитанции — `unknown`. Явный доказанный отказ без эффекта — `rejected`. Обработчик текста при неподтверждённом ответе фиксирует `unknown` |
+| Там же, две фиксации | `sent` вместе с точным ID и `projection_pending`, затем `projected`. При сбое возможен ответ `sent_projection_pending` | `confirmed` сохраняется независимо от проекции. Восстановить только проекцию. Следующий шаг заблокирован до её проверки. Запись `projected` не равна `verified` |
+| [Единственное уведомление пробы](../../app/infrastructure/acceptance_run.py) | `notice`, затем `notice_sent` с `provider_message_id` или `notice_unknown` | Только после успешных шагов и сверки их проекций. Захват слота и неопределённый исход — `unknown`. Точная квитанция владельца — `confirmed`. Прерывание после захвата не освобождает слот. Предел [плана](../../app/application/acceptance_plan.py) — до семи текстов и одно уведомление, 30 минут, нулевой расход |
+
+## Доказательства в репозитории
+
+| Граница | Проверки на синтетике |
+|---|---|
+| Business, конкуренция, потеря ответа, сбой фиксации, восстановление | [Этапы попытки](../../tests/test_reply_attempt_stages.py), [PostgreSQL](../../tests/test_reply_sends_postgres.py), [квитанция и проекция](../../tests/test_reply_receipt_order_postgres.py), [восстановление](../../tests/test_reply_send_recovery_postgres.py) |
+| Неполное медиа и уведомление серии | [Медиа](../../tests/test_reply_media_transport.py), [остановка и уведомление](../../tests/test_reply_sequence_tailstop_postgres.py) |
+| Личные команды и блокировки | [Команды](../../tests/test_personal_command_runtime.py), [локальный SQLite](../../tests/test_personal_telegram_local_runtime.py), [общее хранилище](../../tests/test_personal_telegram_shared_fence_postgres.py), [RU](../../tests/test_personal_ru_text.py), [документы](../../tests/test_personal_ru_documents.py), [RX](../../tests/test_personal_rx_dialog.py), [BY](../../tests/test_by_sender.py) |
+| Проба, согласие, прерывание, бюджет | [Допуск](../../tests/test_acceptance_final_fence.py), [текст](../../tests/test_acceptance_text.py), [запуск и уведомление](../../tests/test_acceptance_run.py), [исполнение](../../tests/test_acceptance_entry.py) |
+
+Ссылки указывают на проверяемые сценарии. Для приёмки конкретного SHA нужны результаты его прогона и отдельное свидетельство живой проверки. При откате сохранять журналы и блокировать старого отправителя, если он не распознаёт состояние.

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
+from app.application.delivery_outcome import Dispatch, Projection, Receipt, classify_delivery
 from app.application.reply_sends import ReplyMedia, ReplySendResult
 from app.application.telegram_formatting import CAPTION_FORMAT_KEY, FORMAT_KEY, FormattingPreview
 from app.application.telegram_rich import RichPreview
@@ -164,6 +165,20 @@ def project_receipt(
         SendAttemptStatus.SENDING.value,
         SendAttemptStatus.RESERVED.value,
     }
+    # SENT is the durable, route-validated full acknowledgement. A bare ID
+    # on an UNKNOWN attempt may instead be evidence for reconciliation.
+    media = media_receipts.get(context.media["package_id"]) if context.media else None
+    receipt = Receipt.NONE
+    if attempt.status == SendAttemptStatus.SENT.value:
+        receipt = Receipt.ACCEPTED
+    elif media and isinstance(media.get("items"), list) and any(
+        isinstance(item, dict) and item.get("outcome") == "sent" for item in media["items"]
+    ):
+        receipt = Receipt.PARTIAL
+    dispatch = Dispatch.POSSIBLE
+    if attempt.status == SendAttemptStatus.RESERVED.value and not rich_ambiguous:
+        dispatch = Dispatch.RESERVED
+    delivery = classify_delivery(receipt, dispatch, Projection.UNOBSERVED)
     return ReplySendResult(
         attempt_id=attempt.id,
         draft_id=attempt.draft_id,
@@ -174,7 +189,7 @@ def project_receipt(
         account_label=attempt.account_label,
         recipient_chat_id=attempt.target_chat_id,
         status=SendAttemptStatus.UNKNOWN.value if rich_ambiguous else attempt.status,
-        sent=attempt.status == SendAttemptStatus.SENT.value,
+        sent=delivery.accepted,
         idempotent_replay=idempotent_replay,
         provider_message_id=attempt.provider_message_id,
         error_code=("media_receipt_pending" if context.media else "rich_receipt_pending")
@@ -201,7 +216,7 @@ def project_receipt(
         runtime_revision=rich_context[0] if rich_context else None,
         reservation_time=rich_context[1] if rich_context else None,
         media=(
-            deepcopy(media_receipts.get(context.media["package_id"]))
+            deepcopy(media)
             or empty_media_receipt(
                 context.media, "unknown" if rich_ambiguous else attempt.status
             )

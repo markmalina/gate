@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from app.application.delivery_outcome import Dispatch, Projection, Receipt, classify_delivery
 from app.personal_telegram import mtproto_large
 from app.personal_telegram.by_journal import ByStore
 from app.personal_telegram.command_scope import RU_TEXT_CAPABILITY, CommandRuntimeError, utc_now
@@ -100,8 +101,14 @@ class RuTextJournal(RxOperations):
                 item["telegram_message_id"] for item in items if item["state"] == "succeeded"
             ]
         if receipt.get("action") == "media":
-            receipt["delivery_status"] = {
-                "succeeded": "confirmed", "unknown": "unknown", "running": "pending",
+            intro = receipt.get("intro_message_id") if receipt.get("sequence") else None
+            evidence = Receipt.PARTIAL if intro else Receipt.NONE
+            if row.state == "succeeded":
+                evidence = Receipt.ACCEPTED
+            delivery = classify_delivery(evidence, Dispatch.POSSIBLE, Projection.UNOBSERVED)
+            # Keep the original MCP spelling for in-flight and unsent packages.
+            receipt["delivery_status"] = "confirmed" if delivery.accepted else {
+                "unknown": "unknown", "running": "pending",
             }.get(row.state, "not_sent")
             if row.state == "running" and mtproto_large.large(receipt):
                 receipt.update(retry_after=5, next="Poll media_result with reconcile=true.")
@@ -111,12 +118,12 @@ class RuTextJournal(RxOperations):
                 and _utc(row.available_at) <= utc_now()
             )
             if receipt.get("sequence"):
-                intro = receipt.get("intro_message_id")
                 if intro:
-                    if row.state == "succeeded":
+                    if delivery.accepted:
                         receipt["telegram_message_ids"] = [intro, *receipt["telegram_message_ids"]]
                     else:
-                        receipt.update(delivery_status="partial", telegram_message_ids=[intro],
+                        receipt.update(delivery_status=delivery.effect.value,
+                                       telegram_message_ids=[intro],
                                        sent=True)
                         if receipt["retryable"]:
                             receipt["next"] = "Resume only the album with the same approval."

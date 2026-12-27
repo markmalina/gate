@@ -15,6 +15,13 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet
 
+from app.application.delivery_outcome import (
+    Dispatch,
+    Effect,
+    Projection,
+    Receipt,
+    classify_delivery,
+)
 from app.personal_telegram.command_scope import CommandRuntimeError
 
 SCHEMA = """
@@ -76,16 +83,23 @@ class BySenderStore:
         state = row["state"]
         if state == "prepared" and row["expires_at"] <= time():
             state = "expired"
-        if state == "sending":
+        receipt = {"accepted": Receipt.ACCEPTED, "verified": Receipt.VERIFIED}.get(
+            state, Receipt.NONE
+        )
+        dispatch = {"prepared": Dispatch.RESERVED, "expired": Dispatch.NOT_STARTED}.get(
+            state, Dispatch.POSSIBLE
+        )
+        delivery = classify_delivery(receipt, dispatch, Projection.UNOBSERVED)
+        if delivery.effect is Effect.UNKNOWN:
             state = "unknown"
         return {
             "account": "BY",
             "operation_id": row["operation_id"],
             "state": state,
-            "sent": None if state == "unknown" else state in {"accepted", "verified"},
+            "sent": None if state == "unknown" else delivery.accepted,
             "telegram_message_id": row["message_id"],
             "telegram_sent_at": row["sent_at"],
-            "readback_verified": state == "verified",
+            "readback_verified": delivery.effect is Effect.VERIFIED,
         }
 
     def prepare(

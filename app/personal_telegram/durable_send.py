@@ -15,6 +15,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
+from app.application.delivery_outcome import (
+    Dispatch,
+    Effect,
+    Projection,
+    Receipt,
+    classify_delivery,
+)
 from app.application.personal_telegram_fence import (
     PersonalSendFenceCommand,
     PersonalSendFencePort,
@@ -377,8 +384,14 @@ def _shared_replay(command: ExactSendCommand, shared: PersonalSendFenceResult) -
         peer_ref=command.peer_ref,
         exact_text_digest=digest,
     )
-    if shared.outcome == "sent" and shared.receipt_ref is not None:
+    delivery = classify_delivery(
+        Receipt.ACCEPTED if shared.outcome == "sent" and shared.receipt_ref is not None
+        else Receipt.NONE,
+        Dispatch.REFUSED if shared.outcome == "rejected" else Dispatch.POSSIBLE,
+        Projection.UNOBSERVED,
+    )
+    if delivery.accepted:
         return ExactSendResult(ProviderOutcome.SENT, shared.receipt_ref, random_id, True, True)
-    if shared.outcome == "rejected":
+    if delivery.effect is Effect.REJECTED:
         return ExactSendResult(ProviderOutcome.REJECTED, None, random_id, True, False)
     return ExactSendResult(ProviderOutcome.UNKNOWN, None, random_id, True, None)
