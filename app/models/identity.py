@@ -21,7 +21,17 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base
 
 if TYPE_CHECKING:
-    from app.models.domain import Conversation
+    from app.models.dialogs import Conversation
+
+TELEGRAM_MARK_RU_ACCOUNT_ID = uuid.UUID("0d8e025f-323d-5e86-a44c-a620f690ae4f")
+TELEGRAM_MARK_BY_ACCOUNT_ID = uuid.UUID("0f26e375-e470-5aa2-9a4e-c2f9ad9d24b2")
+ALPHA_PERSONAL_PROJECT_ID = uuid.UUID("9d2010e7-9583-5aa5-b7a9-ce73ac5e22eb")
+OKO_PROJECT_ID = uuid.UUID("f2659ed6-9a1d-5f72-8bf1-fe45420cfef7")
+ALPHA_MAYAKI_PROJECT_ID = uuid.UUID("329d252f-f839-5ddd-963e-50b82469cf39")
+UNCLASSIFIED_PROJECT_ID = uuid.UUID("e12d3d85-6c5f-5f8a-a2fa-ac35f7ac80c0")
+
+DEFAULT_ACCOUNT_ID = TELEGRAM_MARK_RU_ACCOUNT_ID
+DEFAULT_PROJECT_ID = UNCLASSIFIED_PROJECT_ID
 
 
 class ReplyMode(StrEnum):

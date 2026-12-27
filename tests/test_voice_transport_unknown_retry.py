@@ -74,9 +74,6 @@ def test_exact_retry_is_isolated_atomic_content_free_and_reversible() -> None:
     worker = (root / "app" / "worker" / "telegram_voice_recovery.py").read_text(
         encoding="utf-8"
     )
-    model = (root / "app" / "models" / "domain.py").read_text(
-        encoding="utf-8"
-    )
 
     assert "WITH eligible AS MATERIALIZED" in migration
     assert "scope.candidate_count = 1" in migration
@@ -86,7 +83,7 @@ def test_exact_retry_is_isolated_atomic_content_free_and_reversible() -> None:
     assert "transcription_recovery_generation = :recovery_generation" in migration
     assert 'op.add_column(' in migration
     assert 'op.drop_column(' in migration
-    assert "transcription_recovery_generation" in model
+    assert "transcription_recovery_generation" in TelegramVoiceArchive.__table__.columns
     assert ".limit(2)" in worker
     assert "telegram_voice_recovery_scope_ambiguous" in worker
     assert "archive.transcription_recovery_generation = None" in worker
