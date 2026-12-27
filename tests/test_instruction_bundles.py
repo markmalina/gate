@@ -236,3 +236,87 @@ def test_deployed_alpha_model_v2_bundle_is_feminine_and_context_focused() -> Non
         bundle.system_instructions
     )
     assert "нет доступа к интернету" in bundle.system_instructions
+
+
+def _refresh_test_digest(bundle: Path) -> None:
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["content_sha256"] = _digest(
+        (bundle / "system.md").read_bytes(),
+        (bundle / "policy.json").read_bytes(),
+        (bundle / "evaluations.json").read_bytes(),
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        '{"allowed_capabilities":["no_reply"]}',
+        '{"allowed_capabilities":["no_reply"],"allowed_capabilities":["reply"]}',
+    ],
+)
+def test_policy_cannot_be_overridden_by_a_reviewed_fixture(tmp_path: Path, policy: str) -> None:
+    bundle = _bundle(tmp_path)
+    (bundle / "policy.json").write_text(policy, encoding="utf-8")
+    _refresh_test_digest(bundle)
+    with pytest.raises(InstructionBundleError, match="bundle_policy_invalid"):
+        DeployedInstructionBundleLoader(tmp_path).load("alpha/v1")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("source_repository", None), ("source_path", True), ("revision_key", 42)],
+)
+def test_manifest_identifiers_are_not_coerced(tmp_path: Path, field: str, value: object) -> None:
+    manifest = _bundle(tmp_path) / "manifest.json"
+    payload = json.loads(manifest.read_bytes())
+    payload[field] = value
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(InstructionBundleError, match="bundle_manifest_invalid"):
+        DeployedInstructionBundleLoader(tmp_path).load("alpha/v1")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("input", "  "), ("result_code", None), ("result_code", 1008)],
+)
+def test_evaluations_require_real_text_fields(tmp_path: Path, field: str, value: object) -> None:
+    bundle = _bundle(tmp_path)
+    evaluations = bundle / "evaluations.json"
+    payload = json.loads(evaluations.read_bytes())
+    payload["cases"][0][field] = value
+    evaluations.write_text(json.dumps(payload), encoding="utf-8")
+    _refresh_test_digest(bundle)
+    with pytest.raises(InstructionBundleError, match="bundle_evaluations_invalid"):
+        DeployedInstructionBundleLoader(tmp_path).load("alpha/v1")
+
+
+@pytest.mark.parametrize(
+    "filename", ["manifest.json", "system.md", "policy.json", "evaluations.json"]
+)
+def test_bundle_member_must_belong_to_reviewed_directory(tmp_path: Path, filename: str) -> None:
+    member = _bundle(tmp_path) / filename
+    sibling = member.rename(tmp_path / filename)
+    member.symlink_to(sibling)
+    with pytest.raises(InstructionBundleError, match="bundle_file_unavailable"):
+        DeployedInstructionBundleLoader(tmp_path).load("alpha/v1")
+
+
+@pytest.mark.parametrize(
+    ("folder", "agent", "revision"),
+    [
+        ("alpha_canary_v1", "alpha_group", "alpha-canary-v1"),
+        ("alpha_model_v1", "alpha_group", "alpha-model-v1"),
+        ("alpha_model_v2", "alpha_group", "alpha-model-v2"),
+        ("universal_mayak_v1", "oko", "universal-mayak-v1"),
+        ("universal_mayak_oko_v2", "oko", "universal-mayak-oko-v2"),
+    ],
+)
+def test_offline_fixture_matrix(folder: str, agent: str, revision: str) -> None:
+    root = Path(__file__).parents[1] / "agent_bundles"
+    bundle = DeployedInstructionBundleLoader(root).load(folder)
+    assert bundle.agent_key.value == agent
+    assert bundle.revision.revision_key == revision
+    assert bundle.evaluations
+    assert {case.result.kind.value for case in bundle.evaluations} <= bundle.allowed_capabilities

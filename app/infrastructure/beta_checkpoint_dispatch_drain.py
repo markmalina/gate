@@ -11,6 +11,7 @@ from typing import Protocol
 from app.infrastructure.beta_checkpoint_dispatch import (
     BetaCheckpointDispatchEnvelope,
     BetaCheckpointDispatchError,
+    build_beta_checkpoint_dispatch,
 )
 from app.models.beta_space import BetaCheckpointDispatchIntentModel
 from sqlalchemy import select
@@ -38,6 +39,17 @@ class BetaCheckpointDispatchDrainResult:
     space_id: str | None = None
     accepted_sequence: int | None = None
     error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Claim:
+    workspace_id: uuid.UUID
+    binding_id: uuid.UUID
+    space_id: str
+    accepted_sequence: int
+    wake_generation: int
+    attempt: int
+    lease_expires_at: datetime
 
 
 class SessionFactoryBetaCheckpointDispatchDrain:
@@ -124,172 +136,101 @@ class SessionFactoryBetaCheckpointDispatchDrain:
             intent.attempt_count += 1
             intent.lease_expires_at = observed_at + DISPATCH_LEASE
             intent.updated_at = observed_at
-            space_id = intent.space_id
-            workspace_id = intent.workspace_id
-            binding_id = intent.binding_id
-            accepted_sequence = intent.accepted_sequence
-            wake_generation = intent.wake_generation
-            attempt_count = intent.attempt_count
+            claim = _Claim(
+                intent.workspace_id,
+                intent.binding_id,
+                intent.space_id,
+                intent.accepted_sequence,
+                intent.wake_generation,
+                intent.attempt_count,
+                intent.lease_expires_at,
+            )
 
         try:
+            expected = build_beta_checkpoint_dispatch(
+                space_id=claim.space_id, accepted_sequence=claim.accepted_sequence
+            )
             envelope = await self._dispatcher.dispatch(
-                space_id=space_id,
-                accepted_sequence=accepted_sequence,
+                space_id=claim.space_id, accepted_sequence=claim.accepted_sequence
             )
         except asyncio.CancelledError:
-            await self._unknown(
-                space_id=space_id,
-                workspace_id=workspace_id,
-                binding_id=binding_id,
-                accepted_sequence=accepted_sequence,
-                error_code="beta_checkpoint_dispatch_cancelled",
-                now=observed_at,
+            await self._settle(
+                claim, "unknown", "beta_checkpoint_dispatch_cancelled", now=now
             )
             raise
         except BetaCheckpointDispatchError as exc:
-            if exc.code in _AMBIGUOUS_CODES:
-                await self._unknown(
-                    space_id=space_id,
-                    workspace_id=workspace_id,
-                    binding_id=binding_id,
-                    accepted_sequence=accepted_sequence,
-                    error_code=exc.code,
-                    now=observed_at,
-                )
-                return BetaCheckpointDispatchDrainResult(
-                    "unknown", space_id, accepted_sequence, exc.code
-                )
-            await self._defer(
-                space_id=space_id,
-                workspace_id=workspace_id,
-                binding_id=binding_id,
-                accepted_sequence=accepted_sequence,
-                attempt_count=attempt_count,
-                error_code=exc.code,
-                now=observed_at,
-            )
-            return BetaCheckpointDispatchDrainResult(
-                "deferred", space_id, accepted_sequence, exc.code
-            )
+            disposition = "unknown" if exc.code in _AMBIGUOUS_CODES else "deferred"
+            return await self._settle(claim, disposition, exc.code, now=now)
         except Exception:
-            await self._unknown(
-                space_id=space_id,
-                workspace_id=workspace_id,
-                binding_id=binding_id,
-                accepted_sequence=accepted_sequence,
-                error_code="beta_checkpoint_dispatch_unavailable",
-                now=observed_at,
+            return await self._settle(
+                claim, "unknown", "beta_checkpoint_dispatch_unavailable", now=now
             )
-            return BetaCheckpointDispatchDrainResult(
-                "unknown",
-                space_id,
-                accepted_sequence,
-                "beta_checkpoint_dispatch_unavailable",
+        if envelope != expected:
+            return await self._settle(
+                claim, "unknown", "beta_checkpoint_dispatch_result_mismatch", now=now
             )
+        return await self._settle(claim, "sent", None, now=now)
 
-        if (
-            envelope.space_id != space_id
-            or envelope.accepted_sequence != accepted_sequence
-        ):
-            await self._defer(
-                space_id=space_id,
-                workspace_id=workspace_id,
-                binding_id=binding_id,
-                accepted_sequence=accepted_sequence,
-                attempt_count=attempt_count,
-                error_code="beta_checkpoint_dispatch_result_mismatch",
-                now=observed_at,
-            )
-            return BetaCheckpointDispatchDrainResult(
-                "deferred",
-                space_id,
-                accepted_sequence,
-                "beta_checkpoint_dispatch_result_mismatch",
-            )
-
+    async def _settle(
+        self,
+        claim: _Claim,
+        disposition: str,
+        error_code: str | None,
+        *,
+        now: datetime | None,
+    ) -> BetaCheckpointDispatchDrainResult:
+        # A wake can advance the watermark during the RPC. It cannot transfer
+        # ownership or let a late response overwrite a reaped lease.
         async with self._sessions.begin() as session:
             intent = await session.get(
                 BetaCheckpointDispatchIntentModel,
-                (workspace_id, binding_id),
+                (claim.workspace_id, claim.binding_id),
                 with_for_update=True,
             )
             if intent is None:
                 return BetaCheckpointDispatchDrainResult(
-                    "missing", space_id, accepted_sequence
+                    "missing", claim.space_id, claim.accepted_sequence
                 )
-            intent.dispatched_sequence = max(
-                intent.dispatched_sequence, accepted_sequence
-            )
-            intent.dispatched_wake_generation = max(
-                intent.dispatched_wake_generation,
-                wake_generation,
-            )
-            intent.state = (
-                "pending"
-                if (
+            if (
+                intent.state != "sending"
+                or intent.attempt_count != claim.attempt
+                or intent.lease_expires_at != claim.lease_expires_at
+                or intent.space_id != claim.space_id
+                or intent.accepted_sequence < claim.accepted_sequence
+                or intent.wake_generation < claim.wake_generation
+            ):
+                return BetaCheckpointDispatchDrainResult(
+                    "unknown", claim.space_id, claim.accepted_sequence,
+                    "beta_checkpoint_dispatch_claim_stale",
+                )
+            settled_at = (now or datetime.now(UTC)).astimezone(UTC)
+            if settled_at >= claim.lease_expires_at:
+                disposition = "unknown"
+                error_code = "beta_checkpoint_dispatch_lease_expired"
+            intent.lease_expires_at = None
+            intent.last_error_code = error_code
+            intent.updated_at = settled_at
+            if disposition == "unknown":
+                intent.state = "unknown"
+                intent.settled_at = settled_at
+            elif disposition == "deferred":
+                delay = min(2 ** min(claim.attempt, 10), MAX_BACKOFF_SECONDS)
+                intent.state = "pending"
+                intent.next_attempt_at = settled_at + timedelta(seconds=delay)
+            else:
+                intent.dispatched_sequence = max(
+                    intent.dispatched_sequence, claim.accepted_sequence
+                )
+                intent.dispatched_wake_generation = max(
+                    intent.dispatched_wake_generation, claim.wake_generation
+                )
+                pending = (
                     intent.accepted_sequence > intent.dispatched_sequence
-                    or intent.wake_generation
-                    > intent.dispatched_wake_generation
+                    or intent.wake_generation > intent.dispatched_wake_generation
                 )
-                else "sent"
-            )
-            intent.last_error_code = None
-            intent.next_attempt_at = observed_at
-            intent.lease_expires_at = None
-            intent.settled_at = (
-                observed_at if intent.state == "sent" else None
-            )
-            intent.updated_at = observed_at
+                intent.state = "pending" if pending else "sent"
+                intent.next_attempt_at = settled_at
+                intent.settled_at = None if pending else settled_at
         return BetaCheckpointDispatchDrainResult(
-            "sent", space_id, accepted_sequence
+            disposition, claim.space_id, claim.accepted_sequence, error_code
         )
-
-    async def _defer(
-        self,
-        *,
-        space_id: str,
-        workspace_id: uuid.UUID,
-        binding_id: uuid.UUID,
-        accepted_sequence: int,
-        attempt_count: int,
-        error_code: str,
-        now: datetime,
-    ) -> None:
-        delay = min(2 ** min(attempt_count, 10), MAX_BACKOFF_SECONDS)
-        async with self._sessions.begin() as session:
-            intent = await session.get(
-                BetaCheckpointDispatchIntentModel,
-                (workspace_id, binding_id),
-                with_for_update=True,
-            )
-            if intent is None:
-                return
-            intent.state = "pending"
-            intent.lease_expires_at = None
-            intent.last_error_code = error_code
-            intent.next_attempt_at = now + timedelta(seconds=delay)
-            intent.updated_at = now
-
-    async def _unknown(
-        self,
-        *,
-        space_id: str,
-        workspace_id: uuid.UUID,
-        binding_id: uuid.UUID,
-        accepted_sequence: int,
-        error_code: str,
-        now: datetime,
-    ) -> None:
-        async with self._sessions.begin() as session:
-            intent = await session.get(
-                BetaCheckpointDispatchIntentModel,
-                (workspace_id, binding_id),
-                with_for_update=True,
-            )
-            if intent is None or intent.accepted_sequence < accepted_sequence:
-                return
-            intent.state = "unknown"
-            intent.lease_expires_at = None
-            intent.last_error_code = error_code
-            intent.settled_at = now
-            intent.updated_at = now

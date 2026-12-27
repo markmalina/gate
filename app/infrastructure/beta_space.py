@@ -284,6 +284,9 @@ async def enqueue_beta_checkpoint_dispatch(
 ) -> None:
     """Append one durable wake generation without inventing a Space sequence."""
 
+    # Accumulate new work without erasing evidence of an unresolved dispatch.
+    intent = BetaCheckpointDispatchIntentModel
+    uncertain = intent.state == "unknown"
     excluded = insert(BetaCheckpointDispatchIntentModel).excluded
     await session.execute(
         insert(BetaCheckpointDispatchIntentModel)
@@ -315,18 +318,15 @@ async def enqueue_beta_checkpoint_dispatch(
                     BetaCheckpointDispatchIntentModel.wake_generation + 1
                 ),
                 "state": case(
-                    (
-                        BetaCheckpointDispatchIntentModel.state == "sending",
-                        "sending",
-                    ),
+                    (intent.state.in_(("sending", "unknown")), intent.state),
                     else_="pending",
                 ),
-                "last_error_code": None,
+                "last_error_code": case((uncertain, intent.last_error_code), else_=None),
                 "next_attempt_at": func.least(
                     BetaCheckpointDispatchIntentModel.next_attempt_at,
                     excluded.next_attempt_at,
                 ),
-                "settled_at": None,
+                "settled_at": case((uncertain, intent.settled_at), else_=None),
                 "updated_at": excluded.updated_at,
             },
         )
