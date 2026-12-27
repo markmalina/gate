@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 
+from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.application.alpha_canary import (
@@ -1217,70 +1218,14 @@ async def _run_from_settings(
         raise RuntimeError("DATABASE_URL is required for an enabled Telegram worker")
 
     engine = None
-    if sessions is None:
-        engine = create_async_engine(settings.database_url, pool_pre_ping=True)
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
-        if (
-            settings.gate_become_connector_enabled
-            and settings.gate_become_canary_enabled
-            and settings.gate_become_privacy_mode_confirmed
-            and settings.gate_become_group_capacity == 1
-        ):
-            recovered_registration = await SessionFactoryBecomeRegistrationReplayer(
-                sessions
-            ).requeue_latest(now=datetime.now(UTC))
-            if recovered_registration:
-                logger.info(
-                    "Requeued one durable BECOME registration for controlled intake"
-                )
-            projected_consent = await SessionFactoryBecomeRelationsHandoffBackfiller(
-                sessions
-            ).ensure_one()
-            if projected_consent:
-                logger.info(
-                    "Projected one durable BECOME consent for Relations handoff"
-                )
-            retention = await SessionFactoryBecomeMediaRetention(
-                sessions
-            ).purge_expired(now=datetime.now(UTC))
-            if retention.raw_purged or retention.transcripts_purged:
-                logger.info(
-                    (
-                        "Purged expired BECOME content: "
-                        "raw=%s transcripts=%s"
-                    ),
-                    retention.raw_purged,
-                    retention.transcripts_purged,
-                )
-        if settings.gate_alpha_membership_replay_limit:
-            if (
-                not settings.gate_alpha_connector_enabled
-                or not settings.gate_alpha_canary_enabled
-                or settings.gate_alpha_group_capacity < 2
-            ):
-                raise RuntimeError(
-                    "Alpha membership replay requires the enabled canary "
-                    "and group capacity above one"
-                )
-            async with sessions() as replay_session:
-                replayed = await SqlAlphaCapacityDeadLetterReplayer(
-                    replay_session
-                ).requeue(
-                    bot_key=TelegramConnectorKey.ALPHA_GROUP.value,
-                    now=datetime.now(UTC),
-                    limit=settings.gate_alpha_membership_replay_limit,
-                )
-            if replayed:
-                logger.info(
-                    "Requeued bounded Alpha membership capacity failures: count=%s",
-                    replayed,
-                )
+        if sessions is None:
+            engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+        await _prepare_telegram_tick(settings, sessions)
         identity_reader = SessionFactoryTelegramIngressIdentityReader(sessions)
         canonical_store = SessionFactoryCanonicalIngressStore(sessions)
-        business_text_parity = SessionFactoryTelegramBusinessTextParityObserver(
-            sessions
-        )
+        business_text_parity = SessionFactoryTelegramBusinessTextParityObserver(sessions)
         business_text_inbox = SessionFactoryTelegramBusinessTextInboxProjector(sessions)
         if (
             settings.gate_alpha_canary_enabled
@@ -1291,673 +1236,15 @@ async def _run_from_settings(
             or settings.gate_telegram_voice_archive_enabled
         ):
             async with build_telegram_http_client() as http_client:
-                if (
-                    settings.gate_become_connector_enabled
-                    and settings.gate_become_canary_enabled
-                    and settings.gate_become_privacy_mode_confirmed
-                    and settings.gate_become_group_capacity == 1
-                ):
-                    delivered_consent = (
-                        await SessionFactoryBecomeRelationsHandoffDeliverer(
-                            sessions,
-                            http_client=http_client,
-                        ).deliver_one()
-                    )
-                    if delivered_consent:
-                        logger.info(
-                            "Delivered one BECOME consent handoff to Relations"
-                        )
-                alpha_canary = None
-                if settings.gate_alpha_canary_enabled:
-                    telegram = TelegramClient(
-                        credential=settings.telegram_alpha_bot_token.get_secret_value(),
-                        api_base_url=os.getenv(
-                            "TELEGRAM_API_BASE_URL", "https://api.telegram.org"
-                        ),
-                        http_client=http_client,
-                    )
-                    alpha_canary = ProcessAlphaCanaryUpdateService(
-                        store=SessionFactoryAlphaCanaryStore(
-                            sessions,
-                            group_capacity=settings.gate_alpha_group_capacity,
-                        ),
-                        shadow=ProcessAlphaShadowMessageService(
-                            port=SessionFactoryAlphaShadowTurnRepository(
-                                sessions,
-                                verified_model_shadow_enabled=True,
-                            ),
-                            bundle_loader=DeployedInstructionBundleLoader(
-                                Path(settings.gate_agent_bundle_root)
-                            ),
-                            runtime_factory=ConfiguredAlphaRuntimeFactory(
-                                http_client=http_client,
-                                api_key=settings.openai_api_key.get_secret_value(),
-                                api_base_url=settings.openai_api_base_url,
-                                model_runtime_enabled=settings.gate_alpha_model_runtime_enabled,
-                                model_data_gate_approved=(
-                                    settings.gate_alpha_model_data_gate_approved
-                                ),
-                                max_output_tokens=(
-                                    settings.gate_alpha_model_max_output_tokens
-                                ),
-                                timeout_seconds=settings.gate_alpha_model_timeout_seconds,
-                            ),
-                        ),
-                        delivery=DeliverAlphaGrantService(
-                            store=SessionFactoryAlphaDeliveryStore(sessions),
-                            telegram=TelegramClientAlphaTextAdapter(telegram),
-                        ),
-                    )
-                beta_canary = None
-                if settings.gate_beta_canary_enabled:
-                    beta_telegram = TelegramClient(
-                        credential=settings.telegram_beta_bot_token.get_secret_value(),
-                        api_base_url=os.getenv(
-                            "TELEGRAM_API_BASE_URL", "https://api.telegram.org"
-                        ),
-                        http_client=http_client,
-                    )
-                    beta_canary = ProcessAlphaCanaryUpdateService(
-                        store=SessionFactoryAlphaCanaryStore(
-                            sessions,
-                            group_capacity=settings.gate_beta_group_capacity,
-                            pinned_installation_key=_optional_installation_key(
-                                settings.gate_beta_installation_key
-                            ),
-                        ),
-                        shadow=ProcessAlphaShadowMessageService(
-                            port=SessionFactoryAlphaShadowTurnRepository(
-                                sessions,
-                                verified_model_shadow_enabled=True,
-                            ),
-                            bundle_loader=DeployedInstructionBundleLoader(
-                                Path(settings.gate_agent_bundle_root)
-                            ),
-                            runtime_factory=ConfiguredAlphaRuntimeFactory(
-                                http_client=http_client,
-                                api_key=settings.openai_api_key.get_secret_value(),
-                                api_base_url=settings.openai_api_base_url,
-                                model_runtime_enabled=settings.gate_alpha_model_runtime_enabled,
-                                model_data_gate_approved=(
-                                    settings.gate_alpha_model_data_gate_approved
-                                ),
-                                max_output_tokens=(
-                                    settings.gate_alpha_model_max_output_tokens
-                                ),
-                                timeout_seconds=settings.gate_alpha_model_timeout_seconds,
-                            ),
-                        ),
-                        delivery=DeliverAlphaGrantService(
-                            store=SessionFactoryAlphaDeliveryStore(sessions),
-                            telegram=TelegramClientAlphaTextAdapter(beta_telegram),
-                        ),
-                        connector_key=TelegramConnectorKey.BETA_GROUP.value,
-                        disclosure_prefix=BETA_DISCLOSURE_PREFIX,
-                    )
-                become_canary = None
-                become_review = None
-                become_program_review = None
-                become_learner = None
-                if settings.gate_become_canary_enabled:
-                    become_telegram = TelegramClient(
-                        credential=settings.telegram_become_bot_token.get_secret_value(),
-                        api_base_url=os.getenv(
-                            "TELEGRAM_API_BASE_URL", "https://api.telegram.org"
-                        ),
-                        http_client=http_client,
-                    )
-                    become_canary = ProcessAlphaCanaryUpdateService(
-                        store=SessionFactoryAlphaCanaryStore(
-                            sessions,
-                            group_capacity=settings.gate_become_group_capacity,
-                        ),
-                        shadow=ProcessAlphaShadowMessageService(
-                            port=SessionFactoryAlphaShadowTurnRepository(
-                                sessions,
-                                verified_model_shadow_enabled=False,
-                            ),
-                            bundle_loader=DeployedInstructionBundleLoader(
-                                Path(settings.gate_agent_bundle_root)
-                            ),
-                            runtime_factory=ConfiguredAlphaRuntimeFactory(
-                                http_client=http_client,
-                                api_key="",
-                                api_base_url=settings.openai_api_base_url,
-                                model_runtime_enabled=False,
-                                model_data_gate_approved=False,
-                                max_output_tokens=1,
-                                timeout_seconds=settings.gate_alpha_model_timeout_seconds,
-                            ),
-                        ),
-                        delivery=DeliverAlphaGrantService(
-                            store=SessionFactoryAlphaDeliveryStore(sessions),
-                            telegram=TelegramClientAlphaTextAdapter(become_telegram),
-                        ),
-                        connector_key=TelegramConnectorKey.BECOME_GROUP.value,
-                    )
-                    become_presence = TelegramBecomeOwnerPresence(
-                        bot_token=(
-                            settings.telegram_become_bot_token.get_secret_value()
-                        ),
-                        http_client=http_client,
-                    )
-                    subject_pepper = (
-                        settings.telegram_become_webhook_secret.get_secret_value()
-                    )
-                    become_intake = ProcessBecomeRegistrationService(
-                        store=SessionFactoryBecomeControlledIntakeStore(sessions),
-                        presence=become_presence,
-                        subject_pepper=subject_pepper,
-                    )
-                    become_consent = ProcessBecomeConsentService(
-                        store=SessionFactoryBecomeControlledConsentStore(sessions),
-                        presence=become_presence,
-                        subject_pepper=subject_pepper,
-                    )
-                    review_store = SessionFactoryPilotTranscriptReviewStore(
-                        sessions
-                    )
-                    become_review = ProcessPilotTranscriptReviewUpdate(
-                        store=review_store,
-                        telegram=become_telegram,
-                        identity_pepper=subject_pepper,
-                        enabled=settings.gate_become_pilot_slice1_enabled,
-                    )
-                    program_store = SessionFactoryProgramDraftStore(sessions)
-                    slice3_store = SessionFactoryLearnerInvitationStore(sessions)
-                    become_learner = (
-                        ProcessSlice3Update(
-                            store=slice3_store,
-                            identity_pepper=subject_pepper,
-                            workspace_key=settings.gate_workspace_id,
-                            become_space_ref=(
-                                settings.gate_become_pilot_slice3_space_ref
-                            ),
-                            bot_installation_identity=(
-                                settings
-                                .gate_become_pilot_slice3_bot_installation_identity
-                            ),
-                            enabled=True,
-                            data_gate_approved=(
-                                settings
-                                .gate_become_pilot_slice3_data_gate_approved
-                            ),
-                        )
-                        if settings.gate_become_pilot_slice3_enabled
-                        else None
-                    )
-                    become_program_review = (
-                        ProcessPilotProgramReviewUpdate(
-                            store=program_store,
-                            telegram=become_telegram,
-                            identity_pepper=subject_pepper,
-                            enabled=True,
-                        )
-                        if settings.gate_become_pilot_slice2_enabled
-                        else None
-                    )
-                    become_media = ProcessBecomeMediaService(
-                        store=SessionFactoryBecomeMediaStore(sessions),
-                        downloader=TelegramBecomeMediaDownloader(
-                            bot_token=(
-                                settings.telegram_become_bot_token
-                                .get_secret_value()
-                            ),
-                            http_client=http_client,
-                            api_base_url=os.getenv(
-                                "TELEGRAM_API_BASE_URL",
-                                "https://api.telegram.org",
-                            ),
-                        ),
-                        presence=become_presence,
-                        subject_pepper=subject_pepper,
-                    )
-                    try:
-                        correlation = await (
-                            SessionFactoryBecomeVoiceChainStore(
-                                sessions
-                            ).reconcile_one(
-                                workspace_key=settings.gate_workspace_id,
-                                prepared_at=datetime.now(UTC),
-                            )
-                        )
-                    except BecomeControlledIntakeError as exc:
-                        logger.warning(
-                            "BECOME voice correlation blocked: code=%s",
-                            exc.code,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            (
-                                "BECOME voice correlation deferred: "
-                                "error_type=%s"
-                            ),
-                            exc.__class__.__name__,
-                        )
-                    else:
-                        if correlation is not None:
-                            logger.info(
-                                (
-                                    "BECOME voice correlation ready: "
-                                    "duplicate=%s slots=%s"
-                                ),
-                                correlation.duplicate,
-                                correlation.slot_count,
-                            )
-                    try:
-                        api_key = settings.openai_api_key.get_secret_value()
-                        transcription_result = await (
-                            ProcessBecomeVoiceTranscriptionService(
-                                store=(
-                                    SessionFactoryBecomeVoiceTranscriptionStore(
-                                        sessions
-                                    )
-                                ),
-                                normalizer=TelegramVoiceNormalizer(),
-                                budget=SqlBillingBudgetService(sessions),
-                                speech_to_text=OpenAITranscriptionClient(
-                                    config=OpenAITranscriptionConfig(
-                                        api_key=api_key,
-                                        enabled=(
-                                            settings
-                                            .gate_become_pilot_slice1_enabled
-                                            and settings
-                                            .gate_become_pilot_slice1_provider_max_calls
-                                            == 1
-                                            and settings
-                                            .gate_become_voice_transcription_enabled
-                                            and settings
-                                            .gate_become_voice_transcription_data_gate_approved
-                                            and settings
-                                            .gate_become_voice_transcription_max_calls
-                                            == 1
-                                            and bool(api_key)
-                                        ),
-                                        model=(
-                                            settings
-                                            .gate_become_voice_transcription_model
-                                        ),
-                                        base_url=settings.openai_api_base_url,
-                                        timeout_seconds=(
-                                            settings
-                                            .gate_become_voice_transcription_timeout_seconds
-                                        ),
-                                    ),
-                                    http=http_client,
-                                ),
-                                workspace_key=settings.gate_workspace_id,
-                                model=(
-                                    settings
-                                    .gate_become_voice_transcription_model
-                                ),
-                                language=(
-                                    settings
-                                    .gate_become_voice_transcription_language
-                                ),
-                                reserve_microusd_per_second=(
-                                    settings
-                                    .gate_become_voice_transcription_reserve_microusd_per_second
-                                ),
-                                enabled=(
-                                    settings
-                                    .gate_become_voice_transcription_enabled
-                                ),
-                                data_gate_approved=(
-                                    settings
-                                    .gate_become_voice_transcription_data_gate_approved
-                                ),
-                                max_calls=(
-                                    settings
-                                    .gate_become_voice_transcription_max_calls
-                                ),
-                                slice1_enabled=(
-                                    settings.gate_become_pilot_slice1_enabled
-                                ),
-                                slice1_provider_max_calls=(
-                                    settings
-                                    .gate_become_pilot_slice1_provider_max_calls
-                                ),
-                            ).run_once(now=datetime.now(UTC))
-                        )
-                    except BecomeControlledIntakeError as exc:
-                        logger.warning(
-                            "BECOME voice transcription blocked: code=%s",
-                            exc.code,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            (
-                                "BECOME voice transcription deferred: "
-                                "error_type=%s"
-                            ),
-                            exc.__class__.__name__,
-                        )
-                    else:
-                        if transcription_result.disposition != "disabled":
-                            logger.info(
-                                (
-                                    "BECOME voice transcription state: "
-                                    "disposition=%s reconciliation=%s"
-                                ),
-                                transcription_result.disposition,
-                                transcription_result.reconciliation_required,
-                            )
-                    try:
-                        chain_result = await SessionFactoryBecomeI4Executor(
-                            sessions,
-                            http_client=http_client,
-                            enabled=(
-                                settings.gate_become_i4_chain_execution_enabled
-                            ),
-                        ).run_once(
-                            workspace_key=settings.gate_workspace_id,
-                            now=datetime.now(UTC),
-                        )
-                    except BecomeControlledIntakeError as exc:
-                        logger.warning(
-                            "BECOME I4 chain blocked: code=%s",
-                            exc.code,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "BECOME I4 chain deferred: error_type=%s",
-                            exc.__class__.__name__,
-                        )
-                    else:
-                        if chain_result.disposition != "disabled":
-                            logger.info(
-                                (
-                                    "BECOME I4 chain state: disposition=%s "
-                                    "stage=%s attempted=%s reconciliation=%s"
-                                ),
-                                chain_result.disposition,
-                                (
-                                    chain_result.stage.value
-                                    if chain_result.stage is not None
-                                    else "none"
-                                ),
-                                chain_result.attempted,
-                                chain_result.reconciliation_required,
-                            )
-                    try:
-                        recovery_result = (
-                            await SessionFactoryBecomeI4RecoveryExecutor(
-                                sessions,
-                                http_client=http_client,
-                                enabled=(
-                                    settings
-                                    .gate_become_i4_recovery_execution_enabled
-                                ),
-                                max_posts=(
-                                    settings.gate_become_i4_recovery_max_posts
-                                ),
-                            ).run_once(
-                                workspace_key=settings.gate_workspace_id,
-                                now=datetime.now(UTC),
-                            )
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "BECOME I4 recovery deferred: error_type=%s",
-                            exc.__class__.__name__,
-                        )
-                    else:
-                        if recovery_result.disposition != "disabled":
-                            logger.info(
-                                (
-                                    "BECOME I4 recovery state: "
-                                    "disposition=%s stage=%s attempted=%s "
-                                    "reconciliation=%s"
-                                ),
-                                recovery_result.disposition,
-                                (
-                                    recovery_result.stage.value
-                                    if recovery_result.stage is not None
-                                    else "none"
-                                ),
-                                recovery_result.attempted,
-                                recovery_result.reconciliation_required,
-                            )
-                    try:
-                        program_purged = await program_store.purge_expired(
-                            now=datetime.now(UTC)
-                        )
-                        if program_purged:
-                            logger.info(
-                                "Purged expired BECOME program bodies: count=%s",
-                                program_purged,
-                            )
-                        api_key = settings.openai_api_key.get_secret_value()
-                        program_result = await ProcessConfirmedTranscriptToProgramDraft(
-                            store=program_store,
-                            provider=OpenAIProgramDraftProvider(
-                                http_client=http_client,
-                                api_key=api_key,
-                                model=settings.gate_become_pilot_slice2_model,
-                                api_base_url=settings.openai_api_base_url,
-                                max_output_tokens=(
-                                    settings
-                                    .gate_become_pilot_slice2_max_output_tokens
-                                ),
-                                timeout_seconds=(
-                                    settings
-                                    .gate_become_pilot_slice2_timeout_seconds
-                                ),
-                                enabled=(
-                                    settings.gate_become_pilot_slice2_enabled
-                                    and settings
-                                    .gate_become_pilot_slice2_provider_max_calls
-                                    == 1
-                                    and bool(api_key)
-                                ),
-                                data_gate_approved=(
-                                    settings
-                                    .gate_become_pilot_slice2_data_gate_approved
-                                ),
-                            ),
-                            workspace_key=settings.gate_workspace_id,
-                            provider_model=settings.gate_become_pilot_slice2_model,
-                            enabled=settings.gate_become_pilot_slice2_enabled,
-                            provider_max_calls=(
-                                settings
-                                .gate_become_pilot_slice2_provider_max_calls
-                            ),
-                        ).run_once(now=datetime.now(UTC))
-                        if program_result is not ProgramDraftDisposition.IDLE:
-                            logger.info(
-                                "BECOME program draft state: disposition=%s",
-                                program_result.value,
-                            )
-                        program_delivery = await DeliverPilotProgramDraft(
-                            store=program_store,
-                            telegram=become_telegram,
-                            enabled=settings.gate_become_pilot_slice2_enabled,
-                            max_operations=(
-                                settings.gate_become_pilot_slice2_max_operations
-                            ),
-                        ).run_once(now=datetime.now(UTC))
-                        if program_delivery != "idle":
-                            logger.info(
-                                "BECOME program delivery state: disposition=%s",
-                                program_delivery,
-                            )
-                        if become_learner is not None:
-                            slice3_delivery = await DeliverSlice3(
-                                store=slice3_store,
-                                telegram=become_telegram,
-                                enabled=(
-                                    settings
-                                    .gate_become_pilot_slice3_delivery_enabled
-                                ),
-                                max_sends=(
-                                    settings
-                                    .gate_become_pilot_slice3_max_telegram_sends
-                                ),
-                            ).run_once(now=datetime.now(UTC))
-                            if slice3_delivery not in {"idle", "disabled"}:
-                                logger.info(
-                                    "BECOME Slice 3 delivery state: disposition=%s",
-                                    slice3_delivery,
-                                )
-                            slice3_relations = await PostSlice3Relations(
-                                store=slice3_store,
-                                relations=HttpSlice3RelationsClient(
-                                    http_client=http_client,
-                                    endpoint=(
-                                        settings
-                                        .gate_become_pilot_slice3_relations_url
-                                    ),
-                                    enabled=(
-                                        settings
-                                        .gate_become_pilot_slice3_relations_enabled
-                                    ),
-                                ),
-                                enabled=(
-                                    settings
-                                    .gate_become_pilot_slice3_relations_enabled
-                                ),
-                                max_posts=(
-                                    settings
-                                    .gate_become_pilot_slice3_max_relations_posts
-                                ),
-                            ).run_once(now=datetime.now(UTC))
-                            if slice3_relations not in {"idle", "disabled"}:
-                                logger.info(
-                                    "BECOME Slice 3 Relations state: disposition=%s",
-                                    slice3_relations,
-                                )
-                    except BecomeControlledIntakeError as exc:
-                        logger.warning(
-                            "BECOME program draft blocked: code=%s",
-                            exc.code,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "BECOME program draft deferred: error_type=%s",
-                            exc.__class__.__name__,
-                        )
-                    try:
-                        review_delivery = await DeliverPilotTranscriptReview(
-                            store=review_store,
-                            telegram=become_telegram,
-                            enabled=settings.gate_become_pilot_slice1_enabled,
-                            max_operations=(
-                                settings.gate_become_pilot_slice1_max_operations
-                            ),
-                        ).run_once(now=datetime.now(UTC))
-                    except BecomeControlledIntakeError as exc:
-                        logger.warning(
-                            "BECOME Pilot delivery blocked: code=%s",
-                            exc.code,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "BECOME Pilot delivery deferred: error_type=%s",
-                            exc.__class__.__name__,
-                        )
-                    else:
-                        if review_delivery != "disabled":
-                            logger.info(
-                                "BECOME Pilot delivery state: disposition=%s",
-                                review_delivery,
-                            )
-                    try:
-                        prompt_result = await (
-                            DeliverBecomeMediaPromptService(
-                                store=SessionFactoryBecomeMediaPromptStore(
-                                    sessions
-                                ),
-                                presence=become_presence,
-                                telegram=(
-                                    TelegramClientBecomeMediaPromptAdapter(
-                                        become_telegram
-                                    )
-                                ),
-                            ).execute(
-                                workspace_key=settings.gate_workspace_id,
-                                now=datetime.now(UTC),
-                            )
-                        )
-                    except BecomeControlledIntakeError as exc:
-                        logger.warning(
-                            "BECOME media prompt blocked: code=%s",
-                            exc.code,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            (
-                                "BECOME media prompt deferred: "
-                                "error_type=%s"
-                            ),
-                            exc.__class__.__name__,
-                        )
-                    else:
-                        if prompt_result.sent:
-                            logger.info(
-                                (
-                                    "BECOME media reply prompt ready: "
-                                    "duplicate=%s"
-                                ),
-                                prompt_result.duplicate,
-                            )
-                else:
-                    become_intake = None
-                    become_consent = None
-                    become_media = None
-                universal_mayak = None
-                universal_mayak_delivery = None
-                if settings.gate_universal_mayak_runtime_enabled:
-                    bundle = DeployedInstructionBundleLoader(
-                        Path(settings.gate_agent_bundle_root)
-                    ).load("universal_mayak_oko_v2")
-                    model = build_configured_universal_mayak_model(
-                        bundle=bundle,
-                        http_client=http_client,
-                        api_key=settings.openai_api_key.get_secret_value(),
-                        api_base_url=settings.openai_api_base_url,
-                        model_profile=(
-                            settings.gate_universal_mayak_model_profile
-                        ),
-                        runtime_enabled=(
-                            settings.gate_universal_mayak_runtime_enabled
-                        ),
-                        data_gate_approved=(
-                            settings.gate_universal_mayak_model_data_gate_approved
-                        ),
-                        max_output_tokens=(
-                            settings.gate_universal_mayak_max_output_tokens
-                        ),
-                        timeout_seconds=(
-                            settings.gate_universal_mayak_timeout_seconds
-                        ),
-                    )
-                    business_telegram = TelegramClient(
-                        credential=settings.telegram_bot_token,
-                        api_base_url=os.getenv(
-                            "TELEGRAM_API_BASE_URL", "https://api.telegram.org"
-                        ),
-                        http_client=http_client,
-                    )
-                    universal_mayak_delivery = (
-                        TelegramBusinessUniversalMayakDelivery(
-                            sessions=sessions,
-                            telegram=business_telegram,
-                            enabled=settings.gate_universal_mayak_delivery_enabled,
-                        )
-                    )
-                    universal_mayak = ProcessUniversalMayakPrivateMessageService(
-                        bindings=SessionFactoryApprovedPrivateBindingResolver(
-                            sessions
-                        ),
-                        mayak=ProcessUniversalMayakDemoService(
-                            store=SessionFactoryUniversalMayakDemoStore(
-                                sessions
-                            ),
-                            model=model,
-                            delivery=universal_mayak_delivery,
-
-                        ),
-                    )
+                await _deliver_become_consent(settings, sessions, http_client)
+                alpha_canary = _build_alpha_canary(settings, sessions, http_client)
+                beta_canary = _build_beta_canary(settings, sessions, http_client)
+                become = await _build_become_services(settings, sessions, http_client)
+                universal_mayak, universal_mayak_delivery = _build_universal_mayak(
+                    settings,
+                    sessions,
+                    http_client,
+                )
                 voice_archive, voice_updates = build_telegram_voice_services(
                     settings=settings,
                     sessions=sessions,
@@ -1971,13 +1258,13 @@ async def _run_from_settings(
                         canonical_store=canonical_store,
                         alpha_canary=alpha_canary,
                         beta_canary=beta_canary,
-                        become_canary=become_canary,
-                        become_intake=become_intake,
-                        become_consent=become_consent,
-                        become_media=become_media,
-                        become_program_review=become_program_review,
-                        become_learner=become_learner,
-                        become_review=become_review,
+                        become_canary=become.canary,
+                        become_intake=become.intake,
+                        become_consent=become.consent,
+                        become_media=become.media,
+                        become_program_review=become.program_review,
+                        become_learner=become.learner,
+                        become_review=become.review,
                         business_text_parity=business_text_parity,
                         business_text_inbox=business_text_inbox,
                         universal_mayak=universal_mayak,
@@ -1988,9 +1275,7 @@ async def _run_from_settings(
                             SqlTelegramQueueMaintenance(session)
                         ),
                         stale_recovery=(
-                            RecoverStaleTelegramClaimsService(
-                                SqlTelegramQueueMaintenance(session)
-                            )
+                            RecoverStaleTelegramClaimsService(SqlTelegramQueueMaintenance(session))
                             if (
                                 settings.gate_telegram_voice_archive_enabled
                                 and settings.gate_telegram_voice_transcription_enabled
@@ -2017,6 +1302,662 @@ async def _run_from_settings(
     finally:
         if engine is not None:
             await engine.dispose()
+
+
+async def _prepare_telegram_tick(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    if (
+        settings.gate_become_connector_enabled
+        and settings.gate_become_canary_enabled
+        and settings.gate_become_privacy_mode_confirmed
+        and settings.gate_become_group_capacity == 1
+    ):
+        recovered_registration = await SessionFactoryBecomeRegistrationReplayer(
+            sessions
+        ).requeue_latest(now=datetime.now(UTC))
+        if recovered_registration:
+            logger.info("Requeued one durable BECOME registration for controlled intake")
+        projected_consent = await SessionFactoryBecomeRelationsHandoffBackfiller(
+            sessions
+        ).ensure_one()
+        if projected_consent:
+            logger.info("Projected one durable BECOME consent for Relations handoff")
+        retention = await SessionFactoryBecomeMediaRetention(sessions).purge_expired(
+            now=datetime.now(UTC)
+        )
+        if retention.raw_purged or retention.transcripts_purged:
+            logger.info(
+                ("Purged expired BECOME content: raw=%s transcripts=%s"),
+                retention.raw_purged,
+                retention.transcripts_purged,
+            )
+    if settings.gate_alpha_membership_replay_limit:
+        if (
+            not settings.gate_alpha_connector_enabled
+            or not settings.gate_alpha_canary_enabled
+            or settings.gate_alpha_group_capacity < 2
+        ):
+            raise RuntimeError(
+                "Alpha membership replay requires the enabled canary and group capacity above one"
+            )
+        async with sessions() as replay_session:
+            replayed = await SqlAlphaCapacityDeadLetterReplayer(replay_session).requeue(
+                bot_key=TelegramConnectorKey.ALPHA_GROUP.value,
+                now=datetime.now(UTC),
+                limit=settings.gate_alpha_membership_replay_limit,
+            )
+        if replayed:
+            logger.info(
+                "Requeued bounded Alpha membership capacity failures: count=%s",
+                replayed,
+            )
+
+
+async def _deliver_become_consent(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    http_client: AsyncClient,
+) -> None:
+    if (
+        settings.gate_become_connector_enabled
+        and settings.gate_become_canary_enabled
+        and settings.gate_become_privacy_mode_confirmed
+        and settings.gate_become_group_capacity == 1
+    ):
+        delivered_consent = await SessionFactoryBecomeRelationsHandoffDeliverer(
+            sessions,
+            http_client=http_client,
+        ).deliver_one()
+        if delivered_consent:
+            logger.info("Delivered one BECOME consent handoff to Relations")
+
+
+def _build_alpha_canary(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    http_client: AsyncClient,
+) -> ProcessAlphaCanaryUpdateService | None:
+    alpha_canary = None
+    if settings.gate_alpha_canary_enabled:
+        telegram = TelegramClient(
+            credential=settings.telegram_alpha_bot_token.get_secret_value(),
+            api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
+            http_client=http_client,
+        )
+        alpha_canary = ProcessAlphaCanaryUpdateService(
+            store=SessionFactoryAlphaCanaryStore(
+                sessions,
+                group_capacity=settings.gate_alpha_group_capacity,
+            ),
+            shadow=ProcessAlphaShadowMessageService(
+                port=SessionFactoryAlphaShadowTurnRepository(
+                    sessions,
+                    verified_model_shadow_enabled=True,
+                ),
+                bundle_loader=DeployedInstructionBundleLoader(
+                    Path(settings.gate_agent_bundle_root)
+                ),
+                runtime_factory=ConfiguredAlphaRuntimeFactory(
+                    http_client=http_client,
+                    api_key=settings.openai_api_key.get_secret_value(),
+                    api_base_url=settings.openai_api_base_url,
+                    model_runtime_enabled=settings.gate_alpha_model_runtime_enabled,
+                    model_data_gate_approved=(settings.gate_alpha_model_data_gate_approved),
+                    max_output_tokens=(settings.gate_alpha_model_max_output_tokens),
+                    timeout_seconds=settings.gate_alpha_model_timeout_seconds,
+                ),
+            ),
+            delivery=DeliverAlphaGrantService(
+                store=SessionFactoryAlphaDeliveryStore(sessions),
+                telegram=TelegramClientAlphaTextAdapter(telegram),
+            ),
+        )
+    return alpha_canary
+
+
+def _build_beta_canary(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    http_client: AsyncClient,
+) -> ProcessAlphaCanaryUpdateService | None:
+    beta_canary = None
+    if settings.gate_beta_canary_enabled:
+        beta_telegram = TelegramClient(
+            credential=settings.telegram_beta_bot_token.get_secret_value(),
+            api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
+            http_client=http_client,
+        )
+        beta_canary = ProcessAlphaCanaryUpdateService(
+            store=SessionFactoryAlphaCanaryStore(
+                sessions,
+                group_capacity=settings.gate_beta_group_capacity,
+                pinned_installation_key=_optional_installation_key(
+                    settings.gate_beta_installation_key
+                ),
+            ),
+            shadow=ProcessAlphaShadowMessageService(
+                port=SessionFactoryAlphaShadowTurnRepository(
+                    sessions,
+                    verified_model_shadow_enabled=True,
+                ),
+                bundle_loader=DeployedInstructionBundleLoader(
+                    Path(settings.gate_agent_bundle_root)
+                ),
+                runtime_factory=ConfiguredAlphaRuntimeFactory(
+                    http_client=http_client,
+                    api_key=settings.openai_api_key.get_secret_value(),
+                    api_base_url=settings.openai_api_base_url,
+                    model_runtime_enabled=settings.gate_alpha_model_runtime_enabled,
+                    model_data_gate_approved=(settings.gate_alpha_model_data_gate_approved),
+                    max_output_tokens=(settings.gate_alpha_model_max_output_tokens),
+                    timeout_seconds=settings.gate_alpha_model_timeout_seconds,
+                ),
+            ),
+            delivery=DeliverAlphaGrantService(
+                store=SessionFactoryAlphaDeliveryStore(sessions),
+                telegram=TelegramClientAlphaTextAdapter(beta_telegram),
+            ),
+            connector_key=TelegramConnectorKey.BETA_GROUP.value,
+            disclosure_prefix=BETA_DISCLOSURE_PREFIX,
+        )
+    return beta_canary
+
+
+@dataclass(frozen=True, slots=True)
+class _BecomeServices:
+    canary: ProcessAlphaCanaryUpdateService | None = None
+    intake: ProcessBecomeRegistrationService | None = None
+    consent: ProcessBecomeConsentService | None = None
+    media: ProcessBecomeMediaService | None = None
+    program_review: ProcessPilotProgramReviewUpdate | None = None
+    learner: ProcessSlice3Update | None = None
+    review: ProcessPilotTranscriptReviewUpdate | None = None
+
+
+async def _build_become_services(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    http_client: AsyncClient,
+) -> _BecomeServices:
+    if not settings.gate_become_canary_enabled:
+        return _BecomeServices()
+    become_telegram = TelegramClient(
+        credential=settings.telegram_become_bot_token.get_secret_value(),
+        api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
+        http_client=http_client,
+    )
+    become_canary = ProcessAlphaCanaryUpdateService(
+        store=SessionFactoryAlphaCanaryStore(
+            sessions,
+            group_capacity=settings.gate_become_group_capacity,
+        ),
+        shadow=ProcessAlphaShadowMessageService(
+            port=SessionFactoryAlphaShadowTurnRepository(
+                sessions,
+                verified_model_shadow_enabled=False,
+            ),
+            bundle_loader=DeployedInstructionBundleLoader(Path(settings.gate_agent_bundle_root)),
+            runtime_factory=ConfiguredAlphaRuntimeFactory(
+                http_client=http_client,
+                api_key="",
+                api_base_url=settings.openai_api_base_url,
+                model_runtime_enabled=False,
+                model_data_gate_approved=False,
+                max_output_tokens=1,
+                timeout_seconds=settings.gate_alpha_model_timeout_seconds,
+            ),
+        ),
+        delivery=DeliverAlphaGrantService(
+            store=SessionFactoryAlphaDeliveryStore(sessions),
+            telegram=TelegramClientAlphaTextAdapter(become_telegram),
+        ),
+        connector_key=TelegramConnectorKey.BECOME_GROUP.value,
+    )
+    become_presence = TelegramBecomeOwnerPresence(
+        bot_token=(settings.telegram_become_bot_token.get_secret_value()),
+        http_client=http_client,
+    )
+    subject_pepper = settings.telegram_become_webhook_secret.get_secret_value()
+    become_intake = ProcessBecomeRegistrationService(
+        store=SessionFactoryBecomeControlledIntakeStore(sessions),
+        presence=become_presence,
+        subject_pepper=subject_pepper,
+    )
+    become_consent = ProcessBecomeConsentService(
+        store=SessionFactoryBecomeControlledConsentStore(sessions),
+        presence=become_presence,
+        subject_pepper=subject_pepper,
+    )
+    review_store = SessionFactoryPilotTranscriptReviewStore(sessions)
+    become_review = ProcessPilotTranscriptReviewUpdate(
+        store=review_store,
+        telegram=become_telegram,
+        identity_pepper=subject_pepper,
+        enabled=settings.gate_become_pilot_slice1_enabled,
+    )
+    program_store = SessionFactoryProgramDraftStore(sessions)
+    slice3_store = SessionFactoryLearnerInvitationStore(sessions)
+    become_learner = (
+        ProcessSlice3Update(
+            store=slice3_store,
+            identity_pepper=subject_pepper,
+            workspace_key=settings.gate_workspace_id,
+            become_space_ref=(settings.gate_become_pilot_slice3_space_ref),
+            bot_installation_identity=(settings.gate_become_pilot_slice3_bot_installation_identity),
+            enabled=True,
+            data_gate_approved=(settings.gate_become_pilot_slice3_data_gate_approved),
+        )
+        if settings.gate_become_pilot_slice3_enabled
+        else None
+    )
+    become_program_review = (
+        ProcessPilotProgramReviewUpdate(
+            store=program_store,
+            telegram=become_telegram,
+            identity_pepper=subject_pepper,
+            enabled=True,
+        )
+        if settings.gate_become_pilot_slice2_enabled
+        else None
+    )
+    become_media = ProcessBecomeMediaService(
+        store=SessionFactoryBecomeMediaStore(sessions),
+        downloader=TelegramBecomeMediaDownloader(
+            bot_token=(settings.telegram_become_bot_token.get_secret_value()),
+            http_client=http_client,
+            api_base_url=os.getenv(
+                "TELEGRAM_API_BASE_URL",
+                "https://api.telegram.org",
+            ),
+        ),
+        presence=become_presence,
+        subject_pepper=subject_pepper,
+    )
+
+    # Keep each failure boundary intact. Never schedule these steps in parallel.
+    await _correlate_become_voice(settings, sessions)
+    await _transcribe_become_voice(settings, sessions, http_client)
+    await _run_become_chain(settings, sessions, http_client)
+    await _recover_become_chain(settings, sessions, http_client)
+    await _run_become_program(
+        settings,
+        http_client,
+        become_telegram,
+        program_store,
+        slice3_store,
+        become_learner,
+    )
+    await _deliver_become_review(settings, become_telegram, review_store)
+    await _deliver_become_prompt(settings, sessions, become_telegram, become_presence)
+    return _BecomeServices(
+        canary=become_canary,
+        intake=become_intake,
+        consent=become_consent,
+        media=become_media,
+        program_review=become_program_review,
+        learner=become_learner,
+        review=become_review,
+    )
+
+
+async def _correlate_become_voice(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    try:
+        correlation = await SessionFactoryBecomeVoiceChainStore(sessions).reconcile_one(
+            workspace_key=settings.gate_workspace_id,
+            prepared_at=datetime.now(UTC),
+        )
+    except BecomeControlledIntakeError as exc:
+        logger.warning(
+            "BECOME voice correlation blocked: code=%s",
+            exc.code,
+        )
+    except Exception as exc:
+        logger.warning(
+            ("BECOME voice correlation deferred: error_type=%s"),
+            exc.__class__.__name__,
+        )
+    else:
+        if correlation is not None:
+            logger.info(
+                ("BECOME voice correlation ready: duplicate=%s slots=%s"),
+                correlation.duplicate,
+                correlation.slot_count,
+            )
+
+
+async def _transcribe_become_voice(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    http_client: AsyncClient,
+) -> None:
+    try:
+        api_key = settings.openai_api_key.get_secret_value()
+        transcription_result = await ProcessBecomeVoiceTranscriptionService(
+            store=(SessionFactoryBecomeVoiceTranscriptionStore(sessions)),
+            normalizer=TelegramVoiceNormalizer(),
+            budget=SqlBillingBudgetService(sessions),
+            speech_to_text=OpenAITranscriptionClient(
+                config=OpenAITranscriptionConfig(
+                    api_key=api_key,
+                    enabled=(
+                        settings.gate_become_pilot_slice1_enabled
+                        and settings.gate_become_pilot_slice1_provider_max_calls == 1
+                        and settings.gate_become_voice_transcription_enabled
+                        and settings.gate_become_voice_transcription_data_gate_approved
+                        and settings.gate_become_voice_transcription_max_calls == 1
+                        and bool(api_key)
+                    ),
+                    model=(settings.gate_become_voice_transcription_model),
+                    base_url=settings.openai_api_base_url,
+                    timeout_seconds=(settings.gate_become_voice_transcription_timeout_seconds),
+                ),
+                http=http_client,
+            ),
+            workspace_key=settings.gate_workspace_id,
+            model=(settings.gate_become_voice_transcription_model),
+            language=(settings.gate_become_voice_transcription_language),
+            reserve_microusd_per_second=(
+                settings.gate_become_voice_transcription_reserve_microusd_per_second
+            ),
+            enabled=(settings.gate_become_voice_transcription_enabled),
+            data_gate_approved=(settings.gate_become_voice_transcription_data_gate_approved),
+            max_calls=(settings.gate_become_voice_transcription_max_calls),
+            slice1_enabled=(settings.gate_become_pilot_slice1_enabled),
+            slice1_provider_max_calls=(settings.gate_become_pilot_slice1_provider_max_calls),
+        ).run_once(now=datetime.now(UTC))
+    except BecomeControlledIntakeError as exc:
+        logger.warning(
+            "BECOME voice transcription blocked: code=%s",
+            exc.code,
+        )
+    except Exception as exc:
+        logger.warning(
+            ("BECOME voice transcription deferred: error_type=%s"),
+            exc.__class__.__name__,
+        )
+    else:
+        if transcription_result.disposition != "disabled":
+            logger.info(
+                ("BECOME voice transcription state: disposition=%s reconciliation=%s"),
+                transcription_result.disposition,
+                transcription_result.reconciliation_required,
+            )
+
+
+async def _run_become_chain(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    http_client: AsyncClient,
+) -> None:
+    try:
+        chain_result = await SessionFactoryBecomeI4Executor(
+            sessions,
+            http_client=http_client,
+            enabled=(settings.gate_become_i4_chain_execution_enabled),
+        ).run_once(
+            workspace_key=settings.gate_workspace_id,
+            now=datetime.now(UTC),
+        )
+    except BecomeControlledIntakeError as exc:
+        logger.warning(
+            "BECOME I4 chain blocked: code=%s",
+            exc.code,
+        )
+    except Exception as exc:
+        logger.warning(
+            "BECOME I4 chain deferred: error_type=%s",
+            exc.__class__.__name__,
+        )
+    else:
+        if chain_result.disposition != "disabled":
+            logger.info(
+                ("BECOME I4 chain state: disposition=%s stage=%s attempted=%s reconciliation=%s"),
+                chain_result.disposition,
+                (chain_result.stage.value if chain_result.stage is not None else "none"),
+                chain_result.attempted,
+                chain_result.reconciliation_required,
+            )
+
+
+async def _recover_become_chain(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    http_client: AsyncClient,
+) -> None:
+    try:
+        recovery_result = await SessionFactoryBecomeI4RecoveryExecutor(
+            sessions,
+            http_client=http_client,
+            enabled=(settings.gate_become_i4_recovery_execution_enabled),
+            max_posts=(settings.gate_become_i4_recovery_max_posts),
+        ).run_once(
+            workspace_key=settings.gate_workspace_id,
+            now=datetime.now(UTC),
+        )
+    except Exception as exc:
+        logger.warning(
+            "BECOME I4 recovery deferred: error_type=%s",
+            exc.__class__.__name__,
+        )
+    else:
+        if recovery_result.disposition != "disabled":
+            logger.info(
+                (
+                    "BECOME I4 recovery state: "
+                    "disposition=%s stage=%s attempted=%s "
+                    "reconciliation=%s"
+                ),
+                recovery_result.disposition,
+                (recovery_result.stage.value if recovery_result.stage is not None else "none"),
+                recovery_result.attempted,
+                recovery_result.reconciliation_required,
+            )
+
+
+async def _run_become_program(
+    settings: Settings,
+    http_client: AsyncClient,
+    become_telegram: TelegramClient,
+    program_store: SessionFactoryProgramDraftStore,
+    slice3_store: SessionFactoryLearnerInvitationStore,
+    become_learner: ProcessSlice3Update | None,
+) -> None:
+    try:
+        program_purged = await program_store.purge_expired(now=datetime.now(UTC))
+        if program_purged:
+            logger.info(
+                "Purged expired BECOME program bodies: count=%s",
+                program_purged,
+            )
+        api_key = settings.openai_api_key.get_secret_value()
+        program_result = await ProcessConfirmedTranscriptToProgramDraft(
+            store=program_store,
+            provider=OpenAIProgramDraftProvider(
+                http_client=http_client,
+                api_key=api_key,
+                model=settings.gate_become_pilot_slice2_model,
+                api_base_url=settings.openai_api_base_url,
+                max_output_tokens=(settings.gate_become_pilot_slice2_max_output_tokens),
+                timeout_seconds=(settings.gate_become_pilot_slice2_timeout_seconds),
+                enabled=(
+                    settings.gate_become_pilot_slice2_enabled
+                    and settings.gate_become_pilot_slice2_provider_max_calls == 1
+                    and bool(api_key)
+                ),
+                data_gate_approved=(settings.gate_become_pilot_slice2_data_gate_approved),
+            ),
+            workspace_key=settings.gate_workspace_id,
+            provider_model=settings.gate_become_pilot_slice2_model,
+            enabled=settings.gate_become_pilot_slice2_enabled,
+            provider_max_calls=(settings.gate_become_pilot_slice2_provider_max_calls),
+        ).run_once(now=datetime.now(UTC))
+        if program_result is not ProgramDraftDisposition.IDLE:
+            logger.info(
+                "BECOME program draft state: disposition=%s",
+                program_result.value,
+            )
+        program_delivery = await DeliverPilotProgramDraft(
+            store=program_store,
+            telegram=become_telegram,
+            enabled=settings.gate_become_pilot_slice2_enabled,
+            max_operations=(settings.gate_become_pilot_slice2_max_operations),
+        ).run_once(now=datetime.now(UTC))
+        if program_delivery != "idle":
+            logger.info(
+                "BECOME program delivery state: disposition=%s",
+                program_delivery,
+            )
+        if become_learner is not None:
+            slice3_delivery = await DeliverSlice3(
+                store=slice3_store,
+                telegram=become_telegram,
+                enabled=(settings.gate_become_pilot_slice3_delivery_enabled),
+                max_sends=(settings.gate_become_pilot_slice3_max_telegram_sends),
+            ).run_once(now=datetime.now(UTC))
+            if slice3_delivery not in {"idle", "disabled"}:
+                logger.info(
+                    "BECOME Slice 3 delivery state: disposition=%s",
+                    slice3_delivery,
+                )
+            slice3_relations = await PostSlice3Relations(
+                store=slice3_store,
+                relations=HttpSlice3RelationsClient(
+                    http_client=http_client,
+                    endpoint=(settings.gate_become_pilot_slice3_relations_url),
+                    enabled=(settings.gate_become_pilot_slice3_relations_enabled),
+                ),
+                enabled=(settings.gate_become_pilot_slice3_relations_enabled),
+                max_posts=(settings.gate_become_pilot_slice3_max_relations_posts),
+            ).run_once(now=datetime.now(UTC))
+            if slice3_relations not in {"idle", "disabled"}:
+                logger.info(
+                    "BECOME Slice 3 Relations state: disposition=%s",
+                    slice3_relations,
+                )
+    except BecomeControlledIntakeError as exc:
+        logger.warning(
+            "BECOME program draft blocked: code=%s",
+            exc.code,
+        )
+    except Exception as exc:
+        logger.warning(
+            "BECOME program draft deferred: error_type=%s",
+            exc.__class__.__name__,
+        )
+
+
+async def _deliver_become_review(
+    settings: Settings,
+    become_telegram: TelegramClient,
+    review_store: SessionFactoryPilotTranscriptReviewStore,
+) -> None:
+    try:
+        review_delivery = await DeliverPilotTranscriptReview(
+            store=review_store,
+            telegram=become_telegram,
+            enabled=settings.gate_become_pilot_slice1_enabled,
+            max_operations=(settings.gate_become_pilot_slice1_max_operations),
+        ).run_once(now=datetime.now(UTC))
+    except BecomeControlledIntakeError as exc:
+        logger.warning(
+            "BECOME Pilot delivery blocked: code=%s",
+            exc.code,
+        )
+    except Exception as exc:
+        logger.warning(
+            "BECOME Pilot delivery deferred: error_type=%s",
+            exc.__class__.__name__,
+        )
+    else:
+        if review_delivery != "disabled":
+            logger.info(
+                "BECOME Pilot delivery state: disposition=%s",
+                review_delivery,
+            )
+
+
+async def _deliver_become_prompt(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    become_telegram: TelegramClient,
+    become_presence: TelegramBecomeOwnerPresence,
+) -> None:
+    try:
+        prompt_result = await DeliverBecomeMediaPromptService(
+            store=SessionFactoryBecomeMediaPromptStore(sessions),
+            presence=become_presence,
+            telegram=(TelegramClientBecomeMediaPromptAdapter(become_telegram)),
+        ).execute(
+            workspace_key=settings.gate_workspace_id,
+            now=datetime.now(UTC),
+        )
+    except BecomeControlledIntakeError as exc:
+        logger.warning(
+            "BECOME media prompt blocked: code=%s",
+            exc.code,
+        )
+    except Exception as exc:
+        logger.warning(
+            ("BECOME media prompt deferred: error_type=%s"),
+            exc.__class__.__name__,
+        )
+    else:
+        if prompt_result.sent:
+            logger.info(
+                ("BECOME media reply prompt ready: duplicate=%s"),
+                prompt_result.duplicate,
+            )
+
+
+def _build_universal_mayak(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    http_client: AsyncClient,
+) -> tuple[
+    ProcessUniversalMayakPrivateMessageService | None,
+    TelegramBusinessUniversalMayakDelivery | None,
+]:
+    universal_mayak = None
+    universal_mayak_delivery = None
+    if settings.gate_universal_mayak_runtime_enabled:
+        bundle = DeployedInstructionBundleLoader(Path(settings.gate_agent_bundle_root)).load(
+            "universal_mayak_oko_v2"
+        )
+        model = build_configured_universal_mayak_model(
+            bundle=bundle,
+            http_client=http_client,
+            api_key=settings.openai_api_key.get_secret_value(),
+            api_base_url=settings.openai_api_base_url,
+            model_profile=(settings.gate_universal_mayak_model_profile),
+            runtime_enabled=(settings.gate_universal_mayak_runtime_enabled),
+            data_gate_approved=(settings.gate_universal_mayak_model_data_gate_approved),
+            max_output_tokens=(settings.gate_universal_mayak_max_output_tokens),
+            timeout_seconds=(settings.gate_universal_mayak_timeout_seconds),
+        )
+        business_telegram = TelegramClient(
+            credential=settings.telegram_bot_token,
+            api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
+            http_client=http_client,
+        )
+        universal_mayak_delivery = TelegramBusinessUniversalMayakDelivery(
+            sessions=sessions,
+            telegram=business_telegram,
+            enabled=settings.gate_universal_mayak_delivery_enabled,
+        )
+        universal_mayak = ProcessUniversalMayakPrivateMessageService(
+            bindings=SessionFactoryApprovedPrivateBindingResolver(sessions),
+            mayak=ProcessUniversalMayakDemoService(
+                store=SessionFactoryUniversalMayakDemoStore(sessions),
+                model=model,
+                delivery=universal_mayak_delivery,
+            ),
+        )
+    return universal_mayak, universal_mayak_delivery
 
 
 async def _drain_beta_context(
