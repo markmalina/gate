@@ -3,13 +3,12 @@
 import asyncio
 import json
 import re
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
 import pytest
-from app.api import acceptance_entry, mcp_metadata_routes, mcp_routes
+from app.api import acceptance_entry, mcp_metadata_routes
 from app.application.acceptance_plan import NOTICE, TASK
 from app.core.config import Settings
 from app.infrastructure.acceptance_supervisor import TrialSupervisor
@@ -18,6 +17,7 @@ from app.services.telegram import TelegramClient
 from test_acceptance_ledger import trial  # noqa: F401
 from test_acceptance_path import OWNER, _drafts
 from test_acceptance_text import _ack, _probe
+from trial_http_support import application, call
 
 
 @pytest.fixture
@@ -117,23 +117,8 @@ async def test_trial_entry(trial, request, monkeypatch, mode):  # noqa: F811
         raw = {"draft_ids": [str(item) for item in ids]}
 
         async def submit(supervisor, args):
-            state = SimpleNamespace(
-                owner_trial=supervisor, database_runtime=SimpleNamespace(session_factory=factory)
-            )
-            return (
-                await mcp_routes.mcp_endpoint(
-                    payload={
-                        "id": 4,
-                        "method": "tools/call",
-                        "params": {"name": acceptance_entry.NAME, "arguments": args},
-                    },
-                    request=SimpleNamespace(app=SimpleNamespace(state=state)),
-                    authorization="Bearer synthetic",
-                    settings=config,
-                    telegram=telegram,
-                    session=None,
-                )
-            )["result"]
+            app = application(config, supervisor, factory, telegram, "service")
+            return await call(app, acceptance_entry.NAME, args)
 
         try:
             for bad in [

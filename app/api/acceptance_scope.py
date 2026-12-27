@@ -42,7 +42,8 @@ class TrialScopeCheck:
         elif not PAIR <= grant.account_ids:
             self.reason = "signed_pair_missing"
         elif DEFAULT_PROJECT_ID not in grant.project_ids:
-            self.reason = "signed_project_missing"
+            # A restricted grant cannot resolve to a project it did not include.
+            return
         elif not PAIR <= live.account_ids:
             self.reason = "effective_pair_missing"
         else:

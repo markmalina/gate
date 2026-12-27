@@ -71,11 +71,13 @@ async def mcp_transcription_endpoint(
     settings: Settings = settings_dependency,
     session: AsyncSession = db_session_dependency,
     telegram: TelegramClient = telegram_client_dependency,
+    request: Request = None,
 ) -> JsonObject:
     method = payload.get("method")
     if method == "tools/list":
         response = await legacy_mcp_endpoint(
             payload=payload,
+            request=request,
             authorization=authorization,
             settings=settings,
             session=session,
@@ -88,6 +90,7 @@ async def mcp_transcription_endpoint(
     if method != "tools/call":
         return await legacy_mcp_endpoint(
             payload=payload,
+            request=request,
             authorization=authorization,
             settings=settings,
             session=session,
@@ -98,6 +101,7 @@ async def mcp_transcription_endpoint(
     if tool_name not in _SCOPES:
         return await legacy_mcp_endpoint(
             payload=payload,
+            request=request,
             authorization=authorization,
             settings=settings,
             session=session,

@@ -24,6 +24,8 @@ def anyio_backend():
     ("unsigned_project", "explicit_grants_missing"),
     ("inactive", "effective_pair_missing"),
     ("no_draft", "action_scope_missing"),
+    ("no_project", None),
+    ("inconsistent_project", None),
     ("other", None),
     ("other_workspace", None),
     ("reader", None),
@@ -40,6 +42,8 @@ async def test_trial_scope_only_in_owner_status_text(monkeypatch, case, reason):
         grant = replace(grant, account_ids_restricted=False, account_ids=frozenset())
     if case == "unsigned_project":
         grant = replace(grant, project_ids_restricted=False, project_ids=frozenset())
+    if case in {"no_project", "inconsistent_project"}:
+        grant = replace(grant, project_ids=frozenset())
     if case == "other_workspace":
         grant = replace(grant, workspace_id="other")
     if case == "no_draft":
@@ -54,7 +58,7 @@ async def test_trial_scope_only_in_owner_status_text(monkeypatch, case, reason):
     )
     effective = replace(
         signed, access_scope=single if case in {"inactive", "ru", "unsigned", "unsigned_project"}
-        else grant,
+        else OWNER.access_scope if case == "inconsistent_project" else grant,
     )
     auth = AsyncMock(return_value=signed)
     resolve = AsyncMock(return_value=effective)
