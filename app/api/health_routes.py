@@ -1,5 +1,6 @@
 """Process liveness, deployment readiness, and redacted worker health routes."""
 
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -14,11 +15,13 @@ from app.application.readiness import (
     ReadinessFailureCode,
     ReadinessResult,
 )
+from app.application.route_health import summarize_routes
 from app.application.worker_health import (
     WorkerHealthRegistry,
     WorkerRuntimeState,
 )
 from app.core.config import Settings, get_settings
+from app.infrastructure.route_observations import read_routes
 
 router = APIRouter()
 settings_dependency = Depends(get_settings)
@@ -168,4 +171,45 @@ async def operations_health(
         ),
         content=payload.model_dump(mode="json"),
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/admin/ops/routes", include_in_schema=False)
+async def route_observations(
+    request: Request,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    settings: Settings = settings_dependency,
+) -> JSONResponse:
+    """On-demand diagnostics only. Never participates in orchestrator readiness."""
+    require_admin_bearer(authorization=authorization, settings=settings)
+    registry = _get_worker_health_registry(request)
+    try:
+        db = await read_routes(request.app.state.database_runtime.session_factory)
+    except Exception:
+        db = None
+    now = datetime.now(UTC)
+    snapshot = registry.snapshot(observed_at=now) if registry is not None else None
+    states = summarize_routes(
+        snapshot, db, recovery_seconds=settings.gate_reply_send_recovery_stale_seconds,
+    )
+    sha = settings.deployment_sha
+    return JSONResponse(
+        headers={"Cache-Control": "no-store"},
+        content={
+            "source_sha": sha if re.fullmatch("[0-9a-f]{40}", sha) else None,
+            "routes": states,
+            "database": db,
+            "volume": "unknown",
+            "write_verified": False,
+            "sequence_limit": settings.gate_reply_sequence_max_in_flight,
+            "sequence_poll_seconds": settings.gate_reply_sequence_poll_seconds,
+            "last_successful_poll_seconds": {
+                name: registry.success_age(name, now) for name in states
+                if snapshot and any(worker.name == name for worker in snapshot.workers)
+            } if registry is not None else {},
+            "heartbeat_seconds": {
+                worker.name: worker.heartbeat_age_seconds
+                for worker in snapshot.workers if worker.name in states
+            } if snapshot is not None else {},
+        },
     )

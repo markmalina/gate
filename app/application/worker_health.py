@@ -109,6 +109,7 @@ class WorkerHealthReporter(Protocol):
 class _WorkerObservation:
     enabled: bool
     last_heartbeat_at: datetime | None = None
+    last_success_at: datetime | None = None
     last_failure_at: datetime | None = None
     consecutive_failures: int = 0
     last_error_code: str | None = None
@@ -133,6 +134,7 @@ class WorkerHealthRegistry:
     def record_success(self, name: str, *, observed_at: datetime) -> None:
         observation = self._require_enabled(name)
         observation.last_heartbeat_at = _as_utc(observed_at)
+        observation.last_success_at = observation.last_heartbeat_at
         observation.consecutive_failures = 0
 
     def record_failure(
@@ -148,6 +150,13 @@ class WorkerHealthRegistry:
         observation.last_failure_at = observed
         observation.consecutive_failures += 1
         observation.last_error_code = _safe_error_code(error_code)
+
+    def success_age(self, name: str, now: datetime) -> float | None:
+        """Age of last successful poll, including an idle iteration."""
+        last = self._workers[name].last_success_at
+        if last is None or last > _as_utc(now):
+            return None
+        return (now - last).total_seconds()
 
     def snapshot(self, *, observed_at: datetime | None = None) -> RuntimeHealthSnapshot:
         now = _as_utc(observed_at or datetime.now(UTC))
