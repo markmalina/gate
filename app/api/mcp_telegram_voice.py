@@ -211,7 +211,7 @@ async def _latest_voice_archive_tool_result(
             session=session,
             settings=settings,
         )
-    data = archive.data if settings is None else await original_bytes(archive, settings)
+    data = await original_bytes(archive, settings)
     if not data:
         return _tool_error_result(
             request_id=request_id, code="original_unavailable",

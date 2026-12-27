@@ -1,5 +1,6 @@
 """Private Dropbox originals. No shared links, redirects or overwrite operations."""
 
+import asyncio
 import hashlib
 import json
 from dataclasses import dataclass
@@ -241,9 +242,22 @@ class Originals:
         return Original.parse(response.json(), len(data))
 
 
-async def original_bytes(row: Archive, settings: Settings) -> bytes | None:
-    if row.data is not None:
-        return row.data
+async def original_bytes(row: Archive, settings: Settings | None) -> bytes | None:
+    """Never substitute a remote object for a present but damaged local copy."""
+    data = row.data
+    if data is not None:
+        if not isinstance(data, bytes) or type(row.size_bytes) is not int:
+            return None
+        try:
+            if len(data) >= 1024 * 1024:
+                await asyncio.to_thread(check_bytes, data, row.size_bytes, row.sha256)
+            else:
+                check_bytes(data, row.size_bytes, row.sha256)
+        except UnsafeOriginal:
+            return None
+        return data
+    if settings is None:
+        return None
     if isinstance(row, PhoneCallRecording) and (
         row.source_account_id != settings.dropbox_call_account_id
         or row.workspace_key != settings.gate_workspace_id
