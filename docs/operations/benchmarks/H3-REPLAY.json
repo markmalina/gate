@@ -1,0 +1,360 @@
+{
+  "sha256": [
+    "93b83f7f1cab9926a7f02777533e89d143f033da13f2ef3336d3858c6eff59da",
+    "34d2b5cf1fba7539ab51a6a01982fc6176bd9f6b68c3d708ec60917c69b54ef5",
+    "c785c6f853e2e7304ee88fa73e785dac5c6d546395e622792233fde3d5521188"
+  ],
+  "config": {
+    "address_limit": [
+      2147483648,
+      2147483648
+    ],
+    "asyncpg": "0.31.0",
+    "candidate": "642b92535035eb93420659b4a8ec45f3c061740f50e2342d617f930185b17a95",
+    "cpu": [
+      0
+    ],
+    "load": [
+      14.24951171875,
+      11.02099609375,
+      9.17138671875
+    ],
+    "other_tables": 51,
+    "pool": 5,
+    "postgres": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "python": "3.12.16",
+    "reference": "0f933c83a02feced459c6e4f710302e1710a1e4881a4fda3d52a2367603e6fac",
+    "script": "0bef0573bdafbd8bbeeb87f369c3bbe2b8b551d6e2cae41178bea5cea5374957",
+    "seed": 1008,
+    "sqlalchemy": "2.0.51",
+    "workers": 4
+  },
+  "restarts": [
+    {
+      "resume_at": 20,
+      "script": "eca1ad39672baf57447af91f00a2d6f94badb6f12b06206c371c77ff8c6e22b3",
+      "failure": {
+        "completed": 903,
+        "duplicate": true,
+        "failure": "ExceptionGroup",
+        "unfinished": 97
+      },
+      "failed_variant": "after",
+      "extra_cold_warm_ms": [
+        17233.56,
+        19524.1937,
+        24465.8119,
+        18200.4111,
+        18277.3964,
+        21377.3974,
+        20892.4782,
+        17357.6706
+      ],
+      "unpaired": null
+    },
+    {
+      "resume_at": 27,
+      "script": "fcba326ff785d9e6a02f66fb29f8855dfce2ec6aefb5a38f6595d825de0237b0",
+      "failure": {
+        "completed": 291,
+        "duplicate": true,
+        "failure": "ExceptionGroup",
+        "unfinished": 709
+      },
+      "failed_variant": "after",
+      "extra_cold_warm_ms": [
+        13194.2508,
+        12861.7657,
+        29316.2847,
+        26524.2576,
+        22396.7524,
+        14218.2323,
+        15731.5821,
+        10359.9458
+      ],
+      "unpaired": {
+        "block": 1,
+        "cost": 0,
+        "duplicates": 1000,
+        "failures": 0,
+        "index": 27,
+        "initial": {
+          "call_ms": {
+            "max": 308.4884,
+            "p50": 153.2586,
+            "p95": 308.4884,
+            "p99": 308.4884
+          },
+          "completed": 10,
+          "pool_ms": {
+            "max": 1.2358,
+            "p50": 0.0332,
+            "p95": 1.2358,
+            "p99": 1.2358
+          },
+          "pool_total_ms": 1.8432,
+          "queue_ms": {
+            "max": 396.1857,
+            "p50": 117.6916,
+            "p95": 396.1857,
+            "p99": 396.1857
+          },
+          "read": 30,
+          "sql_calls": 60,
+          "sql_ms": {
+            "max": 199.5695,
+            "p50": 5.0978,
+            "p95": 88.4758,
+            "p99": 199.5695
+          },
+          "sql_total_ms": 1366.7228,
+          "wall_ms": 525.6463,
+          "written": 20
+        },
+        "load": 9.6923828125,
+        "mode": "measure",
+        "pairs": 10,
+        "python_peak": null,
+        "repeat": {
+          "call_ms": {
+            "max": 472.5428,
+            "p50": 67.4194,
+            "p95": 126.8224,
+            "p99": 262.0632
+          },
+          "completed": 1000,
+          "pool_ms": {
+            "max": 6.0509,
+            "p50": 0.0289,
+            "p95": 0.3184,
+            "p99": 3.0094
+          },
+          "pool_total_ms": 132.0351,
+          "queue_ms": {
+            "max": 18923.8259,
+            "p50": 7748.7022,
+            "p95": 17974.1425,
+            "p99": 18704.0234
+          },
+          "read": 1000,
+          "sql_calls": 2000,
+          "sql_ms": {
+            "max": 292.2234,
+            "p50": 17.0844,
+            "p95": 38.8181,
+            "p99": 120.1057
+          },
+          "sql_total_ms": 40131.7311,
+          "wall_ms": 18959.7284,
+          "written": 0
+        },
+        "rpc": 0,
+        "rss_kib": 79620,
+        "skipped": 0,
+        "timeouts": 0,
+        "unfinished": 0,
+        "variant": "before"
+      }
+    }
+  ],
+  "before": {
+    "measured": 90,
+    "rss_kib_process_max": 79880,
+    "python_peak": 624374,
+    "load_range": [
+      2.84130859375,
+      28.5634765625
+    ],
+    "initial": {
+      "cold_ms": [
+        2140.0451,
+        713.4474,
+        3742.296
+      ],
+      "block_p95_ms": [
+        1405.0934,
+        1838.5138,
+        1030.1874
+      ],
+      "median_block_p95_ms": 1405.0934,
+      "all_p50_p95_p99_max_ms": [
+        408.9458,
+        1353.6112,
+        2343.8849,
+        2343.8849
+      ],
+      "median_within_burst_p95_ms": {
+        "queue_ms": 269.44,
+        "call_ms": 205.13695,
+        "sql_ms": 79.40195,
+        "pool_ms": 0.1414
+      },
+      "median_sum_ms": {
+        "sql_total_ms": 1038.6327999999999,
+        "pool_total_ms": 0.4707
+      },
+      "counts_per_burst": {
+        "completed": [
+          10
+        ],
+        "sql_calls": [
+          60
+        ],
+        "read": [
+          30
+        ],
+        "written": [
+          20
+        ]
+      }
+    },
+    "repeat": {
+      "cold_ms": [
+        43261.8421,
+        8409.6154,
+        98268.3926
+      ],
+      "block_p95_ms": [
+        49160.154,
+        64201.7694,
+        32946.31
+      ],
+      "median_block_p95_ms": 49160.154,
+      "all_p50_p95_p99_max_ms": [
+        18241.2968,
+        54154.0811,
+        76480.6866,
+        76480.6866
+      ],
+      "median_within_burst_p95_ms": {
+        "queue_ms": 17479.24795,
+        "call_ms": 154.71859999999998,
+        "sql_ms": 41.93005,
+        "pool_ms": 0.3654
+      },
+      "median_sum_ms": {
+        "sql_total_ms": 40331.5739,
+        "pool_total_ms": 121.94575
+      },
+      "counts_per_burst": {
+        "completed": [
+          1000
+        ],
+        "sql_calls": [
+          2000
+        ],
+        "read": [
+          1000
+        ],
+        "written": [
+          0
+        ]
+      }
+    }
+  },
+  "after": {
+    "measured": 90,
+    "rss_kib_process_max": 79880,
+    "python_peak": 615022,
+    "load_range": [
+      2.86181640625,
+      26.45361328125
+    ],
+    "initial": {
+      "cold_ms": [
+        2120.273,
+        417.2684,
+        3563.196
+      ],
+      "block_p95_ms": [
+        1226.8357,
+        1341.5539,
+        1044.9385
+      ],
+      "median_block_p95_ms": 1226.8357,
+      "all_p50_p95_p99_max_ms": [
+        408.3448,
+        1226.8357,
+        2075.3727,
+        2075.3727
+      ],
+      "median_within_burst_p95_ms": {
+        "queue_ms": 293.698,
+        "call_ms": 207.58859999999999,
+        "sql_ms": 80.9477,
+        "pool_ms": 0.09955
+      },
+      "median_sum_ms": {
+        "sql_total_ms": 1031.3346000000001,
+        "pool_total_ms": 0.4062
+      },
+      "counts_per_burst": {
+        "completed": [
+          10
+        ],
+        "sql_calls": [
+          60
+        ],
+        "read": [
+          30
+        ],
+        "written": [
+          20
+        ]
+      }
+    },
+    "repeat": {
+      "cold_ms": [
+        32934.1703,
+        5597.478,
+        45987.9404
+      ],
+      "block_p95_ms": [
+        46865.0199,
+        49086.1607,
+        22872.4618
+      ],
+      "median_block_p95_ms": 46865.0199,
+      "all_p50_p95_p99_max_ms": [
+        17235.4577,
+        42779.5291,
+        97747.8423,
+        97747.8423
+      ],
+      "median_within_burst_p95_ms": {
+        "queue_ms": 16556.9181,
+        "call_ms": 165.47480000000002,
+        "sql_ms": 39.5345,
+        "pool_ms": 0.21425
+      },
+      "median_sum_ms": {
+        "sql_total_ms": 36740.2763,
+        "pool_total_ms": 109.83539999999999
+      },
+      "counts_per_burst": {
+        "completed": [
+          1000
+        ],
+        "sql_calls": [
+          2000
+        ],
+        "read": [
+          1000
+        ],
+        "written": [
+          0
+        ]
+      }
+    }
+  },
+  "initial": {
+    "delta_ms": -178.2577,
+    "percent": -12.6865,
+    "investigate": false
+  },
+  "repeat": {
+    "delta_ms": -2295.1341,
+    "percent": -4.6687,
+    "investigate": false
+  }
+}
