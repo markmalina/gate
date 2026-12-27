@@ -16,7 +16,17 @@ from unittest.mock import patch
 import pyrage
 from database import AUDIO, BASE, STATE, expired_audio, fresh_cluster, inspect_target, snapshot
 from run import backup, read_small, recover
-from storage import BLOCK, CHUNK, Dropbox, Upload, freshness, rotation_plan, verify_stream
+from storage import (
+    BLOCK,
+    CHUNK,
+    MAIN_REVISIONS,
+    Dropbox,
+    MainSchemaIncomplete,
+    Upload,
+    freshness,
+    rotation_plan,
+    verify_stream,
+)
 
 
 class Memory:
@@ -56,17 +66,25 @@ class Memory:
         verify_stream(io.BytesIO(self.items[name]), pin, output)
 
 
-def seed(db, scope):
+def seed(db, scope, *, multipart=True):
     if scope == "main":
         db.execute("CREATE TABLE alembic_version(version_num text primary key)")
-        db.execute("INSERT INTO alembic_version VALUES ('synthetic')")
+        db.execute("INSERT INTO alembic_version VALUES ('0131_gate_voice_cap')")
+        db.execute("""
+            CREATE TABLE messages(id int primary key);
+            CREATE TABLE telegram_receipts(id int primary key);
+            CREATE TABLE reply_tasks(id int primary key);
+            CREATE TABLE reply_drafts(id int primary key);
+            CREATE TABLE gate_openai_actions(id int primary key)
+        """)
         for table, field in STATE[scope].items():
             db.execute(f"CREATE TABLE {table}(id int PRIMARY KEY, {field} text, k text unique)")
             db.execute(f"INSERT INTO {table} VALUES (1,'unknown','idempotent')")
             if table in AUDIO:
                 db.execute(f"""ALTER TABLE {table} ADD COLUMN {AUDIO[table]} text,
                      ADD COLUMN size_bytes int, ADD COLUMN data bytea, ADD COLUMN sha256 text""")
-                payload = os.urandom(CHUNK + 512 if table == "watch_voice_notes" else 99)
+                large = multipart and table == "watch_voice_notes"
+                payload = os.urandom(CHUNK + 512 if large else 99)
                 db.execute(
                     f"""UPDATE {table} SET data=%s, size_bytes=%s,
                            sha256=%s,{AUDIO[table]}='Проверка'""",
@@ -533,6 +551,46 @@ class Drill(TestCase):
                 with self.assertRaisesRegex(ValueError, "bad download"):
                     recover(store, pin, owner, root / "broken", root)
                 self.assertFalse((root / "broken").exists())
+
+    def test_main_schema_pending_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Memory()
+            owner = pyrage.x25519.Identity.generate()
+            future = "fixture_next"
+            approved = {future: frozenset({"gate_openai_actions", "fixture_parts"})}
+            with fresh_cluster(root / "source") as env:
+                dsn = (
+                    f"host=127.0.0.1 port={env['PGPORT']} user=recovery "
+                    f"password={env['PGPASSWORD']} dbname=recovered sslmode=disable"
+                )
+                with inspect_target(env) as db:
+                    seed(db, "main", multipart=False)
+                    db.execute("UPDATE alembic_version SET version_num=%s", (future,))
+                    db.execute("CREATE TABLE fixture_parts(id int primary key)")
+                # An older contract cannot certify a new version, even if its
+                # tables happen to be present. Keep the two pinned objects.
+                output = io.StringIO()
+                with redirect_stdout(output), self.assertRaises(MainSchemaIncomplete):
+                    backup(store, "main", dsn, owner.to_public(), root)
+                pin = json.loads(output.getvalue())["pending"]
+                self.assertEqual(set(store.items), {
+                    pin["key"] + ".dump.age", pin["key"] + ".manifest.age",
+                })
+                with patch.dict(MAIN_REVISIONS, approved):
+                    with redirect_stdout(io.StringIO()):
+                        verified = backup(store, "main", dsn, owner.to_public(), root)
+                    with inspect_target(env) as db:
+                        db.execute("ALTER TABLE fixture_parts RENAME TO missing_parts")
+                    with redirect_stdout(io.StringIO()), self.assertRaises(MainSchemaIncomplete):
+                        backup(store, "main", dsn, owner.to_public(), root)
+                self.assertEqual(sum(name.endswith(".verified.age") for name in store.items), 1)
+            # Rolling the program back must leave pinned archives readable.
+            for index, archive in enumerate((pin, verified)):
+                keys = {key: archive[key] for key in ("key", "scope", "manifest")}
+                recovered = recover(store, keys, owner, root / f"offline-{index}", root)
+                self.assertEqual(recovered["transcripts"], 3)
+            self.assertEqual(sum(name.endswith(".verified.age") for name in store.items), 1)
 
     def test_failed_commit(self):
         class Corrupt(Memory):

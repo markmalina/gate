@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pyrage
 from database import restore, snapshot
-from storage import Dropbox, Upload, freshness, require, rotation_plan
+from storage import Dropbox, Upload, freshness, require, require_main_schema, rotation_plan
 
 LIMIT = 5_000_000_000
 SMALL = 16 * 1024**2
@@ -113,6 +113,10 @@ def backup(store, scope, dsn, owner, scratch):
     pin = dict(key=key, scope=scope, manifest=manifest)
     # Pin is a private recovery input. Preserve outside Dropbox even if the drill fails.
     print(json.dumps({"pending": pin}), flush=True)
+    # Keep a recoverable encrypted pair even on an unrecognized new schema.
+    # Only new main receipts are gated. Historical recover never writes verified.
+    if scope == "main":
+        require_main_schema(meta["proof"])
     with tempfile.TemporaryDirectory(dir=scratch) as root:
         report = recover(store, pin, verifier, Path(root) / "isolated", scratch)
     report["total_seconds"] = round(time.monotonic() - start, 3)
