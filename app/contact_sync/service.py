@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Iterable
 
+from app.application.contact_batch import BLOCK, MAX_CONTACTS, batch_revision, single_revision
 from app.contact_sync.models import (
     ContactReader,
     ContactSnapshotItem,
@@ -22,9 +21,9 @@ class ContactSyncError(Exception):
 
 
 class ContactSyncService:
-    """Match saved labels to Telegram identities and publish bounded chunks."""
+    """Match saved labels to Telegram identities and publish a single bounded snapshot."""
 
-    MAX_CHUNK_SIZE = 1000
+    MAX_CHUNK_SIZE = BLOCK
 
     def __init__(self, reader: ContactReader, publisher: SnapshotPublisher) -> None:
         self._reader = reader
@@ -40,35 +39,38 @@ class ContactSyncService:
             build_snapshot(source.saved_contacts, source.telegram_users),
             source.direct_contacts,
         )
-        chunks = tuple(_chunked(contacts, self.MAX_CHUNK_SIZE))
+        size = len(contacts)
+        if size > MAX_CONTACTS:
+            raise ContactSyncError("Snapshot exceeds 2000 matches. Nothing published")
         totals = SnapshotImportCounts(received=0, created=0, updated=0, unchanged=0)
-
-        if chunks:
-            snapshot_digest = _snapshot_digest(contacts)
-            chunk_total = len(chunks)
-            for chunk_index, chunk in enumerate(chunks, start=1):
-                counts = await self._publisher.publish(
-                    account_alias=normalized_alias,
-                    revision=_chunk_revision(
-                        snapshot_digest,
-                        chunk_index,
-                        chunk_total,
-                        source.source,
-                    ),
-                    source=source.source,
-                    source_account_telegram_user_id=(
-                        source.source_account_telegram_user_id
-                    ),
-                    contacts=chunk,
+        if size:
+            owner = source.source_account_telegram_user_id
+            if size > BLOCK:
+                if not owner:
+                    raise ContactSyncError("Whole snapshot requires an account identity")
+                revision = batch_revision(
+                    normalized_alias,
+                    source.source,
+                    owner,
+                    ((c.telegram_user_id, c.display_name, c.username) for c in contacts),
                 )
-                if counts.received != len(chunk):
-                    raise ContactSyncError("Gate returned inconsistent aggregate import counts")
-                totals = SnapshotImportCounts(
-                    received=totals.received + counts.received,
-                    created=totals.created + counts.created,
-                    updated=totals.updated + counts.updated,
-                    unchanged=totals.unchanged + counts.unchanged,
+            else:
+                revision = single_revision(
+                    source.source,
+                    ((c.telegram_user_id, c.display_name, c.username) for c in contacts),
                 )
+            totals = await self._publisher.publish(
+                account_alias=normalized_alias,
+                revision=revision,
+                source=source.source,
+                source_account_telegram_user_id=owner,
+                contacts=contacts,
+            )
+            if (
+                totals.received != size
+                or totals.created + totals.updated + totals.unchanged != size
+            ):
+                raise ContactSyncError("Gate returned inconsistent aggregate import counts")
 
         saved_count = (
             source.source_contacts
@@ -82,7 +84,7 @@ class ContactSyncService:
             saved_contacts=saved_count,
             matched_contacts=matched_count,
             skipped_contacts=max(saved_count - matched_count, 0),
-            chunks=len(chunks),
+            chunks=(size + BLOCK - 1) // BLOCK,
             import_counts=totals,
         )
 
@@ -119,9 +121,7 @@ def build_snapshot(
             username=username,
         )
 
-    return tuple(
-        sorted(by_user_id.values(), key=lambda contact: int(contact.telegram_user_id))
-    )
+    return tuple(sorted(by_user_id.values(), key=lambda contact: int(contact.telegram_user_id)))
 
 
 def _normalize_phone(value: str) -> str:
@@ -143,31 +143,6 @@ def _saved_contact_order(contact: SavedPhoneContact) -> tuple[int, str, str]:
     return contact.saved_at, contact.first_name, contact.last_name
 
 
-def _snapshot_digest(contacts: tuple[ContactSnapshotItem, ...]) -> str:
-    serialized = json.dumps(
-        [
-            {
-                "telegram_user_id": contact.telegram_user_id,
-                "display_name": contact.display_name,
-                "username": contact.username,
-            }
-            for contact in contacts
-        ],
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-
-def _chunk_revision(digest: str, index: int, total: int, source: str) -> str:
-    source_tag = {
-        "telegram_desktop_export": "telegram-desktop-v1",
-        "telegram_user_session": "telegram-contact-v1",
-    }.get(source, "telegram-contact-v1")
-    return f"{source_tag}-{digest[:32]}-{index:04d}-{total:04d}"
-
-
 def _merge_contacts(
     matched_contacts: tuple[ContactSnapshotItem, ...],
     direct_contacts: tuple[ContactSnapshotItem, ...],
@@ -184,10 +159,3 @@ def _merge_contacts(
             username=_normalize_username(contact.username),
         )
     return tuple(sorted(by_user_id.values(), key=lambda contact: int(contact.telegram_user_id)))
-
-
-def _chunked(
-    contacts: tuple[ContactSnapshotItem, ...], chunk_size: int
-) -> Iterable[tuple[ContactSnapshotItem, ...]]:
-    for offset in range(0, len(contacts), chunk_size):
-        yield contacts[offset : offset + chunk_size]

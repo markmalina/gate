@@ -86,7 +86,7 @@ def test_build_snapshot_uses_saved_label_and_account_phone_match() -> None:
 
 
 @pytest.mark.anyio
-async def test_sync_chunks_large_snapshot_with_deterministic_revisions() -> None:
+async def test_sync_publishes_all_blocks_with_one_deterministic_revision() -> None:
     saved = tuple(
         SavedPhoneContact(str(10_000 + index), f"Saved {index}")
         for index in range(1001)
@@ -95,7 +95,9 @@ async def test_sync_chunks_large_snapshot_with_deterministic_revisions() -> None
         TelegramContactUser(str(index + 1), str(10_000 + index), f"user{index}")
         for index in reversed(range(1001))
     )
-    source = ContactReadResult(saved_contacts=saved, telegram_users=users)
+    source = ContactReadResult(
+        saved_contacts=saved, telegram_users=users, source_account_telegram_user_id="101"
+    )
     first_publisher = RecordingPublisher()
     first = await ContactSyncService(FakeReader(source), first_publisher).execute(
         account_alias=" telegram_mark_by "
@@ -111,7 +113,7 @@ async def test_sync_chunks_large_snapshot_with_deterministic_revisions() -> None
     assert first.skipped_contacts == 0
     assert first.chunks == 2
     assert first.import_counts.created == 1001
-    assert [len(request[2]) for request in first_publisher.requests] == [1000, 1]
+    assert [len(request[2]) for request in first_publisher.requests] == [1001]
     assert [request[1] for request in first_publisher.requests] == [
         request[1] for request in second_publisher.requests
     ]
