@@ -62,9 +62,13 @@ def test_transcription_policy_matches_runtime_constants() -> None:
     application = (
         ROOT / "app" / "application" / "telegram_voice_transcription.py"
     ).read_text(encoding="utf-8")
-    worker = (ROOT / "app" / "worker" / "dropbox_calls.py").read_text(
-        encoding="utf-8"
-    )
+    from app.application.telegram_voice_transcription import MAX_SOURCE_AUDIO_BYTES
+    from app.infrastructure import dropbox_audio
+    from app.worker import dropbox_calls
+
+    download = (
+        ROOT / "app" / "infrastructure" / "dropbox_audio.py"
+    ).read_text(encoding="utf-8")
     adapter = (
         ROOT / "app" / "infrastructure" / "openai_transcription.py"
     ).read_text(encoding="utf-8")
@@ -72,7 +76,10 @@ def test_transcription_policy_matches_runtime_constants() -> None:
     assert "MAX_SOURCE_AUDIO_BYTES = 100 * 1024 * 1024" in application
     assert "MAX_TRANSCRIPTION_PARTS = 20" in application
     assert "OPENAI_TRANSCRIPTION_LIMIT_BYTES = 25_000_000" in application
-    assert "DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES = MAX_SOURCE_AUDIO_BYTES" in worker
+    assert "DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES = MAX_SOURCE_AUDIO_BYTES" in download
+    assert dropbox_audio.DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES == MAX_SOURCE_AUDIO_BYTES
+    assert dropbox_calls.DROPBOX_CALL_DOWNLOAD_LIMIT_BYTES == MAX_SOURCE_AUDIO_BYTES
+    assert MAX_SOURCE_AUDIO_BYTES == 100 * 1024 * 1024
     assert '"gpt-4o-mini-transcribe"' in adapter
     assert '"gpt-4o-transcribe"' in adapter
     assert "timeout_seconds: float = 60" in adapter
