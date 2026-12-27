@@ -6,11 +6,9 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from app.api.communication_feed_mcp import (
-    FEED_REPLY_CONTEXT_OUTPUT_SCHEMA,
     router as communication_feed_router,
 )
 from app.api.mcp_routes import MCP_TOOL_SCOPES, mcp_tool_catalog
-from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
 from app.api.personal_product_mcp import (
     DIALOG_EXECUTE_RESULTS,
@@ -30,8 +28,6 @@ from app.personal_telegram.ru_text_contract import (
     VIDEO_PREPARE,
 )
 from app.personal_telegram.rx_contract import RX_PREPARE
-
-MCP_TOOL_OUTPUT_SCHEMAS["gate_get_reply_context"] = FEED_REPLY_CONTEXT_OUTPUT_SCHEMA
 
 router = APIRouter()
 router.include_router(communication_feed_router)

@@ -45,6 +45,9 @@ from app.api.mcp_results import jsonrpc_error as _jsonrpc_error
 from app.api.mcp_results import jsonrpc_result as _jsonrpc_result
 from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
+from app.api.mcp_dialog_errors import _dialog_context_error_result
+from app.api import mcp_reply_specs as reply_specs
+from app.api.mcp_reply_specs import READ_ONLY_TOOL_ANNOTATIONS
 from app.api.mcp_registry import ToolCall, ToolSpec, include_scopes, registry
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.ru_group_attachment import group_attachment_part_call
@@ -109,7 +112,7 @@ from app.application.alpha_owner_control import (
 from app.application.inbox_projection import counterparty as _counterparty
 from app.infrastructure.mcp_inbox import (
     build_unanswered_list,
-    get_reply_context,
+    get_reply_context as get_reply_context,
 )
 from app.application.mcp_status import serialize_connection_health as _serialize_connection_health
 from app.application.telegram_rich import rich_content_schema
@@ -180,14 +183,6 @@ telegram_client_dependency = Depends(get_telegram_client)
 
 JsonObject = dict[str, Any]
 
-READ_ONLY_TOOL_ANNOTATIONS: JsonObject = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
-
-
 async def _status_result(call: ToolCall) -> JsonObject:
     arguments = call.arguments
     if "include_call_receipts" in arguments and (
@@ -228,19 +223,148 @@ STATUS_TOOLS = registry(
         handler=_status_result,
     )
 )
+
+
+async def _call_list_unanswered(call: ToolCall) -> JsonObject:
+    inbox = await build_unanswered_list(
+        session=call.session,
+        scope=call.principal.access_scope,
+        limit=_bounded_limit(call.arguments.get("limit"), default=10, maximum=50),
+    )
+    return _tool_result(inbox, _format_unanswered_text(inbox), call.request_id)
+
+
+async def _call_get_reply_context(call: ToolCall) -> JsonObject:
+    return await _get_reply_context_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        settings=call.settings,
+    )
+
+
+async def _call_get_owner_reply_readiness(call: ToolCall) -> JsonObject:
+    return await _owner_reply_readiness_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        request=call.request,
+    )
+
+
+async def _call_save_reply_draft(call: ToolCall) -> JsonObject:
+    return await _save_reply_draft_tool_result(
+        owner_catalog=is_owner(call.settings, call.principal),
+        telegram=call.telegram,
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+    )
+
+
+async def _call_prepare_reply_document(call: ToolCall) -> JsonObject:
+    return await _prepare_reply_document_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        settings=call.settings,
+    )
+
+
+async def _call_prepare_reply_media(call: ToolCall) -> JsonObject:
+    return await media_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        prepare=True,
+    )
+
+
+async def _call_preview_reply_media(call: ToolCall) -> JsonObject:
+    return await media_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        prepare=False,
+    )
+
+
+async def _call_send_approved_reply(call: ToolCall) -> JsonObject:
+    return await _send_approved_reply_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        telegram=call.telegram,
+        settings=call.settings,
+    )
+
+
+async def _call_send_approved_document(call: ToolCall) -> JsonObject:
+    return await _send_approved_document_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        telegram=call.telegram,
+        settings=call.settings,
+    )
+
+
+async def _call_queue_approved_reply_sequence(call: ToolCall) -> JsonObject:
+    return await _queue_approved_reply_sequence_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+    )
+
+
+async def _call_stop_reply_sequence(call: ToolCall) -> JsonObject:
+    return await _stop_sequence_result(
+        call.request_id, call.principal, call.arguments, call.session
+    )
+
+
+INBOX_TOOLS = reply_specs.inbox(
+    list_unanswered=_call_list_unanswered, get_reply_context=_call_get_reply_context
+)
+READINESS_TOOLS = reply_specs.readiness(get_owner_reply_readiness=_call_get_owner_reply_readiness)
+DRAFT_TOOLS = reply_specs.draft(save_reply_draft=_call_save_reply_draft)
+DOCUMENT_TOOLS = reply_specs.document(prepare_reply_document=_call_prepare_reply_document)
+MEDIA_TOOLS = reply_specs.media(
+    prepare_reply_media=_call_prepare_reply_media, preview_reply_media=_call_preview_reply_media
+)
+DELIVERY_TOOLS = reply_specs.delivery(
+    send_approved_reply=_call_send_approved_reply,
+    send_approved_document=_call_send_approved_document,
+    queue_approved_reply_sequence=_call_queue_approved_reply_sequence,
+    stop_reply_sequence=_call_stop_reply_sequence,
+)
+
+REPLY_TOOLS = registry(
+    *(
+        spec
+        for family in (
+            INBOX_TOOLS,
+            READINESS_TOOLS,
+            DRAFT_TOOLS,
+            DOCUMENT_TOOLS,
+            MEDIA_TOOLS,
+            DELIVERY_TOOLS,
+        )
+        for spec in family.values()
+    )
+)
 MCP_TOOL_NAMES = [
     *STATUS_TOOLS,
-    "gate_list_unanswered",
-    "gate_get_reply_context",
-    OWNER_REPLY_READINESS_TOOL_NAME,
-    "gate_save_reply_draft",
-    "gate_prepare_reply_document",
-    "gate_prepare_reply_media",
-    "gate_preview_reply_media",
-    "gate_send_approved_reply",
-    "gate_send_approved_document",
-    "gate_queue_approved_reply_sequence",
-    "gate_stop_reply_sequence",
+    *REPLY_TOOLS,
     "gate_alpha_list_installations",
     "gate_alpha_get_webhook_status",
     "gate_alpha_control_installation",
@@ -268,18 +392,7 @@ MCP_TOOL_SCOPES = include_scopes({
     owner_tasks.NAME: owner_tasks.SCOPE,
     owner_bonus.NAME: owner_tasks.SCOPE,
     **dict.fromkeys(emoji_tools.TOOLS, emoji_tools.OWNER_SCOPE),
-    "gate_list_unanswered": "gate:inbox:read",
-    "gate_get_reply_context": "gate:inbox:read",
     WATCH_WORK_TOOL_NAME: WATCH_WORK_SCOPE,
-    OWNER_REPLY_READINESS_TOOL_NAME: OWNER_REPLY_READINESS_SCOPE,
-    "gate_save_reply_draft": "gate:drafts:write",
-    "gate_prepare_reply_document": "gate:drafts:write",
-    "gate_prepare_reply_media": "gate:drafts:write",
-    "gate_preview_reply_media": "gate:inbox:read",
-    "gate_send_approved_reply": "gate:messages:send",
-    "gate_send_approved_document": "gate:messages:send",
-    "gate_queue_approved_reply_sequence": "gate:messages:send",
-    "gate_stop_reply_sequence": "gate:messages:send",
     "gate_alpha_list_installations": "gate:status:read",
     "gate_alpha_get_webhook_status": "gate:status:read",
     "gate_alpha_control_installation": "gate:agents:manage",
@@ -290,7 +403,7 @@ MCP_TOOL_SCOPES = include_scopes({
     "gate_alpha_verify_review_replay": "gate:status:read",
     "gate_beta_export_space_checkpoint": "gate:agents:manage",
     "gate_beta_get_provider_probe": "gate:agents:manage",
-}, STATUS_TOOLS)
+}, registry(*STATUS_TOOLS.values(), *REPLY_TOOLS.values()))
 
 
 # 24 MiB of image bytes expand to 32 MiB as base64. The remaining space
@@ -472,13 +585,15 @@ async def mcp_endpoint(
             return await owner_routes.work(
                 request_id, arguments, principal, settings, session, telegram
             )
-        spec = STATUS_TOOLS.get(tool_name)
+        spec = STATUS_TOOLS.get(tool_name) or REPLY_TOOLS.get(tool_name)
         if spec is not None:
             if not spec.enabled(settings):
                 return _jsonrpc_error(
                     request_id=request_id, code=-32601, message=f"Unknown tool: {tool_name}"
                 )
-            return await spec.handler(ToolCall(request_id, arguments, principal, settings, session))
+            return await spec.handler(ToolCall(
+                request_id, arguments, principal, settings, session, request, telegram
+            ))
         if tool_name == "gate_alpha_list_installations":
             return await _alpha_list_installations_tool_result(
                 request_id=request_id,
@@ -554,88 +669,11 @@ async def mcp_endpoint(
                 session=session,
                 settings=settings,
             )
-        if tool_name == "gate_list_unanswered":
-            inbox = await build_unanswered_list(
-                session=session,
-                scope=principal.access_scope,
-                limit=_bounded_limit(arguments.get("limit"), default=10, maximum=50),
-            )
-            return _tool_result(inbox, _format_unanswered_text(inbox), request_id)
-        if tool_name == "gate_get_owner_reply_readiness":
-            return await _owner_reply_readiness_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                request=request,
-            )
-        if tool_name == "gate_get_reply_context":
-            return await _get_reply_context_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                settings=settings,
-            )
         if tool_name == WATCH_WORK_TOOL_NAME:
             return await submit_work_transcript(
                 request_id=request_id, arguments=arguments, principal=principal,
                 session=session, settings=settings,
                 publish_wake=getattr(request.app.state, "watch_update_wake", None),
-            )
-        if tool_name == "gate_save_reply_draft":
-            return await _save_reply_draft_tool_result(
-                owner_catalog=is_owner(settings, principal),
-                telegram=telegram,
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-            )
-        if tool_name == "gate_prepare_reply_media":
-            return await media_tool_result(
-                request_id=request_id, arguments=arguments, principal=principal,
-                session=session, prepare=True,
-            )
-        if tool_name == "gate_preview_reply_media":
-            return await media_tool_result(
-                request_id=request_id, arguments=arguments, principal=principal,
-                session=session, prepare=False,
-            )
-        if tool_name == "gate_prepare_reply_document":
-            return await _prepare_reply_document_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                settings=settings,
-            )
-        if tool_name == "gate_send_approved_reply":
-            return await _send_approved_reply_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                telegram=telegram,
-                settings=settings,
-            )
-        if tool_name == "gate_send_approved_document":
-            return await _send_approved_document_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                telegram=telegram,
-                settings=settings,
-            )
-        if tool_name == "gate_stop_reply_sequence":
-            return await _stop_sequence_result(request_id, principal, arguments, session)
-        if tool_name == "gate_queue_approved_reply_sequence":
-            return await _queue_approved_reply_sequence_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
             )
     if method == "notifications/initialized":
         if not oauth_discovery:
@@ -958,8 +996,8 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
     return [
         *(_registered_tool(settings, spec) for spec in STATUS_TOOLS.values()
           if spec.visibility(settings)),
-        _gate_list_unanswered_tool(settings),
-        _gate_get_reply_context_tool(settings),
+        *(_registered_tool(settings, spec) for spec in INBOX_TOOLS.values()
+          if spec.visibility(settings)),
         *(
             [_with_security_scheme(
                 tool=dict(owner_tasks.TOOL), settings=settings, scope=owner_tasks.SCOPE
@@ -976,15 +1014,16 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
             else []
         ),
         *work_submit_tool(settings),
-        _gate_owner_reply_readiness_tool(settings),
-        _gate_save_reply_draft_tool(settings),
-        _gate_prepare_reply_document_tool(settings),
-        _gate_prepare_reply_media_tool(settings),
-        _gate_preview_reply_media_tool(settings),
-        _gate_send_approved_reply_tool(settings),
-        _gate_send_approved_document_tool(settings),
-        _gate_queue_approved_reply_sequence_tool(settings),
-        _gate_stop_reply_sequence_tool(settings),
+        *(_registered_tool(settings, spec) for spec in READINESS_TOOLS.values()
+          if spec.visibility(settings)),
+        *(_registered_tool(settings, spec) for spec in DRAFT_TOOLS.values()
+          if spec.visibility(settings)),
+        *(_registered_tool(settings, spec) for spec in DOCUMENT_TOOLS.values()
+          if spec.visibility(settings)),
+        *(_registered_tool(settings, spec) for spec in MEDIA_TOOLS.values()
+          if spec.visibility(settings)),
+        *(_registered_tool(settings, spec) for spec in DELIVERY_TOOLS.values()
+          if spec.visibility(settings)),
         _gate_alpha_list_installations_tool(settings),
         _gate_alpha_get_webhook_status_tool(settings),
         _gate_alpha_control_installation_tool(settings),
@@ -1399,153 +1438,15 @@ def _gate_alpha_run_model_preflight_tool(settings: Settings) -> JsonObject:
 
 
 def _gate_list_unanswered_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_list_unanswered",
-        "title": "List unanswered Gate tasks",
-        "description": (
-            "Return scoped unanswered inbound tasks and a separate list of recent "
-            "answered/outbound messages with Telegram counterparty context."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10}
-            },
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_list_unanswered"],
-        "annotations": READ_ONLY_TOOL_ANNOTATIONS,
-    }
-    return _with_security_scheme(tool=tool, settings=settings, scope="gate:inbox:read")
+    return _registered_tool(settings, INBOX_TOOLS["gate_list_unanswered"])
 
 
 def _gate_get_reply_context_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_get_reply_context",
-        "title": "Get Gate reply context",
-        "description": (
-            "Read reply_sequences for scoped series state, stop reason, sent/remaining items "
-            "and ambiguous attempts. Use context_snapshot and context_revision from "
-            "the same ready read when preparing a Work batch or a continuation. "
-            "Stopped tails never resume automatically. "
-            "Read context_ready and context_reason before composing. Historical cursor or "
-            "dialog_events_cursor pages never grant a sendable snapshot; raw text continuation "
-            "uses each event text_next_cursor. After projection catches up, perform a new "
-            "no-cursor read and review all returned events. "
-            "Use ru:chat:<chat_id> to find the newest pending reply task and read its context "
-            "in one exact, granted RU Business chat. Use the returned task UUID for paging. "
-            "Return one scoped RU/BY conversation as a chronological text, voice "
-            "and attachment timeline. Visible custom_emoji IDs have UTF-16 offsets in entities. "
-            "Attachment metadata is listed without a "
-            "provider call. Immediate same-chat reply snapshots and quoted excerpts "
-            "identify the original text or document, even outside the history page. "
-            "Unavailable reply sources are explicit. Attachment metadata needs no "
-            "provider call; an exact task:attachment:message:index selector retrieves "
-            "one file on explicit request. Existing exact voice and latest call/voice "
-            "selectors remain available for compatibility."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task_id": {
-                    "oneOf": [
-                        {"type": "string", "format": "uuid"},
-                        {"type": "string", "pattern": RU_BUSINESS_CHAT_SELECTOR_PATTERN},
-                        {
-                            "type": "string",
-                            "pattern": "^(call|voice):(file|transcript):[0-9a-fA-F-]{36}$",
-                        },
-                        {
-                            "type": "string",
-                            "pattern": "^watch-voice(-file)?:(latest|[0-9a-fA-F-]{36})$",
-                        },
-                        {
-                            "type": "string",
-                            "pattern": (
-                                "^[0-9a-fA-F-]{36}:voice:[0-9a-fA-F-]{36}$"
-                            ),
-                        },
-                        {
-                            "type": "string",
-                            "pattern": (
-                                "^[0-9a-fA-F-]{36}:attachment:"
-                                "[0-9a-fA-F-]{36}:[0-9]+$"
-                            ),
-                        },
-                        {
-                            "type": "string",
-                            "pattern": (
-                                "^voice:latest:[a-z0-9_-]{1,64}$"
-                            ),
-                        },
-                        {
-                            "type": "string",
-                            "pattern": (
-                                "^voice:latest-file:[a-z0-9_-]{1,64}$"
-                            ),
-                        },
-                        {
-                            "type": "string",
-                            "pattern": (
-                                "^voice:latest-transcript:[a-z0-9_-]{1,64}$"
-                            ),
-                        },
-                        {
-                            "type": "string",
-                            "enum": [
-                                "call:latest",
-                                "call:latest-file",
-                                "call:latest-transcript",
-                            ],
-                        },
-                    ],
-                    "examples": [
-                        "48aa85f2-651e-43c0-b027-bf9efb22084e",
-                        "voice:latest-transcript:ru",
-                        "call:latest-transcript",
-                    ],
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 100,
-                    "default": 20,
-                },
-                "cursor": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 512,
-                },
-            },
-            "required": ["task_id"],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_get_reply_context"],
-        "annotations": READ_ONLY_TOOL_ANNOTATIONS,
-    }
-    return _with_security_scheme(tool=tool, settings=settings, scope="gate:inbox:read")
+    return _registered_tool(settings, INBOX_TOOLS["gate_get_reply_context"])
 
 
 def _gate_owner_reply_readiness_tool(settings: Settings) -> JsonObject:
-    return _with_security_scheme(
-        tool={
-            "name": OWNER_REPLY_READINESS_TOOL_NAME,
-            "title": "Read exact owner reply readiness",
-            "description": (
-                "Read metadata only for one own RU/BY direct dialog. The recipient must be "
-                "the different explicitly granted owner account. Resolves a task UUID and "
-                "sequence-worker health without message text, history, provider calls or writes. "
-                "An optional exact provider_message_id correlates one fresh inbound task. "
-                "The time-stamped unbound observation is not an AI-zero guarantee or permission "
-                "to send; confirm the exact owner-only test scope before any live effect."
-            ),
-            "inputSchema": OWNER_REPLY_READINESS_INPUT_SCHEMA,
-            "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[OWNER_REPLY_READINESS_TOOL_NAME],
-            "annotations": READ_ONLY_TOOL_ANNOTATIONS,
-        },
-        settings=settings,
-        scope=OWNER_REPLY_READINESS_SCOPE,
-    )
+    return _registered_tool(settings, READINESS_TOOLS["gate_get_owner_reply_readiness"])
 
 
 async def _owner_reply_readiness_tool_result(
@@ -1590,242 +1491,23 @@ async def _owner_reply_readiness_tool_result(
 
 
 def _gate_save_reply_draft_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_save_reply_draft",
-        "title": "Save a Gate reply draft",
-        "description": (
-            "Read gate_get_reply_context first and pass its last message ID (context_snapshot) as "
-            "expected_context_snapshot. For a text batch sent through separate Work calls, "
-            "pass the same expected_context_revision from that read for every draft and "
-            "register all of them with gate_queue_approved_reply_sequence before sending. "
-            "Use the same flow for a one-draft batch, including after a dialog stop. "
-            "A revision-bound draft requires that registration. "
-            "After context_changed, show Mark the changed context and remaining drafts. "
-            "A new draft or snapshot does not move the old approval to a new revision. "
-            "Save proposed text with text_format=plain, markdown, or rich. Rich requires rich_content (gate.rich.v1) and omitted or empty text; supports heading, paragraph, list, blockquote, pre, table. Rich is single-message only; no series/captions. "
-            "Omitting text_format keeps the legacy literal contract without a formatting preview. "
-            "Markdown supports bold, italic, strike, underline, spoiler, links, code, headings, lists and quotes; unsupported or malformed syntax is rejected. "
-            + EMOJI_HINT + " Rich inline custom_emoji uses custom_emoji_id and alternative_text. "
-            "Telegram may restrict Business sending. Never silently replace with plain text. "
-            "Returns exact normalized text, UTF-16 entities and versioned formatting preview/hash. "
-            "Show that result before confirmation and pass its payload_sha256 to send/queue. "
-            "A reply must fit 4096 UTF-16 units after conversion; no automatic splitting. "
-            "For a task_id returned by answered_items, set follow_up=true explicitly. "
-            "This tool never approves or sends the message."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "format": "uuid"},
-                "expected_context_snapshot": {"type": "string", "pattern": SNAPSHOT_PATTERN},
-                "expected_context_revision": {"type": "string", "pattern": REVISION_PATTERN},
-                "text": {"type": "string", "maxLength": 65536},
-                "text_format": {"type": "string", "enum": ["plain", "markdown", "rich"]},
-                "rich_content": rich_content_schema(),
-                "follow_up": {"type": "boolean", "default": False},
-            },
-            "required": ["task_id", "expected_context_snapshot"],
-            "oneOf": [
-                {
-                    "properties": {"text_format": {"const": "rich"}, "text": {"const": ""}},
-                    "required": ["text_format", "rich_content"],
-                },
-                {
-                    "required": ["text"],
-                    "not": {
-                        "anyOf": [
-                            {"required": ["rich_content"]},
-                            {
-                                "properties": {"text_format": {"const": "rich"}},
-                                "required": ["text_format"],
-                            },
-                        ]
-                    },
-                },
-            ],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_save_reply_draft"],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": False,
-            "openWorldHint": False,
-        },
-    }
-    return _with_security_scheme(tool=tool, settings=settings, scope="gate:drafts:write")
+    return _registered_tool(settings, DRAFT_TOOLS["gate_save_reply_draft"])
 
 
 def _gate_send_approved_reply_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_send_approved_reply",
-        "title": "Send an explicitly approved Gate reply",
-        "description": (
-            "For images use expected_media_package_sha256 from the complete byte-backed image preview. "
-            "execution_id charges the same media execution budget for text regression. "
-            "Use expected_payload_sha256 from the displayed formatting preview; "
-            "required for explicit-mode drafts/captions. Legacy rows without a preview retain the old contract. "
-            "Send the exact saved draft through its originating RU/BY Telegram "
-            "Business account. Call only after showing the account, recipient and "
-            "final text to Mark and receiving explicit confirmation. "
-            "Report the outcome in the same conversation where the send was requested. "
-            "For context_changed, show the returned stop message and wait for Mark "
-            "to confirm the current context and the exact remaining texts. For an approved "
-            "Work batch, send the original saved draft IDs in order, always with the same "
-            "sequence_id returned at registration. Wait at least 60 seconds after a confirmed "
-            "predecessor. Never recreate the next draft with a fresh snapshot after approval. "
-            "Report a send only when sent=true; "
-            "an unknown outcome must stay unconfirmed."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "draft_id": {"type": "string", "format": "uuid"},
-                "sequence_id": {"type": "string", "format": "uuid"},
-                "confirmed": {"type": "boolean", "const": True},
-                "expected_payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "expected_media_package_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "execution_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
-                "expected_account": {
-                    "type": "string",
-                    "enum": ["RU", "BY"],
-                },
-                "expected_recipient_chat_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 255,
-                },
-            },
-            "required": [
-                "draft_id",
-                "confirmed",
-                "expected_account",
-                "expected_recipient_chat_id",
-            ],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_send_approved_reply"],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:messages:send",
-    )
+    return _registered_tool(settings, DELIVERY_TOOLS["gate_send_approved_reply"])
 
 
 def _gate_prepare_reply_document_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_prepare_reply_document",
-        "title": "Prepare one Gate Business document",
-        "description": (
-            "Read gate_get_reply_context first and pass its last message ID (context_snapshot) as "
-            "expected_context_snapshot. A changed dialog requires a new draft and approval. "
-            "Stage one original PDF/ZIP, Excel/Word/PowerPoint or JPEG/PNG/WEBP/GIF file as a document; "
-            "No conversion/compression. Max 8 MiB; private staging 24 hours. "
-            "Use caption_format=plain or markdown. Omitting it preserves legacy literal captions. "
-            "Returns saved caption text/entities/version/hash; max 1024 UTF-16 units after conversion. "
-            "Pass its formatting.payload_sha256 to approved send after showing the preview. "
-            "The base64 bytes are accepted only in this upload argument, never "
-            "in a text draft or tool response. No message is sent. Show Mark "
-            "account, recipient, file name, MIME, size, SHA-256 and exact caption."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "format": "uuid"},
-                "expected_context_snapshot": {"type": "string", "pattern": SNAPSHOT_PATTERN},
-                "filename": {"type": "string", "minLength": 1, "maxLength": 255},
-                "media_type": {"type": "string", "enum": DOCUMENT_MIME_TYPES},
-                "content_base64": {"type": "string", "minLength": 1, "maxLength": 11184812},
-                "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "caption": {"type": "string", "maxLength": 65536, "default": ""},
-                "caption_format": {"type": "string", "enum": ["plain", "markdown"]},
-                "follow_up": {"type": "boolean", "default": False},
-            },
-            "required": [
-                "task_id", "filename", "media_type", "content_base64", "expected_sha256",
-                "expected_context_snapshot"
-            ],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_prepare_reply_document"],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": False,
-            "openWorldHint": False,
-        },
-    }
-    return _with_security_scheme(tool=tool, settings=settings, scope="gate:drafts:write")
+    return _registered_tool(settings, DOCUMENT_TOOLS["gate_prepare_reply_document"])
 
 
 def _gate_send_approved_document_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_send_approved_document",
-        "title": "Send one explicitly approved Gate Business document",
-        "description": (
-            "Use expected_payload_sha256 from the displayed formatting preview; "
-            "required for explicit-mode drafts/captions. Legacy rows without a preview retain the old contract. "
-            "Send the exact staged file through its originating RU/BY Business "
-            "account. Call only after Mark has confirmed the displayed account, "
-            "recipient, filename, size, SHA-256 and exact caption."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "draft_id": {"type": "string", "format": "uuid"},
-                "confirmed": {"type": "boolean", "const": True},
-                "expected_payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "expected_account": {"type": "string", "enum": ["RU", "BY"]},
-                "expected_recipient_chat_id": {"type": "string", "minLength": 1},
-                "expected_document_filename": {"type": "string", "minLength": 1},
-                "expected_document_size_bytes": {"type": "integer", "minimum": 1},
-                "expected_document_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "expected_document_caption": {"type": "string", "maxLength": 1024},
-            },
-            "required": [
-                "draft_id", "confirmed", "expected_account", "expected_recipient_chat_id",
-                "expected_document_filename", "expected_document_size_bytes",
-                "expected_document_sha256", "expected_document_caption",
-            ],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_send_approved_document"],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-    }
-    return _with_security_scheme(tool=tool, settings=settings, scope="gate:messages:send")
+    return _registered_tool(settings, DELIVERY_TOOLS["gate_send_approved_document"])
 
 
 def _gate_stop_reply_sequence_tool(settings: Settings) -> JsonObject:
-    from app.infrastructure.reply_sequence_stop import StopRequest
-
-    return _with_security_scheme(tool={
-        "name": "gate_stop_reply_sequence",
-        "title": "Stop one selected Business reply sequence",
-        "description": (
-            "Only on an explicit stop request for this exact task, sequence, account and "
-            "recipient. Reuse the same request_id UUID for a retry. Stops unsent items only. "
-            "No Telegram send. A started request can finish later. Replaced IDs do not "
-            "stop a continuation. Read the current context to verify the result."
-        ),
-        "inputSchema": StopRequest.model_json_schema(),
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_stop_reply_sequence"],
-        "annotations": {
-            "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True,
-            "openWorldHint": False,
-        },
-    }, settings=settings, scope="gate:messages:send")
+    return _registered_tool(settings, DELIVERY_TOOLS["gate_stop_reply_sequence"])
 
 
 async def _stop_sequence_result(
@@ -1862,92 +1544,7 @@ async def _stop_sequence_result(
 
 
 def _gate_queue_approved_reply_sequence_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_queue_approved_reply_sequence",
-        "title": "Queue an explicitly approved Gate reply sequence",
-        "description": (
-            "Include expected_payload_sha256s in draft order from each displayed formatting preview; "
-            "required for explicit-mode drafts. A legacy-only sequence may omit digests. "
-            "Drafts must retain the context_snapshot reviewed at preparation. "
-            "A freshness refusal returns sent=false and scoped current_context when "
-            "gate:inbox:read is granted; review changes, prepare new drafts and obtain "
-            "a new exact approval. Set continues_sequence_id to the stopped series and "
-            "expected_context_revision to the revision Mark just reviewed. Use fresh drafts "
-            "for exactly the unsent tail, in order, and exclude sent or unknown items. "
-            "An unknown outcome requires reconciliation before continuation. "
-            "Never split or reformat during delivery. "
-            f"Queue {MIN_SEQUENCE_DRAFTS} to {MAX_SEQUENCE_DRAFTS} saved drafts "
-            "for the same RU/BY recipient with dispatch_mode=scheduled. "
-            "Select dispatch_mode=work for separate send calls. It registers 1 to 50 drafts "
-            "without scheduling them for the worker and requires expected_context_revision. "
-            "Use the returned sequence_id in every subsequent send. A stopped scheduled "
-            "series may also continue with just one remaining item. "
-            "Call only after showing Mark the account, recipient and every final "
-            "message in order and receiving one explicit confirmation of the whole "
-            "sequence. New sequences can start immediately. Continued items are due no "
-            "sooner than 60 seconds after the preceding confirmed delivery. "
-            "A new foreign dialog event durably stops the unsent tail. Read reply_sequences "
-            "in scoped reply context; no automatic resume or implicit approval of remaining drafts."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "draft_ids": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": MAX_SEQUENCE_DRAFTS,
-                    "uniqueItems": True,
-                    "items": {"type": "string", "format": "uuid"},
-                },
-                "confirmed": {"type": "boolean", "const": True},
-                "expected_payload_sha256s": {"type": "array", "minItems": 1, "maxItems": MAX_SEQUENCE_DRAFTS, "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
-                "expected_account": {
-                    "type": "string",
-                    "enum": ["RU", "BY"],
-                },
-                "expected_recipient_chat_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 255,
-                },
-                "interval_seconds": {"type": "integer", "const": 60},
-                "dispatch_mode": {"type": "string", "enum": ["scheduled", "work"]},
-                "expected_context_revision": {"type": "string", "pattern": REVISION_PATTERN},
-                "continues_sequence_id": {"type": "string", "format": "uuid"},
-            },
-            "required": [
-                "draft_ids",
-                "confirmed",
-                "expected_account",
-                "expected_recipient_chat_id",
-                "interval_seconds",
-            ],
-            "allOf": [{
-                "if": {"anyOf": [
-                    {"required": ["dispatch_mode"],
-                     "properties": {"dispatch_mode": {"const": "work"}}},
-                    {"required": ["continues_sequence_id"]},
-                ]},
-                "then": {"required": ["expected_context_revision"]},
-                "else": {"properties": {"draft_ids": {"minItems": MIN_SEQUENCE_DRAFTS}}},
-            }],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_queue_approved_reply_sequence"
-        ],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": False,
-            "openWorldHint": True,
-        },
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:messages:send",
-    )
+    return _registered_tool(settings, DELIVERY_TOOLS["gate_queue_approved_reply_sequence"])
 
 
 async def _save_reply_draft_tool_result(
@@ -2604,45 +2201,6 @@ def _oauth_challenge(
     )
 
 
-async def _dialog_context_error_result(
-    *, request_id: Any, code: str, message: str, principal: Principal,
-    session: AsyncSession, task_id: UUID | None = None, draft_id: UUID | None = None,
-) -> JsonObject:
-    await session.rollback()
-    current_context = None
-    details: JsonObject = {"sent": False, "current_context": None}
-    if code == "context_changed":
-        message = CONTEXT_CHANGED_REPLY_TEXT
-    elif code == "context_unavailable":
-        details["reason"] = message
-    try:
-        if "gate:inbox:read" not in principal.scopes:
-            return _tool_error_result(
-                request_id=request_id, code=code, message=message,
-                details=details,
-            )
-        if task_id is None and draft_id is not None:
-            scope = principal.access_scope
-            task_id = await session.scalar(select(ReplyDraft.reply_task_id).where(
-                ReplyDraft.id == draft_id,
-                ReplyDraft.account_id.in_(scope.account_ids),
-                ReplyDraft.project_id.in_(scope.project_ids),
-            ))
-        if task_id is not None:
-            current_context = await get_reply_context(
-                session=session, scope=principal.access_scope, task_id=task_id, limit=30,
-                principal_subject=principal.subject,
-            )
-    except Exception:
-        # A failed context read cannot turn a refusal into a send or leak DB details.
-        await session.rollback()
-    details["current_context"] = current_context
-    return _tool_error_result(
-        request_id=request_id, code=code, message=message,
-        details=details,
-    )
-
-
 def _format_unanswered_text(inbox: JsonObject) -> str:
     lines = [f"Unanswered Gate conversations: {inbox['count']}"]
     if not inbox["items"]:
@@ -2682,31 +2240,12 @@ def _commit(settings: Settings) -> str:
 
 def _gate_media_tool(settings: Settings, *, prepare: bool) -> JsonObject:
     name = "gate_prepare_reply_media" if prepare else "gate_preview_reply_media"
-    scope = "gate:drafts:write" if prepare else "gate:inbox:read"
-    return _with_security_scheme(tool={
-        "name": name,
-        "title": "Upload and prepare Gate images" if prepare else "Preview prepared Gate images",
-        "description": (
-            "Upload exact PNG/JPEG bytes as structured base64; no URLs or server paths. "
-            "Prepare photo, album or native Rich photo/slideshow/collage. Rich input uses "
-            "gate.rich.v2 and batch aliases item:1 through item:N; staging replaces them "
-            "with immutable scoped refs and output hashes. execution_expires_at is the exact "
-            "bounded authorization deadline (at most 48h); shared budget is 12 writes/20 messages. "
-            "Returns actual prepared images plus full snapshot/hash, captions and order. Not sent. "
-            if prepare else "Read the actual immutable prepared image bytes and full snapshot "
-            "inside the principal scope. Show all images, transforms, captions, order, sender, "
-            "recipient and package hash before approved send."
-        ),
-        "inputSchema": PREPARE_INPUT_SCHEMA if prepare else PREVIEW_INPUT_SCHEMA,
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[name],
-        "annotations": {"readOnlyHint": not prepare, "destructiveHint": False,
-                        "idempotentHint": True, "openWorldHint": False},
-    }, settings=settings, scope=scope)
+    return _registered_tool(settings, MEDIA_TOOLS[name])
 
 
 def _gate_prepare_reply_media_tool(settings: Settings) -> JsonObject:
-    return _gate_media_tool(settings, prepare=True)
+    return _registered_tool(settings, MEDIA_TOOLS["gate_prepare_reply_media"])
 
 
 def _gate_preview_reply_media_tool(settings: Settings) -> JsonObject:
-    return _gate_media_tool(settings, prepare=False)
+    return _registered_tool(settings, MEDIA_TOOLS["gate_preview_reply_media"])

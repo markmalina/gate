@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from app.api import mcp_routes
+from app.api import mcp_dialog_errors, mcp_routes
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.application.reply_sequences import ReplySequenceError
 from app.core.mcp_security import AccessScope, Principal
@@ -89,7 +89,7 @@ async def test_sequence_freshness_errors_share_scoped_context_contract(
     session.scalar.return_value = task_id
     context = {"context_snapshot": "102", "context_ready": True}
     reader = AsyncMock(return_value=context)
-    monkeypatch.setattr(mcp_routes, "get_reply_context", reader)
+    monkeypatch.setattr(mcp_dialog_errors, "get_reply_context", reader)
     response = await mcp_routes._queue_approved_reply_sequence_tool_result(
         request_id=1, arguments=_arguments((uuid4(), uuid4())),
         principal=_principal(read=read), session=session,
@@ -117,7 +117,7 @@ async def test_sequence_context_lookup_failure_preserves_original_refusal(
     session = AsyncMock()
     session.scalar.return_value = None if failure == "outside_scope" else uuid4()
     reader = AsyncMock(side_effect=RuntimeError("synthetic private DB detail"))
-    monkeypatch.setattr(mcp_routes, "get_reply_context", reader)
+    monkeypatch.setattr(mcp_dialog_errors, "get_reply_context", reader)
     response = await mcp_routes._queue_approved_reply_sequence_tool_result(
         request_id=1, arguments=_arguments((uuid4(), uuid4())),
         principal=_principal(read=True), session=session,
@@ -139,7 +139,7 @@ async def test_nonfreshness_sequence_errors_do_not_read_context(monkeypatch, cod
     _reject_writer(monkeypatch, code)
     session = AsyncMock()
     reader = AsyncMock()
-    monkeypatch.setattr(mcp_routes, "get_reply_context", reader)
+    monkeypatch.setattr(mcp_dialog_errors, "get_reply_context", reader)
     response = await mcp_routes._queue_approved_reply_sequence_tool_result(
         request_id=1, arguments=_arguments((uuid4(), uuid4())),
         principal=_principal(read=True), session=session,

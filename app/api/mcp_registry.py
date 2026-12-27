@@ -5,10 +5,12 @@ from dataclasses import dataclass
 from inspect import iscoroutinefunction
 from types import MappingProxyType
 
+from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.mcp_security import Principal
+from app.services.telegram import TelegramClient
 
 type Policy = Callable[[Settings], bool]
 type Schema = Mapping[str, object]
@@ -21,6 +23,8 @@ class ToolCall:
     principal: Principal
     settings: Settings
     session: AsyncSession
+    request: Request | None = None
+    telegram: TelegramClient | None = None
 
 
 def _freeze(value: object) -> object:

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from app.api import mcp_reply_context, mcp_routes
+from app.api import mcp_dialog_errors, mcp_reply_context, mcp_routes
 from app.application.worker_health import REPLY_SEQUENCE_WORKER, WorkerHealthRegistry
 from app.core.config import Settings
 from app.worker import reply_sequences as worker
@@ -49,7 +49,7 @@ async def test_context_and_freshness_refusal_pass_authenticated_subject(monkeypa
     task = uuid4()
     reader = AsyncMock(return_value=None)
     monkeypatch.setattr(mcp_reply_context, "get_reply_context", reader)
-    monkeypatch.setattr(mcp_routes, "get_reply_context", reader)
+    monkeypatch.setattr(mcp_dialog_errors, "get_reply_context", reader)
     args = {"request_id": 1, "principal": principal, "session": AsyncMock()}
     await mcp_reply_context._get_reply_context_tool_result(
         arguments={"task_id": str(task)}, settings=Settings(_env_file=None), **args,

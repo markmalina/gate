@@ -15,20 +15,16 @@ from sqlalchemy.orm import defer
 
 from app.api import mcp_routes
 from app.api.audio_processing_history import (
-    AUDIO_PROCESSING_HISTORY_SCHEMA,
     call_processing_history,
     telegram_processing_history,
 )
 from app.api.deps import get_db_session
 from app.api.mcp_results import tool_error_result, tool_result
 from app.api.mcp_schemas import (
-    ATTACHMENT_DETAILS_SCHEMA,
-    COMMON_DEFINITIONS,
-    CONTACT_DETAILS_SCHEMA,
-    REPLY_CONTEXT_MESSAGE_SCHEMA,
-    REPLY_CONTEXT_ERROR_SCHEMA,
-    REPLY_CONTEXT_SUCCESS_SCHEMA,
-    VOICE_DETAILS_SCHEMA,
+    FEED_ITEM_SCHEMA as FEED_ITEM_SCHEMA,
+    FEED_REPLY_CONTEXT_OUTPUT_SCHEMA,
+    FEED_SUCCESS_SCHEMA as FEED_SUCCESS_SCHEMA,
+    OWNER_FEED_TIMEZONE,
 )
 from app.api.routes import get_telegram_client
 from app.application.telegram_contacts import extract_scoped_telegram_contact
@@ -51,122 +47,7 @@ db_session_dependency = Depends(get_db_session)
 telegram_client_dependency = Depends(get_telegram_client)
 
 JsonObject = dict[str, Any]
-OWNER_FEED_TIMEZONE = "Europe/Berlin"
 FEED_PREFIXES = ("feed:day:", "lenta:day:")
-
-FEED_ITEM_SCHEMA: JsonObject = {
-    "type": "object",
-    "properties": {
-        "source_ref": {"type": "string", "minLength": 1, "maxLength": 128},
-        "occurred_at": {"type": "string", "format": "date-time"},
-        "source": {
-            "type": "string",
-            "enum": ["telegram_ru", "telegram_by", "telegram", "phone_call"],
-        },
-        "account_alias": {"type": ["string", "null"]},
-        "medium": {"type": "string", "enum": ["text", "voice", "call"]},
-        "direction": {
-            "type": "string",
-            "enum": ["inbound", "outbound", "mixed"],
-        },
-        "actor": {"type": "string", "minLength": 1, "maxLength": 255},
-        "counterparty": {"type": "string", "minLength": 1, "maxLength": 255},
-        "summary": {"type": ["string", "null"], "maxLength": 12000},
-        "summary_status": {"type": ["string", "null"], "maxLength": 32},
-        "outcome": {"type": ["string", "null"], "maxLength": 12000},
-        "semantic_input_private": {
-            "type": ["string", "null"],
-            "maxLength": 100000,
-        },
-        "semantic_status": {
-            "type": "string",
-            "enum": [
-                "source_ready", "transcript_pending", "no_text",
-                "source_unavailable", "processing_failed",
-            ],
-        },
-        "original_available": {"type": "boolean"},
-        "transcript_status": {"type": ["string", "null"], "maxLength": 32},
-        "transcription_reason_code": {
-            "type": ["string", "null"],
-            "maxLength": 128,
-        },
-        "summary_reason_code": {
-            "type": ["string", "null"],
-            "maxLength": 128,
-        },
-        "processing_history": AUDIO_PROCESSING_HISTORY_SCHEMA,
-    },
-    "required": [
-        "source_ref",
-        "occurred_at",
-        "source",
-        "account_alias",
-        "medium",
-        "direction",
-        "actor",
-        "counterparty",
-        "summary",
-        "summary_status",
-        "outcome",
-        "semantic_input_private",
-        "semantic_status",
-        "original_available",
-        "transcript_status",
-        "transcription_reason_code",
-        "summary_reason_code",
-    ],
-    "additionalProperties": False,
-}
-
-FEED_SUCCESS_SCHEMA: JsonObject = {
-    "type": "object",
-    "properties": {
-        "feed": {"type": "string", "const": "lenta"},
-        "date": {"type": "string", "format": "date"},
-        "timezone": {"type": "string", "const": OWNER_FEED_TIMEZONE},
-        "items": {
-            "type": "array",
-            "items": {"$ref": "#/$defs/communication_feed_item"},
-            "maxItems": 500,
-        },
-        "count": {"type": "integer", "minimum": 0, "maximum": 500},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 500},
-        "truncated": {"type": "boolean"},
-        "semantic_processing_required": {"type": "boolean", "const": True},
-        "present_source_verbatim_by_default": {"type": "boolean", "const": False},
-    },
-    "required": [
-        "feed",
-        "date",
-        "timezone",
-        "items",
-        "count",
-        "limit",
-        "truncated",
-        "semantic_processing_required",
-        "present_source_verbatim_by_default",
-    ],
-    "additionalProperties": False,
-}
-
-FEED_REPLY_CONTEXT_OUTPUT_SCHEMA: JsonObject = {
-    "type": "object",
-    "$defs": {
-        **copy.deepcopy(COMMON_DEFINITIONS),
-        "voice_details": copy.deepcopy(VOICE_DETAILS_SCHEMA),
-        "attachment_details": copy.deepcopy(ATTACHMENT_DETAILS_SCHEMA),
-        "contact_details": copy.deepcopy(CONTACT_DETAILS_SCHEMA),
-        "reply_context_message": copy.deepcopy(REPLY_CONTEXT_MESSAGE_SCHEMA),
-        "communication_feed_item": FEED_ITEM_SCHEMA,
-    },
-    "oneOf": [
-        REPLY_CONTEXT_SUCCESS_SCHEMA,
-        FEED_SUCCESS_SCHEMA,
-        REPLY_CONTEXT_ERROR_SCHEMA,
-    ],
-}
-
 
 @router.post("/mcp")
 async def communication_feed_mcp_endpoint(
