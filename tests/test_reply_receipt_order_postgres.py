@@ -6,14 +6,16 @@ from uuid import uuid4
 
 import pytest
 from app.core.config import Settings
+from app.infrastructure import reply_sends
 from app.infrastructure.dialog_snapshots import dialog_snapshot
 from app.infrastructure.reply_sends import SqlTelegramReplySender
-from app.models.domain import Conversation, Message, ReplyDraft, ReplyTask
+from app.models.domain import Conversation, ConversationStatus, Message, ReplyDraft, ReplyTask
 from sqlalchemy import event, func, select
 from sqlalchemy.engine import make_url
 
 from test_reply_sends_postgres import (
     _command,
+    _dismiss_task_and_close_conversation,
     _LiteralRecordingTelegram,
     _postgres_sessions,
     _seed_reply,
@@ -168,3 +170,41 @@ async def test_committed_receipt_survives_projection_error(monkeypatch):
             ).send(command)
         assert replay.sent and replay.idempotent_replay and replay.provider_message_id == "700"
         assert len(telegram.plain_calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("terminal", [ConversationStatus.CLOSED, ConversationStatus.MUTED])
+async def test_human_decision_between_receipt_read_and_lock(monkeypatch, terminal):
+    url = Settings(_env_file=None).database_url
+    if not url or make_url(url).host not in {"127.0.0.1", "localhost", "::1"}:
+        pytest.skip("requires a local disposable PostgreSQL instance")
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        command = _command(seed, seed.draft_ids[0])
+        telegram = _LiteralRecordingTelegram()
+        ingress = reply_sends.lock_dialog_ingress
+        decided = False
+
+        async def close_before_ingress(session):
+            nonlocal decided
+            if telegram.plain_calls and not decided:
+                await _dismiss_task_and_close_conversation(
+                    sessions, seed=seed, conversation_status=terminal.value,
+                )
+                decided = True
+            await ingress(session)
+
+        monkeypatch.setattr(reply_sends, "lock_dialog_ingress", close_before_ingress)
+        for replay in (False, True):
+            async with sessions() as session:
+                result = await SqlTelegramReplySender(
+                    session=session, telegram=telegram, settings=_settings(),
+                ).send(command)
+            assert result.sent and result.idempotent_replay is replay
+            assert decided and len(telegram.plain_calls) == 1
+            async with sessions() as session:
+                conversation = await session.get(Conversation, seed.conversation_id)
+                assert conversation.status == terminal.value
+                assert not conversation.requires_reply
+                assert conversation.last_outbound_at is not None

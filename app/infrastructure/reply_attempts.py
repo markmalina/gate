@@ -60,6 +60,8 @@ class SqlAttemptRepository:
         conversation_result = await self._session.execute(
             select(Conversation)
             .where(Conversation.id == context.conversation_id)
+            # Refresh the object read before ingress with the decision under row lock.
+            .execution_options(populate_existing=True)
             .with_for_update()
         )
         conversation = conversation_result.scalar_one_or_none()
