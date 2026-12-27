@@ -648,13 +648,16 @@ async def test_concurrent_media_reservation_charges_once_and_no_second_http() ->
         seed = await _seed_reply(sessions)
         _, command = await prepared(sessions, seed)
         telegram = MediaTelegram(blocked=True)
-        first = asyncio.create_task(deliver(sessions, telegram, command))
-        await asyncio.wait_for(telegram.started.wait(), timeout=5)
-        second = await deliver(sessions, telegram, command)
-        assert second.status == "unknown" and second.idempotent_replay
+        # Always drain or cancel the sender before the disposable schema is removed.
+        async with asyncio.TaskGroup() as group:
+            first = group.create_task(deliver(sessions, telegram, command))
+            await asyncio.wait_for(telegram.started.wait(), timeout=5)
+            second = await deliver(sessions, telegram, command)
+            assert second.status == "unknown" and second.idempotent_replay
+            assert len(telegram.calls) == 1
+            telegram.release.set()
+        assert first.result().sent
         assert len(telegram.calls) == 1
-        telegram.release.set()
-        assert (await first).sent
 
 
 @pytest.mark.anyio

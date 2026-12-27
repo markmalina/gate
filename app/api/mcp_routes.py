@@ -419,7 +419,11 @@ async def _read_mcp_request(request: Request) -> JsonObject:
     return await read_mcp_payload(request, limit=_MAX_MCP_BODY_BYTES)
 
 
-@router.get(SAVED_MEDIA_PATH + "/{message_id}/{attachment_ref}", include_in_schema=False)
+# The main app has its own MCP POST chain. Mount this GET independently.
+saved_media_router = APIRouter()
+
+
+@saved_media_router.get(SAVED_MEDIA_PATH + "/{message_id}/{attachment_ref}", include_in_schema=False)
 async def mcp_saved_media_download(
     message_id: int,
     attachment_ref: str,
@@ -433,6 +437,9 @@ async def mcp_saved_media_download(
         authorization=request.headers.get("Authorization"),
         byte_range=request.headers.get("Range"),
     )
+
+
+router.include_router(saved_media_router)
 
 
 @router.post("/mcp")
