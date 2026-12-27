@@ -59,9 +59,13 @@ def test_media_projection_is_detached_from_cached_evidence():
     ctx = _media_context()
     attempt = _attempt(ctx, "sent")
     sender._rich_receipt_context[attempt.id] = ("revision", "time")
-    sender._media_receipts[ctx.media["package_id"]] = {
-        "status": "sent", "items": [{"outcome": "sent", "provider_message_id": "17"}],
-    }
+    from app.application.reply_receipt import empty_media_receipt
+
+    proof = empty_media_receipt(ctx.media, "sent")
+    proof.update(attempt_id=str(attempt.id), confirmed_message_count=1, unknown_message_count=0,
+                 confirmed_item_count=1, unknown_item_count=0, provider_message_ids=["17"])
+    proof["items"][0].update(outcome="sent", provider_message_id="17")
+    sender._media_receipts[ctx.media["package_id"]] = proof
     result = sender._attempt_result(attempt=attempt, context=ctx)
     result.media["items"][0]["outcome"] = "unknown"
     replay = sender._attempt_result(attempt=attempt, context=ctx, idempotent_replay=True)

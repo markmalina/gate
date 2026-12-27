@@ -11,6 +11,7 @@ from app.application.delivery_outcome import (
     Receipt,
     classify_delivery,
 )
+from app.application.reply_receipt import empty_media_receipt
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 
 from test_reply_receipt_projection import _attempt, _media_context
@@ -49,10 +50,14 @@ def test_partial_or_unmatched_ack_is_not_full_business_success():
     sender = SqlTelegramReplySender(session=None, telegram=None, settings=None)
     context = _media_context()
     attempt = replace(_attempt(context, "unknown"), provider_message_id="17")
-    sender._media_receipts[context.media["package_id"]] = {
-        "status": "unknown",
-        "items": [{"outcome": "sent", "provider_message_id": "17"}, {"outcome": "unknown"}],
-    }
+    context.media.update(expected_message_count=2, items=[
+        dict(context.media["items"][0], ordinal=i, media_ref=str(i)) for i in (1, 2)
+    ])
+    proof = empty_media_receipt(context.media, "unknown")
+    proof.update(attempt_id=str(attempt.id), confirmed_message_count=1, unknown_message_count=1,
+                 confirmed_item_count=1, unknown_item_count=1, provider_message_ids=["17"])
+    proof["items"][0].update(outcome="sent", provider_message_id="17")
+    sender._media_receipts[context.media["package_id"]] = proof
     for replay in (False, True):
         read = sender._attempt_result(attempt=attempt, context=context, idempotent_replay=replay)
         assert not read.sent and read.status == "unknown"
@@ -66,21 +71,25 @@ def test_short_album_ack_is_partial_without_guessing_positions():
     context = _media_context()
     context.media["expected_message_count"] = 3
     attempt = _attempt(context, "unknown")
-    proof = {
-        "attempt_id": str(attempt.id),
-        "package_id": str(context.media["package_id"]),
-        "package_sha256": context.media["package_sha256"],
-        "expected_message_count": 3,
-        "confirmed_message_count": 2,
-        "provider_message_ids": ["742", "744"],
-        "items": [{"outcome": "unknown"} for _ in range(3)],
-    }
+    context.media["items"] = [
+        dict(context.media["items"][0], ordinal=i, media_ref=str(i)) for i in (1, 2, 3)
+    ]
+    proof = empty_media_receipt(context.media, "unknown")
+    proof.update(attempt_id=str(attempt.id), confirmed_message_count=2, unknown_message_count=1,
+                 provider_message_ids=["742", "744"])
+    sender = SqlTelegramReplySender(session=None, telegram=None, settings=None)
     assert _delivery(attempt, context, proof, False).effect is Effect.PARTIAL
     assert [item["outcome"] for item in proof["items"]] == ["unknown"] * 3
     for changes in (
         {"attempt_id": "other"}, {"package_id": "other"}, {"package_sha256": "other"},
         {"confirmed_message_count": True}, {"confirmed_message_count": 3},
         {"provider_message_ids": ["742", "742"]}, {"provider_message_ids": ["742", "0"]},
+        {"expected_message_count": 3.0}, {"items": [{"outcome": "sent"}]},
+        {"items": list(reversed(proof["items"]))}, {"extra_diagnostic": "private"},
         {"expected_message_count": 4}, {"provider_message_ids": ["742"]},
     ):
         assert _delivery(attempt, context, proof | changes, False).effect is Effect.UNKNOWN
+        sender._media_receipts[context.media["package_id"]] = proof | changes
+        replay = sender._attempt_result(attempt=attempt, context=context, idempotent_replay=True)
+        assert replay.media == empty_media_receipt(context.media, "unknown")
+        assert not replay.sent and replay.status == "unknown"

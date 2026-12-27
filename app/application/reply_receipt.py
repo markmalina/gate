@@ -157,40 +157,91 @@ def conversation_status(status: str, *, unanswered: bool) -> str | None:
     return ConversationStatus.OPEN.value if unanswered else ConversationStatus.REPLIED.value
 
 
+def _bound_media(
+    attempt: AttemptSnapshot,
+    context: SendContextSnapshot,
+    media: ReplyMedia | None,
+) -> ReplyMedia | None:
+    """A cache hit is not proof of an attempt, package or positional match."""
+    package = context.media
+    if not package or not isinstance(media, dict):
+        return None
+    ids = media.get("provider_message_ids")
+    count = media.get("confirmed_message_count")
+    items = media.get("items")
+    if (
+        media.get("package_id") != str(package["package_id"])
+        or media.get("attempt_id") != str(attempt.id)
+        or media.get("package_sha256") != package["package_sha256"]
+        or media.get("status") != attempt.status
+        or type(media.get("expected_message_count")) is not int
+        or media["expected_message_count"] != package["expected_message_count"]
+        or type(count) is not int
+        or not isinstance(ids, list)
+        or len(ids) != count
+        or not all(isinstance(i, str) and i.isascii() and i.isdecimal()
+                   and not i.startswith("0") for i in ids)
+        or len(set(ids)) != count
+        or not isinstance(items, list)
+        or len(items) != len(package["items"])
+    ):
+        return None
+    # Compare against the approved snapshot, never the current ordinal in the DB.
+    template = empty_media_receipt(package, attempt.status)
+    for field in ("mode", "schema_version", "expected_item_count"):
+        if media.get(field) != template[field]:
+            return None
+    if media.keys() - template.keys() - {
+        "attempt_id", "runtime_revision", "reservation_time", "error_code"
+    }:
+        return None
+    confirmed = 0
+    unknown = 0
+    for item, original in zip(items, template["items"], strict=True):
+        if not isinstance(item, dict) or item.keys() != original.keys():
+            return None
+        if any(
+            item[key] != value for key, value in original.items()
+            if key not in {"outcome", "provider_message_id", "provider_media_group_id"}
+        ):
+            return None
+        if item["outcome"] == "sent":
+            if item["provider_message_id"] not in ids:
+                return None
+            confirmed += 1
+        elif item["outcome"] in ("failed", "unknown") and item["provider_message_id"] is None:
+            unknown += int(item["outcome"] == "unknown")
+        else:
+            return None
+    if (
+        media.get("confirmed_item_count") != confirmed
+        or media.get("unknown_item_count") != unknown
+    ):
+        return None
+    return media
+
+
 def _delivery(
     attempt: AttemptSnapshot,
     context: SendContextSnapshot,
     media: ReplyMedia | None,
     rich_ambiguous: bool,
 ) -> Delivery:
+    return _classify_bound(attempt, _bound_media(attempt, context, media), rich_ambiguous)
+
+
+def _classify_bound(
+    attempt: AttemptSnapshot, proof: ReplyMedia | None, rich_ambiguous: bool,
+) -> Delivery:
     receipt = Receipt.NONE
     if attempt.status == SendAttemptStatus.SENT.value:
         receipt = Receipt.ACCEPTED
-    elif (
-        attempt.status == SendAttemptStatus.UNKNOWN.value
-        and context.media is not None
-        and media is not None
-        and media.get("package_id") == str(context.media["package_id"])
-        and media.get("attempt_id") == str(attempt.id)
-        and media.get("package_sha256") == context.media["package_sha256"]
-    ):
-        # A short album response proves a subset of accepted messages without
-        # establishing which approved items they represent. Never guess positions.
-        ids = media.get("provider_message_ids")
-        count = media.get("confirmed_message_count")
-        expected = context.media["expected_message_count"]
-        if (
-            type(count) is int and 0 < count < expected
-            and media.get("expected_message_count") == expected
-            and isinstance(ids, list) and len(ids) == count
-            and all(isinstance(i, str) and i.isascii() and i.isdecimal()
-                    and not i.startswith("0") for i in ids)
-            and len(set(ids)) == count
-        ) or (
-            isinstance(media.get("items"), list) and any(
-                isinstance(item, dict) and item.get("outcome") == "sent" for item in media["items"]
-            )
+    elif attempt.status == SendAttemptStatus.UNKNOWN.value:
+        if proof and (
+            0 < proof["confirmed_message_count"] < proof["expected_message_count"]
+            or 0 < proof["confirmed_item_count"] < proof["expected_item_count"]
         ):
+            # A short response proves a subset without locating individual items.
             receipt = Receipt.PARTIAL
     dispatch = Dispatch.POSSIBLE
     if attempt.status == SendAttemptStatus.RESERVED.value and not rich_ambiguous:
@@ -215,7 +266,8 @@ def project_receipt(
     # SENT is the durable, route-validated full acknowledgement. A bare ID
     # on an UNKNOWN attempt may instead be evidence for reconciliation.
     media = media_receipts.get(context.media["package_id"]) if context.media else None
-    delivery = _delivery(attempt, context, media, rich_ambiguous)
+    media = _bound_media(attempt, context, media)
+    delivery = _classify_bound(attempt, media, rich_ambiguous)
     return ReplySendResult(
         attempt_id=attempt.id,
         draft_id=attempt.draft_id,
