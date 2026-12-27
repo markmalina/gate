@@ -56,6 +56,7 @@ async def build_status_snapshot(
     principal: Principal,
     protocol_version: str,
     tool_names: list[str],
+    include_call_receipts: bool = False,
 ) -> tuple[JsonObject, dict[str, int]]:
     """Collect the existing operational sections within the caller's MCP scope."""
     snapshot = await build_gate_status(
@@ -87,6 +88,7 @@ async def build_status_snapshot(
                     account=settings.dropbox_call_account_id,
                     accounts=principal.access_scope.account_ids,
                     projects=principal.access_scope.project_ids,
+                    include_calls=include_call_receipts is True,
                 )
         configured = product_available(settings)
         snapshot["personal_telegram_ru_bridge"] = {

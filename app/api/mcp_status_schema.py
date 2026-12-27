@@ -1591,3 +1591,6 @@ GATE_STATUS_OUTPUT_SCHEMA["properties"]["audio_receipts"] = _object({
         }),
     },
 })
+
+# Additive opt-in only. Older consumers reject extra keys on the default route.
+GATE_STATUS_OUTPUT_SCHEMA["properties"]["audio_receipts"]["properties"]["calls"] = _AUDIO_COUNTS

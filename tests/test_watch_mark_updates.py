@@ -307,7 +307,12 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
     from app.infrastructure.watch_voice_actions import operational_status
     from app.models.billing import BillingBudgetReservationModel
     from app.models.canonical import Workspace
-    from app.models.domain import TelegramVoiceArchive
+    from app.models.domain import (
+        TELEGRAM_MARK_RU_ACCOUNT_ID,
+        UNCLASSIFIED_PROJECT_ID,
+        PhoneCallRecording,
+        TelegramVoiceArchive,
+    )
     from app.models.watch_voice import WatchVoiceDrainRun, WatchVoiceRecoveryClaim
 
     now = datetime.now(UTC)
@@ -320,7 +325,8 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
         async with engine.begin() as connection:
             for model in (
                 Workspace, BillingBudgetReservationModel, WatchEarlyCard, WatchVoiceNote,
-                WatchVoiceDrainRun, WatchVoiceRecoveryClaim, WatchWorkText, TelegramVoiceArchive,
+                WatchVoiceDrainRun, WatchVoiceRecoveryClaim, WatchWorkText,
+                TelegramVoiceArchive, PhoneCallRecording,
             ):
                 await connection.run_sync(model.__table__.create)
         factory = async_sessionmaker(engine)
@@ -396,6 +402,40 @@ async def test_operator_delivery_counts_use_only_current_mark_receipts():
                 "no_receipt": 0, "transcribed": 10, "with_text": 10,
             }
             assert evidence["telegram"]["total"] == 0
+            assert "calls" not in evidence
+            for index, overrides in enumerate((
+                {}, {"workspace_key": "foreign"}, {"source_account_id": "foreign"},
+                {"project_id": uuid4()}, {"source_kind": "unrelated"},
+                {"data": None, "original_receipt": {"disposition": "gate_expired_14d_v1"}},
+                {"data": None, "transcript_text": None},
+            )):
+                fields = dict(
+                    workspace_key="mark-personal", source_account_id="fixture",
+                    project_id=UNCLASSIFIED_PROJECT_ID, source_file_id=str(index),
+                    source_revision="private-revision", source_path="private-audio",
+                    filename="private-call", media_type="audio/mpeg", size_bytes=1,
+                    sha256="a"*64, data=b"x", received_at=now,
+                    transcription_status="transcribed", transcript_text="private-transcript",
+                )
+                session.add(PhoneCallRecording(**(fields | overrides)))
+            await session.flush()
+            allowed = dict(
+                workspace="mark-personal", account="fixture",
+                accounts=frozenset({TELEGRAM_MARK_RU_ACCOUNT_ID}),
+                projects=frozenset({UNCLASSIFIED_PROJECT_ID}),
+            )
+            assert "calls" not in await audio_receipts(session, **allowed)
+            for change in ({"accounts": ids}, {"projects": ids}, {"workspace": "foreign"}):
+                assert "calls" not in await audio_receipts(
+                    session, **(allowed | change), include_calls=True
+                )
+            current = await audio_receipts(session, **allowed, include_calls=True)
+            validate(current, GATE_STATUS_OUTPUT_SCHEMA["properties"]["audio_receipts"])
+            assert current["calls"] == {
+                "total": 3, "local": 1, "overdue": 0, "expired": 1, "expired_with_text": 1,
+                "no_receipt": 1, "transcribed": 3, "with_text": 2,
+            }
+            assert "private-" not in json.dumps(current)
             assert len(evidence["pending"]) == 2
             assert {item["unknown"] for item in evidence["pending"]} == {True, False}
             for item in evidence["pending"]:

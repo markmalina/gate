@@ -422,12 +422,20 @@ async def mcp_endpoint(
                 request_id, arguments, principal, settings, session, telegram
             )
         if tool_name == "gate_get_status":
+            if "include_call_receipts" in arguments and (
+                type(arguments["include_call_receipts"]) is not bool
+                or set(arguments) != {"include_call_receipts"}
+            ):
+                return _jsonrpc_error(
+                    request_id=request_id, code=-32602, message="Invalid params"
+                )
             snapshot, calls_reasons = await build_status_snapshot(
                 session=session,
                 settings=settings,
                 principal=principal,
                 protocol_version=MCP_PROTOCOL_VERSION,
                 tool_names=MCP_LEGACY_STATUS_TOOL_NAMES,
+                include_call_receipts=arguments.get("include_call_receipts") is True,
             )
             return _tool_result(snapshot, format_status_text(snapshot, calls_reasons), request_id)
         if tool_name == "gate_alpha_list_installations":
@@ -958,7 +966,11 @@ def _gate_status_tool(settings: Settings) -> JsonObject:
         "name": "gate_get_status",
         "title": "Get Gate status",
         "description": "Return a scoped read-only Gate status snapshot.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"include_call_receipts": {"type": "boolean", "default": False}},
+            "additionalProperties": False,
+        },
         "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_get_status"],
         "annotations": READ_ONLY_TOOL_ANNOTATIONS,
     }

@@ -4,12 +4,15 @@ import asyncio
 import logging
 import os
 from collections.abc import Mapping
+from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 logger = logging.getLogger(__name__)
 Factory = async_sessionmaker[AsyncSession]
+Cursors = dict[str, tuple[datetime, UUID | str]]
 _TARGET = {
     "RAILWAY_PROJECT_ID": "972b6ab7-988a-421c-abfa-425451ad714f",
     "RAILWAY_ENVIRONMENT_ID": "a148b138-44b3-4349-9d4b-292880503055",
@@ -41,16 +44,17 @@ def enabled(workspace: str, env: Mapping[str, str] = os.environ) -> bool:
     )
 
 
-def _statement(table: str) -> str:
+def _statement(table: str, *, resume: bool = False) -> str:
     scope = _SCOPE[table]
+    after = "AND (received_at,id) > (:after_at,:after_id)" if resume else ""
     return f"""
     WITH picked AS (
-        SELECT id FROM public.{table}
+        SELECT id, received_at FROM public.{table}
         WHERE {scope} AND data IS NOT NULL AND original_receipt IS NULL
           AND received_at < transaction_timestamp() - interval '336 hours'
-          AND size_bytes > 0 AND size_bytes <= :available
+          AND size_bytes > 0 AND size_bytes <= :available {after}
         ORDER BY received_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
-    )
+    ), expired AS (
     UPDATE public.{table} AS a
        SET data=NULL, original_receipt=jsonb_build_object(
             'disposition','gate_expired_14d_v1',
@@ -62,10 +66,15 @@ def _statement(table: str) -> str:
        AND a.received_at < transaction_timestamp() - interval '336 hours'
        AND a.size_bytes=octet_length(a.data) AND encode(sha256(a.data),'hex')=a.sha256
     RETURNING a.size_bytes
+    )
+    SELECT expired.size_bytes, picked.received_at, picked.id
+    FROM picked LEFT JOIN expired ON true
     """
 
 
-async def expire_one(factory: Factory) -> tuple[str, int] | None:
+async def expire_one(factory: Factory, *, cursors: Cursors | None = None) -> tuple[str, int] | None:
+    if cursors is None:
+        cursors = {}
     async with factory.begin() as db:
         await db.execute(text("SET LOCAL lock_timeout='500ms'"))
         await db.execute(text("SET LOCAL statement_timeout='30s'"))
@@ -89,18 +98,34 @@ async def expire_one(factory: Factory) -> tuple[str, int] | None:
         if remaining <= 0:
             return None
         for table in _SCOPE:
-            size = await db.scalar(text(_statement(table)), {"available": remaining})
-            if size:
-                return table, int(size)
+            # Remember only the last mismatch in this process. No changes to
+            # bad rows. Revisit earlier rows after exhausting this ordered pass.
+            for _ in range(2):
+                cursor = cursors.get(table)
+                params: dict[str, object] = {"available": remaining}
+                if cursor is not None:
+                    params.update(after_at=cursor[0], after_id=cursor[1])
+                result = await db.execute(
+                    text(_statement(table, resume=cursor is not None)), params
+                )
+                picked = result.one_or_none()
+                if picked is None:
+                    cursors.pop(table, None)
+                    break
+                if picked.size_bytes is not None:
+                    return table, int(picked.size_bytes)
+                cursors[table] = (picked.received_at, picked.id)
+                logger.warning("audio_expiry_14d integrity mismatch table=%s", table)
     return None
 
 
 async def expiry_loop(factory: Factory) -> None:
     # Let startup and readiness finish. This loop has no Dropbox or model access.
+    cursors: Cursors = {}
     await asyncio.sleep(45)
     while True:
         try:
-            result = await expire_one(factory)
+            result = await expire_one(factory, cursors=cursors)
             if result is None:
                 logger.info("audio_expiry_14d idle")
                 await asyncio.sleep(360)
@@ -108,5 +133,6 @@ async def expiry_loop(factory: Factory) -> None:
                 logger.info("audio_expiry_14d table=%s bytes=%s", *result)
                 await asyncio.sleep(2)
         except Exception as exc:
+            cursors.clear()
             logger.error("audio_expiry_14d stopped type=%s", type(exc).__name__)
             await asyncio.sleep(360)

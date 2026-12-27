@@ -755,8 +755,8 @@
     "read_only,owner,agent,foreign": "a6b3e59c3ee98b576831c0d38a13dc44e76a8592c1fda1d62aa973239ea4c355"
   },
   "tool/gate_get_status": {
-    "legacy": "5a50637a57f49bb595670d98d245deb89638918ad8847987d752ad0b6c25ca6a",
-    "read_only,owner,agent,foreign": "d63e1048c18d71cf5e4b031a4bc57db35b58f90e1de30bda14f808e2fea40919"
+    "legacy": "0a0a61cee4297e0dd61d368ceb8debd06c98c1b8d226cecccdacf922d4ff6a61",
+    "read_only,owner,agent,foreign": "ec92ecebfab2343022b5520ef11567e4a6c8063544ec0767b233eac948b920c1"
   },
   "tool/gate_list_unanswered": {
     "legacy": "188838b9ccf5bc281f8ee07e4a59ada4d412e099858ea1df184a01a316901b20",
@@ -1054,8 +1054,8 @@
   },
   "tools/list": {
     "disabled": "bc0acf0389e3a9286a1c44eecae9db2351c9e79649a31a147ae2f508c4bd3eb0",
-    "legacy": "60659065b4cda3f81af99a26fd3bdfa57dd4845201247cb197d4ddb1725d34a4",
-    "owner,agent,foreign": "a0e966a62fca8136cb1ffde62d67482ffaa4b62d607a0f98e11cbaa7525dd1e1",
-    "read_only": "e7950e54249576035d54689a85df74f417715cb1ade8ae00b237a666b2bb764e"
+    "legacy": "c37c1d6632c5b0faa5d281d08e2ba2f05f32390aaf0d11da8fbf6200b83722f0",
+    "owner,agent,foreign": "347bb0bcdbf15132d59756598419a5b50d27f5c77b01783c2bba451797590114",
+    "read_only": "d91c938fdf2e2af19aa4f77c5072840226251eb6ac365dac83a4cc79c8eb55ca"
   }
 }

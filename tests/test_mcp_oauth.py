@@ -367,9 +367,11 @@ async def test_common_mcp_resolves_signed_workspace_grants(
     claims.update({f"{CLAIM_PREFIX}/{name}": value for name, value in restrictions.items()})
     token = jwt.encode(claims, signing_key, algorithm="RS256")
     seen: list[Principal] = []
+    options = []
 
     async def status_snapshot(*, principal: Principal, **_kwargs: Any) -> tuple[dict, list]:
         seen.append(principal)
+        options.append(_kwargs["include_call_receipts"])
         return {}, []
 
     app = FastAPI()
@@ -411,6 +413,26 @@ async def test_common_mcp_resolves_signed_workspace_grants(
     ) == expected
     assert principal.oauth_issuer == ISSUER
     assert principal.oauth_client_id == "synthetic-client"
+    assert options == [False]
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="https://gate.example"
+    ) as client:
+        for value in (True, False, None, "", 1, "true", {}):
+            reply = await client.post(
+                "/mcp", headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "gate_get_status", "arguments": {"include_call_receipts": value}
+                    },
+                },
+            )
+            if type(value) is bool:
+                assert reply.json()["result"]["isError"] is False
+            else:
+                assert reply.json()["error"]["code"] == -32602
+    assert options == [False, True, False]
+    assert all(item.access_scope == scope for item in seen)
 
 
 @pytest.mark.anyio
