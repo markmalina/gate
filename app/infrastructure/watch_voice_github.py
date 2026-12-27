@@ -9,17 +9,11 @@ from typing import Any
 
 import httpx
 
+from app.application.watch_source import WatchVoiceError as WatchVoiceError
 from app.core.watch_diary import REPOSITORY, diary_issue_url
 
 API = "https://api.github.com"
 MAX_BODY_BYTES = 24_000
-
-
-class WatchVoiceError(RuntimeError):
-    def __init__(self, code: str, *, unknown: bool = False) -> None:
-        self.code = code
-        self.unknown = unknown
-        super().__init__(code)
 
 
 @dataclass(frozen=True)

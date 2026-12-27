@@ -1,16 +1,14 @@
-# ruff: noqa
 """MCP protected-resource metadata and provider-neutral OAuth discovery."""
 
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
+from app.api import acceptance_entry
 from app.api.communication_feed_mcp import (
-    FEED_REPLY_CONTEXT_OUTPUT_SCHEMA,
     router as communication_feed_router,
 )
 from app.api.mcp_routes import MCP_TOOL_SCOPES, mcp_tool_catalog
-from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.personal_command_mcp import PERSONAL_COMMAND_SCOPES
 from app.api.personal_product_mcp import (
     DIALOG_EXECUTE_RESULTS,
@@ -30,8 +28,6 @@ from app.personal_telegram.ru_text_contract import (
     VIDEO_PREPARE,
 )
 from app.personal_telegram.rx_contract import RX_PREPARE
-
-MCP_TOOL_OUTPUT_SCHEMAS["gate_get_reply_context"] = FEED_REPLY_CONTEXT_OUTPUT_SCHEMA
 
 router = APIRouter()
 router.include_router(communication_feed_router)
@@ -120,10 +116,13 @@ async def mcp_metadata(
             ),
             "authorization_servers": _authorization_servers(settings),
             "scopes_supported": _resource_scopes(settings),
-            "current_read_only_scopes": MCP_READ_ONLY_SCOPES + (
+            "current_read_only_scopes": MCP_READ_ONLY_SCOPES
+            + (
                 ["gate:personal:jobs:read"]
-                if settings.gate_personal_command_tools_enabled or product_available(settings) else []
-            ) + (PRODUCT_READ_SCOPES if product_available(settings) else []),
+                if settings.gate_personal_command_tools_enabled or product_available(settings)
+                else []
+            )
+            + (PRODUCT_READ_SCOPES if product_available(settings) else []),
         },
         "tools": {**tools, "send_requires_explicit_confirmation": True},
         "personal_commands": personal_commands,
@@ -166,7 +165,8 @@ def _tool_diagnostics(settings: Settings) -> tuple[dict[str, list[str]], JsonObj
             tools["app_only"].append(name)
             continue
         scope = MCP_TOOL_SCOPES.get(name)
-        if scope is None:
+        # The Business preview has its own multi-scope authorization path.
+        if scope is None and name != acceptance_entry.NAME:
             personal_tools.append(name)
         if scope == "gate:messages:send" or name == SEND_TOOL or name in DIALOG_EXECUTE_RESULTS:
             tools["send"].append(name)
@@ -195,7 +195,16 @@ def _reply_formats(settings: Settings) -> JsonObject:
     return {
         "text_modes": ["plain", "markdown", "rich"],
         "legacy_omission": "literal",
-        "media": {"schema_version": "gate.rich.v2", "modes": ["photo", "album", "rich_photo", "rich_slideshow", "rich_collage"], "upload": "structured_base64", "preview": "actual_images", "max_file_bytes": 8388608, "max_package_bytes": 25165824, "max_items": 10, "retention_hours": 24},
+        "media": {
+            "schema_version": "gate.rich.v2",
+            "modes": ["photo", "album", "rich_photo", "rich_slideshow", "rich_collage"],
+            "upload": "structured_base64",
+            "preview": "actual_images",
+            "max_file_bytes": 8388608,
+            "max_package_bytes": 25165824,
+            "max_items": 10,
+            "retention_hours": 24,
+        },
         "rich": {
             "schema_version": "gate.rich.v1",
             "converter_version": "gate.telegram-rich.v1",

@@ -175,7 +175,7 @@ def test_m4a_media_type_is_deterministic_without_host_mime_tables(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "app.worker.dropbox_calls.mimetypes.guess_type",
+        "app.infrastructure.dropbox_audio.mimetypes.guess_type",
         lambda _filename: (None, None),
     )
     monkeypatch.setattr(

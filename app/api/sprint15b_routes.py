@@ -1,5 +1,3 @@
-# mypy: ignore-errors
-# ruff: noqa
 """Sprint 15b Telegram diagnostics for account-scoped Business messages."""
 
 import os
@@ -57,7 +55,9 @@ async def sprint15b_telegram_webhook(
     is_events_command = _is_events_command(text)
     is_webhook_command = _is_webhook_command(text)
     is_webhook_drop_pending_command = _is_webhook_drop_pending_command(text)
-    if not is_events_command and not is_webhook_command and not is_webhook_drop_pending_command:
+    if normalized is None or (
+        not is_events_command and not is_webhook_command and not is_webhook_drop_pending_command
+    ):
         return await sprint14b.sprint14b_telegram_webhook(
             request=request,
             x_telegram_secret=x_telegram_secret,

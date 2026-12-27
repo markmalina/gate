@@ -10,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.watch_diary import diary_issue_number
 from app.infrastructure.watch_mark_updates import mark_publication_source
+from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID, UNCLASSIFIED_PROJECT_ID
+from app.models.domain import PhoneCallRecording as Call
 from app.models.domain import TelegramVoiceArchive as Telegram
 from app.models.watch_voice import WatchEarlyCard as Card
 from app.models.watch_voice import WatchVoiceNote as Note
@@ -18,7 +20,7 @@ from app.models.watch_voice import WatchWorkText
 
 async def audio_receipts(
     session: AsyncSession, *, workspace: str, account: str,
-    accounts: frozenset[UUID], projects: frozenset[UUID],
+    accounts: frozenset[UUID], projects: frozenset[UUID], include_calls: bool = False,
 ) -> dict[str, Any]:
     if workspace != "mark-personal" or not account or not accounts or not projects:
         return {}
@@ -30,6 +32,17 @@ async def audio_receipts(
         ("telegram", Telegram, Telegram.transcription_status, Telegram.transcript_text,
          (Telegram.account_id.in_(accounts), Telegram.project_id.in_(projects))),
     )
+    if (
+        include_calls is True
+        and TELEGRAM_MARK_RU_ACCOUNT_ID in accounts
+        and UNCLASSIFIED_PROJECT_ID in projects
+    ):
+        sources += (("calls", Call, Call.transcription_status, Call.transcript_text, (
+            Call.workspace_key == workspace,
+            Call.source_account_id == account,
+            Call.source_kind == "phone_call_dropbox",
+            Call.project_id.in_(projects),
+        )),)
     for name, model, state, body, predicates in sources:
         local = model.data.is_not(None)
         expired = model.original_receipt["disposition"].as_string() == "gate_expired_14d_v1"

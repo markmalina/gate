@@ -1,4 +1,3 @@
-# mypy: ignore-errors
 """Scoped application query for the Gate MCP status snapshot."""
 
 from datetime import datetime

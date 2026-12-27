@@ -1,9 +1,7 @@
-# mypy: ignore-errors
-# ruff: noqa
 """Sprint 18b Telegram draft UX copy."""
 
-from datetime import UTC, datetime
 import logging
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Request
@@ -187,7 +185,10 @@ def _strip_existing_actions(text: str) -> str:
                 continue
             if normalized.startswith(("/", "✅", "👀", "📄", "✏️", "❌", "⏸")):
                 continue
-            if any(token in normalized for token in ("/send_", "/draft", "/done_", "/dismiss_", "/snooze_")):
+            if any(
+                token in normalized
+                for token in ("/send_", "/draft", "/done_", "/dismiss_", "/snooze_")
+            ):
                 continue
             skip = False
         result.append(line)

@@ -840,6 +840,40 @@ def test_series_binds_each_singleton_and_exact_order():
             ).verify()
 
 
+async def _wait_for_wal_fixture(factory, *, seconds=5):
+    """Wait for a quiet measurement start, never replay a failed write.
+
+    Every connection is local to this synthetic fixture. PostgreSQL may still
+    be vacuuming catalogs after earlier test schemas were created and dropped.
+    A concurrent writer is tested separately and deliberately does not wait.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    quiet_since = None
+    while True:
+        async with factory() as s:
+            # One transaction per observation. pg_stat_activity is snapshot based.
+            observed = tuple((await s.execute(text("""
+                SELECT EXISTS (SELECT FROM pg_stat_progress_basebackup),
+                       EXISTS (SELECT FROM pg_stat_progress_vacuum),
+                       EXISTS (SELECT FROM pg_stat_progress_cluster),
+                       EXISTS (SELECT FROM pg_stat_progress_create_index),
+                       EXISTS (SELECT FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+                               AND backend_xid IS NOT NULL)
+            """))).one())
+        # A single gap between maintenance transactions is not a quiet window.
+        now = loop.time()
+        if any(observed):
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = now
+        elif now - quiet_since >= 0.25 and now <= deadline:
+            return
+        if now >= deadline:
+            raise TimeoutError(f"busy WAL fixture (backup,vacuum,cluster,index,writer): {observed}")
+        await asyncio.sleep(0.05)
+
+
 @pytest.mark.anyio
 async def test_metered_initial_real_pg_rollback_and_readback(factory, monkeypatch):
     from app.worker import audio_initial_wal as wal
@@ -927,6 +961,8 @@ async def test_metered_initial_real_pg_rollback_and_readback(factory, monkeypatc
                     await guarded.after_write(s)
         async with factory.begin() as writer:
             await writer.execute(text("SELECT pg_current_xact_id()"))
+            with pytest.raises(TimeoutError, match="busy WAL fixture"):
+                await _wait_for_wal_fixture(factory, seconds=0)
             with pytest.raises(UnsafeOriginal, match="reserve_unconfirmed"):
                 await run(limited)
 
@@ -935,6 +971,7 @@ async def test_metered_initial_real_pg_rollback_and_readback(factory, monkeypatc
         capacity = iter((0, 64 * wal.MIB, 64 * wal.MIB, wal.TAIL - 1))
         monkeypatch.setattr(wal, "contiguous_bytes", lambda *args: next(capacity))
         for _ in range(2):
+            await _wait_for_wal_fixture(factory)
             with pytest.raises(UnsafeOriginal, match="wal_capacity"):
                 await run()
             async with factory() as s:
@@ -944,12 +981,14 @@ async def test_metered_initial_real_pg_rollback_and_readback(factory, monkeypatc
         tail = wal.TAIL + 8 * wal.MIB
         capacity = iter((start - 1, start, start, tail - 1, start, start, tail))
         for _ in range(2):
+            await _wait_for_wal_fixture(factory)
             with pytest.raises(UnsafeOriginal, match="wal_capacity"):
                 await run(limited)
             async with factory() as s:
                 current = await s.get(PhoneCallRecording, row.id)
                 assert current.data == row.data and current.original_receipt is None
         monkeypatch.setattr(wal, "original_bytes", external)
+        await _wait_for_wal_fixture(factory)
         assert await run(limited) == row.size_bytes
         monkeypatch.setattr(wal, "contiguous_bytes", lambda *args: 64 * wal.MIB)
         assert await run() == 0

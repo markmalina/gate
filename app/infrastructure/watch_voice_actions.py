@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import Settings
 from app.core.watch_diary import OWNER_ID, REPOSITORY, REPOSITORY_ID
 from app.core.watch_voice_actions_oidc import WORKFLOW_PATH
+from app.infrastructure import watch_voice_operations as commands
+from app.infrastructure.dropbox_audio import _refresh_access_token, _verify_account_id
 from app.infrastructure.watch_mark_updates import mark_publication_source
 from app.infrastructure.watch_voice_github import MarkInboxClient, WatchVoiceError
 from app.infrastructure.watch_voice_post_payment import continue_note
@@ -35,8 +37,6 @@ from app.models.watch_voice import (
     WatchVoiceNote,
     WatchVoiceRecoveryClaim,
 )
-from app.worker import watch_voice as worker
-from app.worker.dropbox_calls import _refresh_access_token, _verify_account_id
 
 BINDING_PATH = ".gate/watch-voice-binding.json"
 BOT_WRITER = "github-actions[bot]"
@@ -272,7 +272,7 @@ async def bound_settings(
             for name, field in Settings.model_fields.items()
         }
     )
-    worker.validate_settings(scoped, require_stt=not settings.gate_watch_voice_early_cards_only)
+    commands.validate_settings(scoped, require_stt=not settings.gate_watch_voice_early_cards_only)
     return scoped
 
 
@@ -347,7 +347,7 @@ async def drain(
             scoped, factory, http, binding, authorization_sha=claims["sha"]
         )
         return await publish_result(factory, client, continued_note)
-    await worker.ensure_cursor(scoped, factory)
+    await commands.ensure_cursor(scoped, factory)
     if binding["scope"] == "future-only":
         # Stable cutover excludes every preexisting archived/queued note. Commit
         # before intake, so a later outage cannot move the watermark past new notes.
@@ -388,7 +388,7 @@ async def drain(
                 {"cursor": cursor}
                 if cursor
                 else {
-                    "path": worker.PATH,
+                    "path": commands.PATH,
                     "recursive": False,
                     "include_deleted": False,
                 }
@@ -422,7 +422,7 @@ async def drain(
                     )
                 ):
                     continue
-                entry = worker.source_entry(item)
+                entry = commands.source_entry(item)
                 if entry is None:
                     continue
                 if scoped.gate_watch_voice_file_id and (
@@ -433,9 +433,10 @@ async def drain(
                 if binding["scope"] == "future-only":
                     if state.future_cutover_at is None:
                         raise WatchVoiceError("watch_voice_actions_cutover_required")
-                    if worker.timestamp(entry["server_modified"]) <= _utc(state.future_cutover_at):
+                    modified = commands.timestamp(entry["server_modified"])
+                    if modified <= _utc(state.future_cutover_at):
                         continue
-                await worker.store_entry(scoped, factory, http, token, entry)
+                await commands.store_entry(scoped, factory, http, token, entry)
             state.cursor = cursor = delta["cursor"]
             if not delta["has_more"]:
                 break
@@ -490,7 +491,7 @@ async def _process_w1_note(
                 or note.issue_url is not None
             ):
                 return result("deferred")
-            await worker.transcribe_note(scoped, factory, http, note.id)
+            await commands.transcribe_note(scoped, factory, http, note.id)
             async with factory() as session:
                 note = await session.get(WatchVoiceNote, admission.event_id)
             # An admitted in-flight STT may finish after expiry. No new publication then.
@@ -510,7 +511,7 @@ async def _process_queued_note(
     state: WatchVoiceCursor,
 ) -> dict[str, Any] | None:
     """Consume one eligible durable note; caller holds the intake coordinator lock."""
-    scope = worker.note_scope(scoped)
+    scope = commands.note_scope(scoped)
     if binding["scope"] == "future-only":
         if state.future_cutover_at is None:
             raise WatchVoiceError("watch_voice_actions_cutover_required")
@@ -554,7 +555,7 @@ async def _process_queued_note(
     if note is None:
         return None
     if note.transcription_state == "received":
-        await worker.transcribe_note(scoped, factory, http, note.id)
+        await commands.transcribe_note(scoped, factory, http, note.id)
         async with factory() as session:
             refreshed = await session.get(WatchVoiceNote, note.id)
         if refreshed is None:
@@ -572,7 +573,7 @@ async def publish_result(
         return result("processed", considered=1)
     before_part = note.next_part
     was_unknown = note.delivery_state == "unknown"
-    await worker.publish_note(factory, client, note, max_parts=1)
+    await commands.publish_note(factory, client, note, max_parts=1)
     async with factory() as session:
         refreshed = await session.get(WatchVoiceNote, note.id)
     if refreshed is None:

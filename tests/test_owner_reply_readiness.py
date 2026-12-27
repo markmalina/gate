@@ -12,7 +12,6 @@ from uuid import UUID, uuid4
 
 import jsonschema
 import pytest
-from app.application.mcp_inbox import find_ru_business_reply_task
 from app.application.owner_reply_readiness import (
     OWNER_REPLY_READINESS_INPUT_SCHEMA,
     OWNER_REPLY_READINESS_OUTPUT_SCHEMA,
@@ -24,6 +23,7 @@ from app.application.owner_reply_readiness import (
 from app.application.worker_health import REPLY_SEQUENCE_WORKER, WorkerHealthRegistry
 from app.core.config import Settings
 from app.core.mcp_security import AccessScope, Principal
+from app.infrastructure.mcp_inbox import find_ru_business_reply_task
 from app.models.agent import (
     AgentDefinitionModel,
     AgentDeploymentModel,

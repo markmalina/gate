@@ -25,18 +25,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.api.mcp_results import read_mcp_payload
-from app.api.personal_product_mcp import (
-    BRIDGE_HEADER,
-    BRIDGE_PATH,
-    MCP_RESOURCE,
-    PRODUCT_OWNER_SCOPE,
-    PRODUCT_SCOPES,
-    SAVED_BRIDGE_PATH,
-    SEND_TOOL,
-    valid_bridge_token,
-)
 from app.application.personal_telegram_transport import PersonalTelegramTransportError
+from app.core.http_payload import read_mcp_payload
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.core.mcp_security import Principal
 from app.infrastructure.database import database_runtime_lifespan
@@ -82,6 +72,16 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_INPUTS,
     OWNER_MEDIA_PATH,
     OwnerMediaTarget,
+)
+from app.personal_telegram.product_contract import (
+    BRIDGE_HEADER,
+    BRIDGE_PATH,
+    MCP_RESOURCE,
+    PRODUCT_OWNER_SCOPE,
+    PRODUCT_SCOPES,
+    SAVED_BRIDGE_PATH,
+    SEND_TOOL,
+    valid_bridge_token,
 )
 from app.personal_telegram.ru_channels import CHANNEL_INPUTS, ChannelPostsQuery, ChannelSummaryQuery
 from app.personal_telegram.ru_document_bridge import RuDocumentBridge

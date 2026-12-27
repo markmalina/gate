@@ -6,7 +6,7 @@ name only and must never be committed.
 
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.telegram_connectors import (
@@ -145,6 +145,9 @@ class Settings(BaseSettings):
     mcp_read_project_ids: str = Field(default="", validation_alias="MCP_READ_PROJECT_IDS")
     deployment_sha: str = Field(default="unknown", validation_alias="RAILWAY_GIT_COMMIT_SHA")
     deployment_service: str = Field(default="gate", validation_alias="RAILWAY_SERVICE_NAME")
+    railway_environment_name: str | None = Field(
+        default=None, validation_alias="RAILWAY_ENVIRONMENT_NAME", repr=False
+    )
     gate_account_ru_business_connection_id: str = Field(
         default="", validation_alias="GATE_ACCOUNT_RU_BUSINESS_CONNECTION_ID"
     )
@@ -768,6 +771,21 @@ class Settings(BaseSettings):
         le=100,
         validation_alias="GATE_REPLY_SEND_RECOVERY_LIMIT",
     )
+
+    @field_validator("gate_document_send_enabled", "gate_rich_send_enabled", mode="before")
+    @classmethod
+    def _optional_send_switch(cls, value: object) -> bool:
+        """A malformed optional permission disables only that delivery mode."""
+        if type(value) is bool:
+            return value
+        if type(value) is int:
+            return value == 1
+        if isinstance(value, bytes):
+            try:
+                value = value.decode("ascii")
+            except UnicodeDecodeError:
+                return False
+        return isinstance(value, str) and value.lower() in {"1", "on", "t", "true", "y", "yes"}
 
     @property
     def telegram_connectors(self) -> TelegramConnectorRegistry:

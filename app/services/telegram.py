@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import httpx
 
+from app.application.telegram_ack import clean_success
 from app.application.telegram_formatting import validate_entities
 
 
@@ -532,6 +533,12 @@ class TelegramClient:
 
         if not isinstance(result, dict):
             raise RuntimeError("Telegram API returned a non-object response")
+
+        if (
+            result.get("ok") is True and (not response.is_success or not clean_success(result))
+        ) or (result.get("ok") is not True and result.get("result") is not None):
+            # Neither a reliable rejection nor a reliable acknowledgement.
+            raise RuntimeError("telegram_response_conflict")
 
         if response.is_error or result.get("ok") is not True:
             raw_code = result.get("error_code")

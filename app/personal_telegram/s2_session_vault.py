@@ -1,9 +1,11 @@
-"""Server-side access to the owner-enrolled RU envelope on the specific S2 volume."""
+"""Server-side access to owner-enrolled session envelopes on isolated volumes."""
 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
 from uuid import UUID
@@ -19,6 +21,37 @@ VAULT = Path("/gate-vault")
 ENVELOPE = "ru-session.bin"
 SESSION_REF = "session_gate_s2_ru"
 RECOVERY_GENERATION = "GATE_PERSONAL_RU_RECOVERY_GENERATION"
+
+
+# One retained descriptor per affected vault, released by the OS at process exit.
+# No marker on disk blocks a clean restart.
+_UNCONFIRMED_BY_LOCKS: set[int] = set()
+
+
+@dataclass(slots=True)
+class BySessionLease:
+    disconnect_pending: bool = False
+
+
+@contextmanager
+def by_session_lock(vault: Path) -> Iterator[BySessionLease | None]:
+    """Coordinate BY probes and senders across processes, including older senders."""
+    from fcntl import LOCK_EX, LOCK_NB, flock
+
+    lease = BySessionLease()
+    lock = os.open(vault / ".by-sender.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            flock(lock, LOCK_EX | LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield lease
+    finally:
+        if lease.disconnect_pending:
+            _UNCONFIRMED_BY_LOCKS.add(lock)
+        else:
+            os.close(lock)
 
 
 def require_s2_mount(environment: Mapping[str, str]) -> None:

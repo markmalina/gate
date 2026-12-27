@@ -18,6 +18,7 @@ from app.infrastructure.beta_checkpoint_dispatch import (
 from app.infrastructure.beta_checkpoint_dispatch_drain import (
     SessionFactoryBetaCheckpointDispatchDrain,
 )
+from app.models import agent, alpha  # noqa: F401 - register Beta context FK targets
 from app.models.beta_space import (
     BetaCheckpointDispatchIntentModel,
     BetaSpaceBindingModel,
@@ -348,6 +349,96 @@ async def test_expired_sending_dispatch_becomes_unknown_without_resend() -> None
             assert intent.state == "unknown"
             assert intent.lease_expires_at is None
             assert intent.settled_at == NOW
+    finally:
+        await engine.dispose()
+        async with admin.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await admin.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["sent", "rejected", "timeout", "wrong_receipt", "wake"])
+async def test_dispatch_loss_of_ownership_cannot_reopen_or_confirm_an_uncertain_attempt(
+    outcome: str,
+) -> None:
+    from app.infrastructure.beta_space import enqueue_beta_checkpoint_dispatch
+
+    database_url = get_settings().database_url
+    if not database_url:
+        pytest.skip("DATABASE_URL is required for checkpoint dispatch PostgreSQL test")
+    schema = f"beta_dispatch_ownership_{uuid4().hex}"
+    admin = create_async_engine(database_url)
+    async with admin.begin() as connection:
+        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    engine = create_async_engine(
+        database_url,
+        connect_args={"server_settings": {"search_path": schema}},
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def enqueue(sequence: int) -> None:
+            async with sessions.begin() as session:
+                if sequence == 19:
+                    await _add_scope(session)
+                await enqueue_beta_checkpoint_dispatch(
+                    session,
+                    workspace_id=WORKSPACE_ID,
+                    binding_id=BINDING_ID,
+                    space_id=SPACE_ID,
+                    accepted_sequence=sequence,
+                    now=NOW,
+                )
+
+        class _Late(_Dispatcher):
+            async def dispatch(
+                self, *, space_id: str, accepted_sequence: int
+            ) -> BetaCheckpointDispatchEnvelope:
+                self.calls.append((space_id, accepted_sequence))
+                if outcome == "wrong_receipt":
+                    return build_beta_checkpoint_dispatch(
+                        space_id=space_id, accepted_sequence=accepted_sequence + 1
+                    )
+                if outcome == "wake":
+                    raise TimeoutError
+                # A second transaction reaps the expired lease before the first
+                # dispatcher returns. No real network, clock sleep or scheduler.
+                await drain.drain_once(now=NOW + timedelta(minutes=3))
+                if outcome == "rejected":
+                    raise BetaCheckpointDispatchError("synthetic_unavailable")
+                if outcome == "timeout":
+                    raise TimeoutError
+                return build_beta_checkpoint_dispatch(
+                    space_id=space_id, accepted_sequence=accepted_sequence
+                )
+
+        dispatcher = _Late()
+        drain = SessionFactoryBetaCheckpointDispatchDrain(sessions, dispatcher)
+        await enqueue(19)
+        result = await drain.drain_once(now=NOW)
+        if outcome == "wake":
+            await enqueue(20)
+        assert result.disposition == "unknown"
+        async with sessions() as session:
+            intent = await session.get(
+                BetaCheckpointDispatchIntentModel, (WORKSPACE_ID, BINDING_ID)
+            )
+            assert intent is not None
+            assert intent.state == "unknown"
+            assert intent.lease_expires_at is None
+            assert intent.dispatched_sequence == 0
+            assert intent.accepted_sequence == (20 if outcome == "wake" else 19)
+            if outcome not in ("wrong_receipt", "wake"):
+                assert intent.last_error_code == "beta_checkpoint_dispatch_lease_expired"
+                assert intent.settled_at == NOW + timedelta(minutes=3)
+            if outcome == "wake":
+                assert intent.wake_generation == 2
+                assert intent.last_error_code == "beta_checkpoint_dispatch_unavailable"
+                assert intent.settled_at == NOW
+        assert (await drain.drain_once(now=NOW + timedelta(days=1))).disposition == "idle"
+        assert dispatcher.calls == [(SPACE_ID, 19)]
     finally:
         await engine.dispose()
         async with admin.begin() as connection:

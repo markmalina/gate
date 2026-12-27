@@ -62,6 +62,7 @@ async def test_discovery_rows_remain_usable_after_rollback_and_session_close() -
         account_id = uuid4()
         project_id = uuid4()
         conversation_id = uuid4()
+        task_id = uuid4()
         first_draft_id = uuid4()
         second_draft_id = uuid4()
 
@@ -111,7 +112,7 @@ async def test_discovery_rows_remain_usable_after_rollback_and_session_close() -
                         "id": draft_id,
                         "account_id": account_id,
                         "project_id": project_id,
-                        "reply_task_id": uuid4(),
+                        "reply_task_id": task_id,
                         "conversation_id": conversation_id,
                         "prompt_context": prompt_context(
                             position,

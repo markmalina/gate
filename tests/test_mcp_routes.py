@@ -1358,10 +1358,10 @@ async def test_mcp_reply_context_shows_account_and_chronological_history(
         return task_id
     # Chronology/schema unit test; real revision SQL is covered in PostgreSQL.
     monkeypatch.setattr("app.api.mcp_reply_context.find_ru_business_reply_task", find_exact_task)
-    monkeypatch.setattr("app.application.mcp_inbox.dialog_read_issue", read_issue)
-    monkeypatch.setattr("app.application.mcp_inbox.dialog_event_revision", revision)
-    monkeypatch.setattr("app.application.mcp_inbox.dialog_snapshot", snapshot)
-    monkeypatch.setattr("app.application.mcp_inbox.recent_dialog_events", events)
+    monkeypatch.setattr("app.infrastructure.mcp_inbox.dialog_read_issue", read_issue)
+    monkeypatch.setattr("app.infrastructure.mcp_inbox.dialog_event_revision", revision)
+    monkeypatch.setattr("app.infrastructure.mcp_inbox.dialog_snapshot", snapshot)
+    monkeypatch.setattr("app.infrastructure.mcp_inbox.recent_dialog_events", events)
     response = await _post(
         {
             "jsonrpc": "2.0",

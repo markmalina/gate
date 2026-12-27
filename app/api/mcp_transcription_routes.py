@@ -1,4 +1,3 @@
-# mypy: ignore-errors
 """Extend the established Gate MCP surface with private Alfa transcription tools."""
 
 from __future__ import annotations
@@ -15,11 +14,13 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db_session
+from app.api.mcp_results import jsonrpc_error as _jsonrpc_error
+from app.api.mcp_results import tool_result as _tool_result
 from app.api.mcp_routes import (
-    _jsonrpc_error,
     _read_mcp_request,
     _require_mcp_principal,
-    _tool_result,
+)
+from app.api.mcp_routes import (
     mcp_endpoint as legacy_mcp_endpoint,
 )
 from app.api.routes import get_telegram_client
@@ -64,18 +65,39 @@ _SCOPES = {
 }
 
 
-@router.post("/mcp")
-async def mcp_transcription_endpoint(
+@router.post("/mcp", name="mcp_transcription_endpoint")
+async def _http_endpoint(
+    request: Request,
     payload: Annotated[JsonObject, Depends(_read_mcp_request)],
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     settings: Settings = settings_dependency,
     session: AsyncSession = db_session_dependency,
     telegram: TelegramClient = telegram_client_dependency,
 ) -> JsonObject:
+    """Require the ASGI request on HTTP, including when delegating to another family."""
+    return await mcp_transcription_endpoint(
+        payload=payload,
+        request=request,
+        authorization=authorization,
+        settings=settings,
+        session=session,
+        telegram=telegram,
+    )
+
+
+async def mcp_transcription_endpoint(
+    payload: Annotated[JsonObject, Depends(_read_mcp_request)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    settings: Settings = settings_dependency,
+    session: AsyncSession = db_session_dependency,
+    telegram: TelegramClient = telegram_client_dependency,
+    request: Request | None = None,
+) -> JsonObject:
     method = payload.get("method")
     if method == "tools/list":
         response = await legacy_mcp_endpoint(
             payload=payload,
+            request=request,
             authorization=authorization,
             settings=settings,
             session=session,
@@ -88,6 +110,7 @@ async def mcp_transcription_endpoint(
     if method != "tools/call":
         return await legacy_mcp_endpoint(
             payload=payload,
+            request=request,
             authorization=authorization,
             settings=settings,
             session=session,
@@ -98,6 +121,7 @@ async def mcp_transcription_endpoint(
     if tool_name not in _SCOPES:
         return await legacy_mcp_endpoint(
             payload=payload,
+            request=request,
             authorization=authorization,
             settings=settings,
             session=session,
@@ -427,7 +451,7 @@ def _tool_definitions() -> list[JsonObject]:
         "idempotentHint": True,
         "openWorldHint": False,
     }
-    tools = [
+    tools: list[JsonObject] = [
         {
             "name": _CREATE,
             "description": (

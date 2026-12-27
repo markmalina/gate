@@ -1,5 +1,3 @@
-# mypy: ignore-errors
-# ruff: noqa
 """Sprint 17 Telegram draft approval and send commands."""
 
 from datetime import UTC, datetime
@@ -22,17 +20,12 @@ from app.models.domain import (
     Account,
     AuditLog,
     Conversation,
-    ConversationStatus,
     Message,
-    MessageDirection,
     ReplyDraft,
-    ReplyDraftStatus,
     ReplyTask,
-    ReplyTaskStatus,
     TelegramBusinessConnection,
     TelegramUpdate,
 )
-from app.application.telegram_formatting import CAPTION_FORMAT_KEY, FORMAT_KEY
 from app.services.telegram import TelegramClient
 
 router = APIRouter()
@@ -100,7 +93,9 @@ async def sprint17_telegram_webhook(
             settings=settings,
             draft_ref=draft_ref,
             account_id=admin_context.scoped_account_id,
-            scope_label="all" if admin_context.is_super_admin else admin_context.account_alias or "unknown",
+            scope_label=(
+                "all" if admin_context.is_super_admin else admin_context.account_alias or "unknown"
+            ),
         )
         audit_action = "telegram_admin_console_send_draft_sent"
     else:
@@ -168,7 +163,10 @@ async def _send_draft_reply(
     scope_label: str,
 ) -> str:
     if not settings.gate_send_enabled:
-        return _send_result_text(settings=settings, scope_label=scope_label, status="blocked", detail="global send disabled")
+        return _send_result_text(
+            settings=settings, scope_label=scope_label, status="blocked",
+            detail="global send disabled",
+        )
 
     rows = await _load_draft_rows_by_ref(
         session=session,
@@ -176,16 +174,24 @@ async def _send_draft_reply(
         account_id=account_id,
     )
     if not rows:
-        return _send_result_text(settings=settings, scope_label=scope_label, status="not_found", detail=f"draft not found: {draft_ref}")
+        return _send_result_text(
+            settings=settings, scope_label=scope_label, status="not_found",
+            detail=f"draft not found: {draft_ref}",
+        )
     if len(rows) > 1:
-        return _send_result_text(settings=settings, scope_label=scope_label, status="ambiguous", detail=f"draft reference is ambiguous: {draft_ref}")
+        return _send_result_text(
+            settings=settings, scope_label=scope_label, status="ambiguous",
+            detail=f"draft reference is ambiguous: {draft_ref}",
+        )
 
     draft, task, conversation, trigger_message = rows[0]
     # This legacy route has no immutable snapshot-bound approval or shared
     # send-attempt journal. Direct delivery would bypass the MCP dispatch guard.
     return _send_result_text(
         settings=settings, scope_label=scope_label, status="blocked",
-        detail="Use Gate MCP: read current context, prepare a snapshot-bound draft and confirm send",
+        detail=(
+            "Use Gate MCP: read current context, prepare a snapshot-bound draft and confirm send"
+        ),
     )
 
 
@@ -223,7 +229,10 @@ async def _load_draft_rows_by_ref(
             )
         )
     result = await session.execute(query)
-    return [(draft, task, conversation, message) for draft, task, conversation, message in result.all()]
+    return [
+        (draft, task, conversation, message)
+        for draft, task, conversation, message in result.all()
+    ]
 
 
 async def _resolve_send_connection(
@@ -267,7 +276,10 @@ async def _resolve_send_connection(
             .order_by(TelegramBusinessConnection.last_update_at.desc())
             .limit(1)
         )
-        return result.one_or_none() or (None, None)
+        row = result.one_or_none()
+        if row is not None:
+            connection, account = row
+            return connection, account
 
     return None, None
 
@@ -289,9 +301,15 @@ async def _origin_connection_allowed_for_scope(
     return trigger_message.chat_id in user_chat_ids or trigger_message.sender_id in user_chat_ids
 
 
-def _resolve_target_chat_id(*, trigger_message: Message, connection: TelegramBusinessConnection) -> str:
+def _resolve_target_chat_id(
+    *, trigger_message: Message, connection: TelegramBusinessConnection
+) -> str:
     owner_chat_id = str(connection.user_chat_id) if connection.user_chat_id is not None else None
-    if owner_chat_id and trigger_message.chat_id == owner_chat_id and trigger_message.sender_id != owner_chat_id:
+    if (
+        owner_chat_id
+        and trigger_message.chat_id == owner_chat_id
+        and trigger_message.sender_id != owner_chat_id
+    ):
         return trigger_message.sender_id
     return trigger_message.chat_id
 

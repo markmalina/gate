@@ -19,7 +19,8 @@ from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.dialog_catalog import DialogCard, DialogPage
 from app.personal_telegram.group_directory import GroupDirectoryPage
-from app.personal_telegram.mtproto_contract import INPUTS, PATH, READS, TOOLS
+from app.personal_telegram.mtproto_contract import INPUTS, PATH, READS
+from app.personal_telegram.mtproto_contract import TOOLS as TOOLS
 from app.personal_telegram.mtproto_parts import WorkPart, describe_ranges, validated_part
 from app.personal_telegram.ru_channels import ChannelPage
 from app.personal_telegram.ru_group_attachment import GroupAttachment, GroupAttachmentPart
@@ -184,6 +185,17 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
         allowed.intersection(principal.access_scope.account_ids)
     ):
         return fail("mtproto_scope_denied")
+    # Keep the existing error for clients that reject unknown arguments. Only an
+    # authorized search may expose a more specific reason. No paid mode exists.
+    if params.get("paid") is True and op in {
+        "dialogs", "messages", "inbox", "saved", "saved_list", "saved_get",
+        "channel_posts", "channel_summary",
+    }:
+        reason = "paid_operation_not_enabled"
+        return tool_error_result(
+            request_id=request_id, code="invalid_arguments", message=reason,
+            details={"sent": False, "reason": reason},
+        )
     try:
         if (op == "text_prepare" and params.get("text_format") == "markdown"
                 and isinstance(params.get("text"), str) and NAME.search(params["text"])):

@@ -1,5 +1,3 @@
-# mypy: ignore-errors
-# ruff: noqa
 """Sprint 16d clean Telegram inbox diagnostics."""
 
 from datetime import UTC, datetime
@@ -87,7 +85,9 @@ async def sprint16d_telegram_webhook(
         normalized=normalized,
         session=session,
     )
-    scope_label = "all" if admin_context.is_super_admin else admin_context.account_alias or "unknown"
+    scope_label = (
+        "all" if admin_context.is_super_admin else admin_context.account_alias or "unknown"
+    )
     if admin_context.is_admin:
         if command == "inbox":
             reply_text = await _build_clean_inbox_reply(
@@ -326,7 +326,9 @@ def _clean_inbox_command(text: str | None) -> str | None:
         return "inbox"
     if normalized in {"/clean_inbox_tests", "clean_inbox_tests", "/clean_tests", "clean_tests"}:
         return "clean_inbox_tests"
-    if normalized in {"/clean_inbox_service", "clean_inbox_service", "/clean_service", "clean_service"}:
+    if normalized in {
+        "/clean_inbox_service", "clean_inbox_service", "/clean_service", "clean_service"
+    }:
         return "clean_inbox_service"
     return None
 

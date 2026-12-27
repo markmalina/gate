@@ -5,6 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+from app.application.contact_batch import (
+    BLOCK,
+    MAX_CONTACTS,
+    PREFIX,
+    batch_revision,
+    single_revision,
+)
+
 
 class ContactSnapshotError(Exception):
     """Expected contact snapshot error safe to expose through the admin API."""
@@ -63,7 +71,7 @@ class ContactSnapshotWriter(Protocol):
 class ImportContactSnapshotService:
     """Normalize and validate a contact snapshot before persistence."""
 
-    MAX_CONTACTS = 1000
+    MAX_CONTACTS = BLOCK
     MAX_ACCOUNT_ALIAS_LENGTH = 128
     MAX_REVISION_LENGTH = 128
     MAX_ID_LENGTH = 255
@@ -78,6 +86,44 @@ class ImportContactSnapshotService:
         self,
         command: ImportContactSnapshotCommand,
     ) -> ContactSnapshotResult:
+        normalized = self._normalize(command, limit=self.MAX_CONTACTS)
+        revision = normalized.revision
+        if revision.startswith(("telegram-desktop-v1-", "telegram-contact-v1-")):
+            if revision != single_revision(
+                normalized.source,
+                ((c.telegram_user_id, c.display_name, c.username) for c in normalized.contacts),
+            ):
+                raise ContactSnapshotError(
+                    code="incomplete_snapshot", message="Publish all blocks together"
+                )
+        if revision.startswith(PREFIX):
+            raise ContactSnapshotError(code="incomplete_snapshot", message="Batch required")
+        return await self._writer.write(normalized)
+
+    async def execute_batch(self, command: ImportContactSnapshotCommand) -> ContactSnapshotResult:
+        normalized = self._normalize(command, limit=MAX_CONTACTS)
+        owner = normalized.source_account_telegram_user_id
+        if (
+            not owner
+            or len(normalized.contacts) <= BLOCK
+            or normalized != command
+            or any(c.telegram_user_id.startswith("0") for c in normalized.contacts)
+            or normalized.revision
+            != batch_revision(
+                normalized.account_alias,
+                normalized.source,
+                owner,
+                ((c.telegram_user_id, c.display_name, c.username) for c in normalized.contacts),
+            )
+        ):
+            raise ContactSnapshotError(
+                code="invalid_batch", message="Origin, revision or complete snapshot required"
+            )
+        return await self._writer.write(normalized)
+
+    def _normalize(
+        self, command: ImportContactSnapshotCommand, *, limit: int
+    ) -> ImportContactSnapshotCommand:
         account_alias = command.account_alias.strip()
         revision = command.revision.strip()
         source = command.source.strip()
@@ -96,10 +142,10 @@ class ImportContactSnapshotService:
                 code="invalid_revision",
                 message="Revision must contain 1 to 128 characters",
             )
-        if not command.contacts or len(command.contacts) > self.MAX_CONTACTS:
+        if not command.contacts or len(command.contacts) > limit:
             raise ContactSnapshotError(
                 code="invalid_contacts",
-                message="Contact snapshot must contain 1 to 1000 contacts",
+                message=f"Contact snapshot must contain 1 to {limit} contacts",
             )
         if source not in self.ALLOWED_SOURCES:
             raise ContactSnapshotError(
@@ -159,14 +205,12 @@ class ImportContactSnapshotService:
                 )
             )
 
-        return await self._writer.write(
-            ImportContactSnapshotCommand(
-                account_alias=account_alias,
-                revision=revision,
-                contacts=tuple(normalized),
-                source=source,
-                source_account_telegram_user_id=source_account_user_id,
-            )
+        return ImportContactSnapshotCommand(
+            account_alias=account_alias,
+            revision=revision,
+            contacts=tuple(normalized),
+            source=source,
+            source_account_telegram_user_id=source_account_user_id,
         )
 
     @staticmethod

@@ -76,13 +76,22 @@ class DeployedInstructionBundleLoader:
         if not allowed_capabilities or not allowed_capabilities <= _ALLOWED_CAPABILITIES:
             raise InstructionBundleError("bundle_capabilities_invalid")
 
+        fields = (
+            "agent_key",
+            "revision_key",
+            "source_repository",
+            "source_path",
+            "source_commit_sha",
+        )
+        if any(not isinstance(manifest.get(name), str) for name in fields):
+            raise InstructionBundleError("bundle_manifest_invalid")
         try:
-            agent_key = AgentKey(str(manifest["agent_key"]))
+            agent_key = AgentKey(manifest["agent_key"])
             revision = InstructionRevision(
-                revision_key=str(manifest["revision_key"]),
-                source_repository=str(manifest["source_repository"]),
-                source_path=str(manifest["source_path"]),
-                source_commit_sha=str(manifest["source_commit_sha"]),
+                revision_key=manifest["revision_key"],
+                source_repository=manifest["source_repository"],
+                source_path=manifest["source_path"],
+                source_commit_sha=manifest["source_commit_sha"],
                 content_sha256=actual_digest,
                 schema_version=_BUNDLE_SCHEMA_VERSION,
             )
@@ -93,6 +102,8 @@ class DeployedInstructionBundleLoader:
             raise InstructionBundleError("bundle_system_instructions_empty")
 
         evaluations = _evaluation_fixtures(evaluation_bytes)
+        if any(case.result.kind.value not in allowed_capabilities for case in evaluations):
+            raise InstructionBundleError("bundle_policy_invalid")
         return LoadedInstructionBundle(
             agent_key=agent_key,
             revision=revision,
@@ -134,18 +145,27 @@ def _safe_child(root: Path, relative_path: str) -> Path:
 
 def _read_bounded(path: Path) -> bytes:
     try:
-        size = path.stat().st_size
-        if size < 1 or size > _MAX_FILE_BYTES:
+        if path.is_symlink() or not path.is_file():
+            raise InstructionBundleError("bundle_file_unavailable")
+        with path.open("rb") as stream:
+            content = stream.read(_MAX_FILE_BYTES + 1)
+        if not content or len(content) > _MAX_FILE_BYTES:
             raise InstructionBundleError("bundle_file_size_invalid")
-        return path.read_bytes()
+        return content
     except OSError as exc:
         raise InstructionBundleError("bundle_file_unavailable") from exc
 
 
 def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise InstructionBundleError(f"bundle_{label}_invalid")
+        return result
+
     try:
-        value = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        value = json.loads(raw, object_pairs_hook=unique_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise InstructionBundleError(f"bundle_{label}_invalid") from exc
     if not isinstance(value, dict):
         raise InstructionBundleError(f"bundle_{label}_invalid")
@@ -180,13 +200,21 @@ def _evaluation_fixtures(raw: bytes) -> tuple[EvaluationFixture, ...]:
         kind_value = item.get("kind")
         result_code = item.get("result_code")
         candidate_text = item.get("candidate_text")
-        if not isinstance(input_text, str) or input_text in seen_inputs:
+        if (
+            not isinstance(input_text, str)
+            or not input_text.strip()
+            or len(input_text) > 16_000
+            or input_text in seen_inputs
+            or not isinstance(kind_value, str)
+            or not isinstance(result_code, str)
+            or (candidate_text is not None and not isinstance(candidate_text, str))
+        ):
             raise InstructionBundleError("bundle_evaluations_invalid")
         try:
             result = AgentRuntimeResult(
-                kind=AgentResultKind(str(kind_value)),
-                result_code=str(result_code),
-                candidate_text=candidate_text if isinstance(candidate_text, str) else None,
+                kind=AgentResultKind(kind_value),
+                result_code=result_code,
+                candidate_text=candidate_text,
             )
         except ValueError as exc:
             raise InstructionBundleError("bundle_evaluations_invalid") from exc

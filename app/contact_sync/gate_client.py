@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
+from app.application.contact_batch import BLOCK, MAX_BYTES, MAX_CONTACTS, PREFIX
 from app.contact_sync.models import ContactSnapshotItem, SnapshotImportCounts
 
 
@@ -47,7 +50,12 @@ class GateSnapshotPublisher:
         source_account_telegram_user_id: str | None,
         contacts: tuple[ContactSnapshotItem, ...],
     ) -> SnapshotImportCounts:
-        payload = {
+        if not 1 <= len(contacts) <= MAX_CONTACTS:
+            raise GatePublishError("Snapshot size is outside the publication limit")
+        batch = len(contacts) > BLOCK
+        if batch and (not source_account_telegram_user_id or not revision.startswith(PREFIX)):
+            raise GatePublishError("Whole snapshot requires a verified origin and revision")
+        payload: dict[str, Any] = {
             "account_alias": account_alias,
             "revision": revision,
             "source": source,
@@ -61,21 +69,30 @@ class GateSnapshotPublisher:
                 for contact in contacts
             ],
         }
+        if batch:
+            rows = payload.pop("contacts")
+            payload.update(count=len(rows), parts=[rows[:BLOCK], rows[BLOCK:]])
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if batch and len(data) > MAX_BYTES:
+            raise GatePublishError("Whole snapshot exceeds the byte limit. Nothing published")
         try:
             async with httpx.AsyncClient(
                 timeout=self._timeout_seconds,
                 transport=self._transport,
             ) as client:
                 response = await client.post(
-                    self._endpoint,
-                    headers={"Authorization": f"Bearer {self._bearer_token}"},
-                    json=payload,
+                    self._endpoint + ("/batch" if batch else ""),
+                    headers={
+                        "Authorization": f"Bearer {self._bearer_token}",
+                        "Content-Type": "application/json",
+                    },
+                    content=data,
                 )
         except httpx.HTTPError as exc:
             raise GatePublishError("Gate contact snapshot request failed") from exc
 
         if response.status_code != 200:
-            error_code = _safe_error_code(response)
+            error_code = None if batch else _safe_error_code(response)
             suffix = f" ({error_code})" if error_code else ""
             raise GatePublishError(
                 f"Gate rejected contact snapshot with HTTP {response.status_code}{suffix}"
@@ -83,6 +100,12 @@ class GateSnapshotPublisher:
 
         try:
             body = response.json()
+            if batch and (
+                body["status"] != "ok"
+                or body["account_alias"] != account_alias
+                or body["revision_sha256"] != hashlib.sha256(revision.encode()).hexdigest()
+            ):
+                raise ValueError("Snapshot receipt mismatch")
             counts = body["counts"]
             return SnapshotImportCounts(
                 received=_non_negative_int(counts, "received"),

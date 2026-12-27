@@ -13,7 +13,7 @@ from app.application.telegram_emoji import ALIAS, ALTS, SET_NAME, Pack, assignab
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.infrastructure.emoji_bindings import bind, bindings
-from app.personal_telegram.sender_contract import OWNER_SCOPE
+from app.personal_telegram.sender_contract import OWNER_SCOPE as OWNER_SCOPE
 from app.services.telegram import TelegramClient
 
 LIST = "gate_emoji_catalog"

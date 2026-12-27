@@ -36,6 +36,7 @@ class SqlContactSnapshotWriter(ContactSnapshotWriter):
                     Account.alias == command.account_alias,
                     Account.is_active.is_(True),
                 )
+                .execution_options(populate_existing=True)
                 .with_for_update()
             )
             account = account_result.scalar_one_or_none()
@@ -95,22 +96,34 @@ class SqlContactSnapshotWriter(ContactSnapshotWriter):
             created = 0
             updated = 0
             unchanged = 0
-            for contact in command.contacts:
-                identity_result = await self._session.execute(
-                    select(PersonIdentity, Person)
-                    .join(Person, PersonIdentity.person_id == Person.id)
-                    .where(
-                        PersonIdentity.account_id == account.id,
-                        PersonIdentity.platform == "telegram",
-                        PersonIdentity.platform_user_id == contact.telegram_user_id,
-                    )
-                    .with_for_update()
+            # Lock rows in a stable order and avoid one SELECT and flush per person.
+            keys = [contact.telegram_user_id for contact in command.contacts]
+            matched = await self._session.execute(
+                select(PersonIdentity, Person)
+                .join(Person, PersonIdentity.person_id == Person.id)
+                .where(
+                    PersonIdentity.account_id == account.id,
+                    PersonIdentity.platform == "telegram",
+                    PersonIdentity.platform_user_id.in_(keys),
                 )
-                row = identity_result.one_or_none()
+                .order_by(PersonIdentity.platform_user_id)
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+            existing = {
+                identity.platform_user_id: (identity, person) for identity, person in matched
+            }
+            new_people = {
+                c.telegram_user_id: Person(display_name=c.display_name)
+                for c in command.contacts if c.telegram_user_id not in existing
+            }
+            if new_people:
+                self._session.add_all(new_people.values())
+                await self._session.flush()
+            for contact in command.contacts:
+                row = existing.get(contact.telegram_user_id)
                 if row is None:
-                    person = Person(display_name=contact.display_name)
-                    self._session.add(person)
-                    await self._session.flush()
+                    person = new_people[contact.telegram_user_id]
                     self._session.add(
                         PersonIdentity(
                             person_id=person.id,
@@ -192,13 +205,14 @@ class SqlContactSnapshotWriter(ContactSnapshotWriter):
                     },
                 )
             )
+            account_alias = account.alias
             await self._session.commit()
             return ContactSnapshotResult(
-                account_alias=account.alias,
+                account_alias=account_alias,
                 revision_sha256=revision_sha256,
                 counts=counts,
             )
-        except Exception:
+        except BaseException:
             await self._session.rollback()
             raise
 

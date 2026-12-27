@@ -1354,3 +1354,178 @@ def test_window_compatibility_and_defaults():
     for op, payload in (("messages", {"message_ref": "x"}), ("dialogs", {"peer_ref": "x"}),
                         ("saved", {})):
         assert search_arguments(op, payload, "2") == payload
+
+
+@pytest.mark.anyio
+async def test_search_evidence_hidden_match_indistinguishable_across_windows(group_mcp):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(*(
+        message(i, peer, out=True, text="other", noforwards=i == 401)
+        for i in range(1, 402)
+    ))
+    call = group_mcp(telegram, None)
+    reference = target(peer, "saved")
+    observations = []
+    for hidden in ("needle", "absent"):
+        telegram.rows[-1].message = hidden
+        page, summary = await call(
+            HISTORY_TOOL, with_summary=True, peer_ref=reference, text="needle",
+            owner_view=True, continue_scan=True,
+        )
+        chain = []
+        for total in (*range(50, 401, 50), 401):
+            assert not page["items"] and page["text_coverage"] == "limited"
+            assert page["scanned_total"] == total
+            assert "совпадений нет" not in summary and "скрыта" in summary
+            # The opaque capabilities are freshly encrypted on each call.
+            cursor = page.pop("resume_cursor", None) or page.pop("next_cursor", None)
+            assert bool(cursor) == (total != 401)
+            chain.append((page, summary))
+            if cursor:
+                page, summary = await call(HISTORY_TOOL, with_summary=True, cursor=cursor)
+        assert page["coverage"] == "complete"
+        observations.append(chain)
+    assert observations[0] == observations[1]
+    assert len(telegram.calls) == 20
+
+
+@pytest.mark.anyio
+async def test_search_evidence_empty_caption_is_visible_without_downloading(group_mcp):
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(message(
+        1, peer, out=True, text="", media=types.MessageMediaPhoto(photo=types.PhotoEmpty(1)),
+    ))
+    call = group_mcp(telegram, None)
+    ref = target(peer, "saved")
+    page, summary = await call(
+        HISTORY_TOOL, with_summary=True, peer_ref=ref, text="needle", owner_view=True,
+    )
+    assert page["text_coverage"] == "full" and "совпадений нет" in summary
+    unfiltered = await call(HISTORY_TOOL, peer_ref=ref, owner_view=True)
+    assert unfiltered["text_coverage"] == "not_requested"
+    assert [item["message_id"] for item in unfiltered["items"]] == [1]
+    assert len(telegram.calls) == 4
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streams", [1, 2, 3])
+@pytest.mark.parametrize("order", ["oldest_first", "newest_first"])
+async def test_search_evidence_merge_with_gaps_and_insertions(streams, order):
+    saved, by, group = types.PeerUser(OWNER), types.PeerUser(BY), types.PeerChat(GROUP)
+    peers = [saved, by, group][:streams]
+    refs = [
+        target(saved, "saved", SAVED_LABEL), target(by, "person", BY_LABEL),
+        target(group, "group", CONTROL_GROUP_TITLE),
+    ][:streams]
+    selection = {"peer_refs": refs} if streams > 1 else {"peer_ref": refs[0]}
+    n = 408 // streams
+    telegram = FakeTelegram(*(
+        message(i, peer, sender=by, date=NOW + timedelta(seconds=i // 3),
+                text="needle" if i in (1, 2, n // 2, n - 1, n) else "other")
+        for peer in peers for i in range(1, n + 1)
+    ))
+    page = await read(
+        telegram, **selection, text="needle", order=order, continue_scan=True, page_size=1,
+    )
+    telegram.rows = [row for row in telegram.rows if not (
+        row.peer_id == saved and row.id == n // 2
+    )]
+    expected = sorted(
+        ((row.date, utils.get_peer_id(row.peer_id), row.id)
+         for row in telegram.rows if row.message == "needle"),
+        reverse=order == "newest_first",
+    )
+    telegram.rows.append(message(
+        n + 1, saved, sender=by, date=NOW + timedelta(seconds=n), text="needle",
+    ))
+    kinds = {"saved": OWNER, "person": BY, "group": -GROUP}
+    found = []
+    resumes = 0
+    calls = 0
+    for _ in range(40):
+        calls += page.history_rpc_count
+        found.extend((i.sent_at, kinds[i.chat.kind], i.message_id) for i in page.items)
+        if page.resume_cursor:
+            resumes += 1
+            assert page.scanned_total == 400
+        cursor = page.next_cursor or page.resume_cursor
+        if not cursor:
+            break
+        page = await read(telegram, cursor=cursor, page_size=2)
+    assert page.coverage == "complete" and page.scanned_total == 407
+    assert resumes == 1 and calls == len(telegram.calls)
+    assert found == expected and len(found) == len(set(found))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("order", ["oldest_first", "newest_first"])
+async def test_search_evidence_moscow_midnight_and_exact_reopen(group_mcp, order):
+    peer = types.PeerUser(OWNER)
+    midnight = datetime.fromisoformat("2026-11-30T00:00:00+03:00")
+    second = timedelta(seconds=1)
+    telegram = FakeTelegram(*(
+        message(i, peer, out=True, date=(midnight + delta * second).astimezone(UTC),
+                text="needle", edit_date=midnight + second if i == 3 else None)
+        for i, delta in [(1, -2), (2, -1), (3, 0), (5, 0), (6, 1)]
+    ))
+    call = group_mcp(telegram, None)
+    page = await call(
+        HISTORY_TOOL, peer_ref=target(peer, "saved"), text="needle", order=order,
+        **{"from": (midnight - second).isoformat(), "until": (midnight + second).isoformat()},
+    )
+    expected = [2, 3, 5] if order == "oldest_first" else [5, 3, 2]
+    assert [item["message_id"] for item in page["items"]] == expected
+    assert page["coverage"] == "complete" and page["text_coverage"] == "full"
+    edited = page["items"][1]
+    assert datetime.fromisoformat(edited["sent_at"]) == midnight
+    assert datetime.fromisoformat(edited["edited_at"]) == midnight + second
+    reopened = await call(HISTORY_TOOL, message_ref=edited["message_ref"])
+    assert [item["message_id"] for item in reopened["items"]] == [3]
+    assert len(telegram.calls) == (4 if order == "oldest_first" else 3)
+    assert telegram.calls[-1][1] == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("size", "resumes", "rpc"), [(400, 0, 9), (401, 1, 10), (801, 2, 18)])
+async def test_search_evidence_earliest_unicode_once_per_snapshot(size, resumes, rpc):
+    phrase = "Я𝄞" * 80
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(*(
+        message(i, peer, out=True, text=phrase if i == 1 else "other")
+        for i in range(1, size + 1)
+    ))
+    page = await read(telegram, peer_ref=target(peer, "saved"), text=phrase, continue_scan=True)
+    found = []
+    windows = 0
+    for _ in range(18):
+        found.extend(item.message_id for item in page.items)
+        cursor = page.resume_cursor or page.next_cursor
+        if not cursor:
+            break
+        assert phrase not in cursor
+        if page.resume_cursor:
+            windows += 1
+        page = await read(telegram, cursor=cursor)
+    assert page.coverage == "complete" and page.scanned_total == size
+    assert found == [1] and windows == resumes and len(telegram.calls) == rpc
+
+
+@pytest.mark.anyio
+async def test_search_evidence_expired_damaged_and_nonprogressing_cursor():
+    peer = types.PeerUser(OWNER)
+    telegram = FakeTelegram(message(1, peer, out=True), message(2, peer, out=True))
+    page = await read(telegram, peer_ref=target(peer, "saved"), continue_scan=True, page_size=1)
+    cursor = page.next_cursor
+    expired = tokens().decode(cursor)
+    expired["at"] = 0
+    for bad in (tokens().encode(expired), "!" + cursor[1:]):
+        with pytest.raises(CommandRuntimeError, match="history_cursor_invalid_or_expired"):
+            await read(telegram, cursor=bad)
+    assert len(telegram.calls) == 2
+
+    async def stalled(request):
+        assert request.offset_id == 2
+        return types.messages.MessagesSlice(2, [message(2, peer, out=True)], [], [], [])
+
+    with pytest.raises(CommandRuntimeError, match="history_provider_order_invalid"):
+        await read(stalled, cursor=cursor)

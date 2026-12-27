@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from app.application.telegram_voice_transcription import NormalizedVoice
+from app.infrastructure import watch_voice_operations as worker
 from app.infrastructure.openai_transcription import _provider_error_code
 from app.infrastructure.openai_transcription_parts import _error_code
 from app.infrastructure.watch_voice_actions import drain, operational_status, validate_binding
@@ -32,7 +33,6 @@ from app.models.watch_voice import (
     WatchVoiceRecoveryClaim,
     WatchWorkText,
 )
-from app.worker import watch_voice as worker
 from sqlalchemy import select
 
 from test_watch_voice import database

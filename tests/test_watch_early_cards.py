@@ -111,7 +111,7 @@ def test_metadata_filters_and_oversized_audio_is_still_reported():
 
 def test_actions_selects_metadata_only_and_never_calls_stt(monkeypatch):
     from app.infrastructure import watch_voice_actions as actions
-    from app.worker import watch_voice
+    from app.infrastructure import watch_voice_operations as watch_voice
 
     async def fake_preflight(*args):
         return {"scope": "future-only"}

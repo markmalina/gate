@@ -9,9 +9,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from app.application.mcp_inbox import get_reply_context
 from app.application.reply_sends import ReplySendError
 from app.infrastructure import reply_sends, reply_sequence_state
+from app.infrastructure.mcp_inbox import get_reply_context
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.reply_sequence_state import scoped_sequence_status
 from app.infrastructure.reply_sequences import SqlReplySequenceWriter
@@ -75,14 +75,15 @@ async def tick(sessions, telegram, clock):
 
 async def status(sessions, seed):
     async with sessions() as session:
+        principal = _command(seed, seed.draft_ids[0]).principal
         return (await scoped_sequence_status(
-            session, scope=_command(seed, seed.draft_ids[0]).principal.access_scope,
+            session, scope=principal.access_scope, principal_subject=principal.subject,
             task_id=seed.task_id,
         ))[0]
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("size", [2, 50])
+@pytest.mark.parametrize("size", [2, 3, 50])
 async def test_exact_order_interval_echo_and_restart(size, clock):
     async with _postgres_sessions() as sessions:
         seed = await _seed_reply(sessions, draft_count=size)
@@ -146,6 +147,8 @@ async def test_only_deleting_the_reviewed_last_id_stops_the_scheduled_tail(clock
 @pytest.mark.parametrize("content,owner,kind", [
     ({"text": "new"}, False, "business_message"),
     ({"voice": {"file_id": "synthetic"}}, False, "business_message"),
+    ({"audio": {"file_id": "synthetic"}}, False, "business_message"),
+    ({"sticker": {"file_id": "synthetic"}}, False, "business_message"),
     ({"photo": [{"file_id": "synthetic"}]}, False, "business_message"),
     ({"document": {"file_id": "synthetic"}}, False, "business_message"),
     ({"text": "Approved draft 1"}, True, "business_message"),
@@ -223,14 +226,25 @@ async def test_scoped_status_and_other_account_chat_isolation(clock):
         assert (await status(sessions, first))["state"] == "stopped"
         assert (await status(sessions, second))["state"] == "scheduled"
         async with sessions() as session:
-            scope = _command(first, first.draft_ids[0]).principal.access_scope
+            principal = _command(first, first.draft_ids[0]).principal
+            scope = principal.access_scope
             for denied_scope in (replace(scope, account_ids=frozenset({uuid4()})),
                                  replace(scope, project_ids=frozenset({uuid4()})),
                                  replace(scope, workspace_id="another-workspace")):
-                assert await scoped_sequence_status(session, scope=denied_scope,
-                                                    task_id=first.task_id) == []
-            context = await get_reply_context(session=session, scope=scope,
-                                              task_id=first.task_id, limit=20)
+                assert await scoped_sequence_status(
+                    session, scope=denied_scope, task_id=first.task_id,
+                    principal_subject=principal.subject,
+                ) == []
+            for other in (None, "", "other-subject"):
+                hidden = await get_reply_context(
+                    session=session, scope=scope, task_id=first.task_id, limit=20,
+                    principal_subject=other,
+                )
+                assert hidden["reply_sequences"] == []
+            context = await get_reply_context(
+                session=session, scope=scope, task_id=first.task_id, limit=20,
+                principal_subject=principal.subject,
+            )
             assert context["reply_sequences"][0]["state"] == "stopped"
             from app.api.mcp_routes import _format_reply_context_text
             from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
@@ -788,3 +802,46 @@ async def test_work_notice_one_item_and_generation_change(monkeypatch, clock):
         await notices.dispatch_notice(sessions, bot, _settings())
         assert not bot.notices
         assert (await status(sessions, seed))["owner_notice"]["state"] == "disabled"
+
+
+@pytest.mark.anyio
+async def test_reused_id_in_another_scope_cannot_stop_or_expose_its_tail(clock):
+    from app.worker.reply_sequences import _due_items, _record_sequence_outcome
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions, draft_count=4)
+        own = replace(seed, draft_ids=seed.draft_ids[:2])
+        other = replace(seed, draft_ids=seed.draft_ids[2:])
+        original = await queue(sessions, own, clock[0])
+        await queue(sessions, other, clock[0])
+        principal = _command(own, own.draft_ids[0]).principal
+        async with sessions.begin() as session:
+            for draft_id in other.draft_ids:
+                draft = await session.get(ReplyDraft, draft_id)
+                context = draft.prompt_context
+                draft.prompt_context = {**context, "reply_sequence": {
+                    **context["reply_sequence"], "id": str(original.sequence_id),
+                    "principal_subject": "other-subject",
+                }}
+        rows = await _discover_sequence_rows(sessions)
+        assert len(rows) == 4
+        item, = _due_items([row for row in rows if row.draft_id in own.draft_ids], now=clock[0])
+        await _record_sequence_outcome(
+            session_factory=sessions, item=item, state="stopped",
+            error_code="synthetic", stop_remaining=True,
+        )
+        active = await _discover_sequence_rows(sessions)
+        assert {row.draft_id for row in active} == set(other.draft_ids)
+        assert {row.state for row in active} == {"scheduled"}
+        async with sessions() as session:
+            for subject, expected, state in (
+                (principal.subject, own, "stopped"), ("other-subject", other, "scheduled"),
+            ):
+                journal, = await scoped_sequence_status(
+                    session, scope=principal.access_scope, task_id=seed.task_id,
+                    principal_subject=subject,
+                )
+                assert journal["state"] == state
+                assert {x["draft_id"] for x in journal["items"]} == {
+                    str(d) for d in expected.draft_ids
+                }

@@ -18,17 +18,35 @@ from sqlalchemy.orm import undefer
 from app.application.account_labels import account_label
 from app.application.dialog_snapshots import REVISION_KEY, SNAPSHOT_KEY
 from app.application.document_formats import DOCUMENT_TYPES
+from app.application.reply_attempts import AttemptRepository
+from app.application.reply_receipt import (
+    AttemptSnapshot as _AttemptSnapshot,
+)
+from app.application.reply_receipt import (
+    SendContextSnapshot as _SendContextSnapshot,
+)
+from app.application.reply_receipt import (
+    canonical_json_fingerprint as _canonical_json_fingerprint,
+)
+from app.application.reply_receipt import (
+    conversation_status,
+    draft_changed,
+    project_receipt,
+)
+from app.application.reply_receipt import (
+    empty_media_receipt as _empty_media_receipt,
+)
 from app.application.reply_sends import (
     ReplySendError,
     ReplySendResult,
     SendApprovedReplyCommand,
 )
+from app.application.telegram_ack import clean_success, matches_route, text_receipt_matches
 from app.application.telegram_emoji import match_emoji
 from app.application.telegram_formatting import (
     CAPTION_FORMAT_KEY,
     FORMAT_KEY,
     FormattingError,
-    FormattingPreview,
     stored_preview,
 )
 from app.application.telegram_message_content import rich_emoji
@@ -39,13 +57,13 @@ from app.infrastructure.dialog_snapshots import (
     require_dialog_snapshot,
     require_saved_dialog_snapshot,
 )
+from app.infrastructure.reply_attempts import SqlAttemptRepository
 from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer, stop_sequences
 from app.infrastructure.sequence_notice import failed_attempt
 from app.models.domain import (
     Account,
     AuditLog,
     Conversation,
-    ConversationStatus,
     Message,
     MessageDirection,
     PersonalTelegramSendFence,
@@ -77,49 +95,6 @@ _ACTIVE_CONVERSATION_ATTEMPT_STATUSES = (
     SendAttemptStatus.SENDING.value,
     SendAttemptStatus.UNKNOWN.value,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class _SendContextSnapshot:
-    """Immutable send intent copied before any provider I/O."""
-
-    draft_id: UUID
-    draft_text: str
-    draft_status: str
-    draft_updated_at: datetime
-    task_id: UUID
-    task_status: str
-    conversation_id: UUID
-    conversation_business_connection_id: str | None
-    conversation_last_inbound_at: datetime | None
-    trigger_message_id: UUID
-    trigger_business_connection_id: str | None
-    target_chat_id: str
-    account_id: UUID
-    project_id: UUID
-    account_alias: str
-    account_label: str
-    account_is_active: bool
-    account_send_enabled: bool
-    bot_id: UUID
-    person_id: UUID | None
-    account_telegram_user_id: int | None
-    counterparty_display_name: str | None
-    document_filename: str | None = None
-    document_media_type: str | None = None
-    document_size_bytes: int | None = None
-    document_sha256: str | None = None
-    document_caption: str | None = None
-    document_data: bytes | None = None
-    document_expires_at: datetime | None = None
-    formatting: FormattingPreview | None = None
-    dialog_snapshot: str | None = None
-    dialog_revision: str | None = None
-    media: dict[str, Any] | None = None
-
-    @property
-    def origin_connection_id(self) -> str | None:
-        return self.conversation_business_connection_id or self.trigger_business_connection_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,26 +131,19 @@ class _ConnectionProbe:
 
 
 @dataclass(frozen=True, slots=True)
-class _AttemptSnapshot:
-    id: UUID
-    draft_id: UUID
-    task_id: UUID
-    account_id: UUID
-    project_id: UUID
-    account_label: str
-    target_chat_id: str
-    status: str
-    provider_message_id: str | None
-    error_code: str | None
-    error_detail: str | None
-
-
-@dataclass(frozen=True, slots=True)
 class _Reservation:
     context: _SendContextSnapshot
     attempt: _AttemptSnapshot
     business_connection_id: str
     covered_task_ids: tuple[UUID, ...]
+    connections: tuple[_ConnectionCandidate, ...]
+    sequence_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ReceiptSnapshot:
+    attempt: _AttemptSnapshot
+    idempotent_replay: bool
 
 
 class SqlTelegramReplySender:
@@ -190,7 +158,11 @@ class SqlTelegramReplySender:
         scheduled: ScheduledBinding | None = None,
     ) -> None:
         self._scheduled = scheduled
+        self._deferrable: _Reservation | None = None
         self._session = session
+        self._attempts: AttemptRepository[SendAttempt, Conversation, ReplyDraft] = (
+            SqlAttemptRepository(session)
+        )
         self._telegram = telegram
         self._settings = settings
         self._rich_receipt_context: dict[UUID, tuple[str, str]] = {}
@@ -216,8 +188,9 @@ class SqlTelegramReplySender:
         if isinstance(reservation, ReplySendResult):
             return reservation
 
-        # A receipt can commit after reservation. Recheck again at dispatch;
-        # a proven refusal before HTTP is FAILED, never UNKNOWN or SENT.
+        # Only the creator of this fresh reservation may unwind a transient
+        # calendar refusal here. This branch is unreachable after transport
+        # entry, including a lost ACK, replay or cancellation.
         try:
             await self._admit_dispatch(command=command, reservation=reservation)
         except (ReplySendError, SQLAlchemyError, OSError, TimeoutError) as exc:
@@ -225,6 +198,20 @@ class SqlTelegramReplySender:
                 code="context_unavailable", message="authoritative_version_unavailable",
             )
             await self._session.rollback()
+            if refusal.code == "sequence_not_due":
+                self._deferrable = reservation
+                try:
+                    released = await self._defer_unstarted_sequence(command, reservation)
+                except (SQLAlchemyError, OSError, TimeoutError):
+                    await self._session.rollback()
+                    released = False
+                finally:
+                    self._deferrable = None
+                if not released:
+                    raise ReplySendError(
+                        code="context_unavailable", message="Check the reservation outcome",
+                    ) from exc
+                raise refusal from exc
             try:
                 await self._finalize_failure(
                     command=command, reservation=reservation,
@@ -237,6 +224,11 @@ class SqlTelegramReplySender:
                 await self._session.rollback()
             raise refusal from exc
 
+        return await self._dispatch(command=command, reservation=reservation)
+
+    async def _dispatch(
+        self, *, command: SendApprovedReplyCommand, reservation: _Reservation,
+    ) -> ReplySendResult:
         self._require_provider_outside_transaction()
         assessment: dict[str, Any] | None = None
         provider_started = False
@@ -275,15 +267,6 @@ class SqlTelegramReplySender:
                 assessment = _assess_media_provider_result(
                     telegram_result, context, reservation.business_connection_id
                 )
-                if not assessment["complete"]:
-                    return await self._finalize_failure(
-                        command=command,
-                        reservation=reservation,
-                        status=SendAttemptStatus.UNKNOWN.value,
-                        error_code="media_ack_unconfirmed",
-                        error_detail="media_ack_unconfirmed",
-                        media_evidence=assessment,
-                    )
             elif context.document_sha256 is not None:
                 if (
                     context.document_data is None
@@ -339,10 +322,26 @@ class SqlTelegramReplySender:
                     text=context.draft_text,
                     business_connection_id=reservation.business_connection_id,
                 )
-            if telegram_result.get("ok") is not True:
+            if (assessment is None or assessment["complete"]) and not clean_success(
+                telegram_result
+            ):
                 raise RuntimeError("Telegram API did not confirm delivery")
             if context.media is None and _provider_message_id(telegram_result) is None:
                 raise RuntimeError("Telegram API did not return a confirmed message id")
+            if (
+                context.media is None
+                and context.document_sha256 is None
+                and not isinstance(context.formatting, RichPreview)
+                and not text_receipt_matches(
+                    telegram_result.get("result"),
+                    chat_id=context.target_chat_id,
+                    business_connection_id=reservation.business_connection_id,
+                    text=context.formatting.text if context.formatting else context.draft_text,
+                    sender_id=context.account_telegram_user_id,
+                    entities=context.formatting.entities if context.formatting else (),
+                )
+            ):
+                raise RuntimeError("telegram_text_ack_mismatch")
         except Exception as exc:
             status, error_code = _delivery_failure(exc)
             if reservation.context.media is not None and not provider_started:
@@ -360,8 +359,27 @@ class SqlTelegramReplySender:
                 media_evidence=assessment if reservation.context.media else None,
             )
 
+        if assessment is not None and not assessment["complete"]:
+            return await self._finalize_failure(
+                command=command,
+                reservation=reservation,
+                status=SendAttemptStatus.UNKNOWN.value,
+                error_code="media_ack_unconfirmed",
+                error_detail="media_ack_unconfirmed",
+                media_evidence=assessment,
+            )
+
+        return await self._persist_receipt(
+            command=command, reservation=reservation,
+            telegram_result=telegram_result, assessment=assessment,
+        )
+
+    async def _persist_receipt(
+        self, *, command: SendApprovedReplyCommand, reservation: _Reservation,
+        telegram_result: dict[str, object], assessment: dict[str, object] | None,
+    ) -> ReplySendResult:
         try:
-            return await self._finalize_success(
+            receipt = await self._finalize_success(
                 command=command,
                 reservation=reservation,
                 telegram_result=telegram_result,
@@ -384,6 +402,86 @@ class SqlTelegramReplySender:
                 provider_message_id=_provider_message_id(telegram_result),
                 media_evidence=assessment if reservation.context.media else None,
             )
+
+        # Commit completed. A presentation failure cannot roll back a confirmed
+        # outcome or trigger an UNKNOWN write or a second transport call.
+        return self._attempt_result(
+            attempt=receipt.attempt, context=reservation.context,
+            idempotent_replay=receipt.idempotent_replay,
+        )
+
+    async def _defer_unstarted_sequence(
+        self, command: SendApprovedReplyCommand, reservation: _Reservation,
+    ) -> bool:
+        """Undo only this call's pre-dispatch slot. Retain both audit events."""
+        from app.models.reply_media import ReplyMediaBudgetReservation, ReplyMediaExecutionBudget
+
+        # A durable SENDING row alone is never permission to re-open a draft.
+        # Consume the in-memory proof before the first await.
+        if self._deferrable is not reservation or not reservation.sequence_id:
+            return False
+        self._deferrable = None
+        context = reservation.context
+        if (context.media or context.document_sha256 or isinstance(context.formatting, RichPreview)
+                or command.draft_id != context.draft_id):
+            return False
+        async with self._session.begin():
+            await lock_dialog_ingress(self._session)
+            attempt = await self._session.scalar(
+                select(SendAttempt).where(SendAttempt.id == reservation.attempt.id)
+                .with_for_update().execution_options(populate_existing=True)
+            )
+            if (attempt is None or attempt.status != SendAttemptStatus.SENDING.value
+                    or attempt.provider_message_id is not None or attempt.finished_at is not None
+                    or attempt.error_code is not None or attempt.error_detail is not None
+                    or attempt.business_connection_id != reservation.business_connection_id
+                    or attempt.principal_subject != command.principal.subject
+                    or _snapshot_attempt(attempt) != reservation.attempt):
+                return False
+            self._validate_attempt_binding(attempt, context)
+            draft = await self._session.get(ReplyDraft, context.draft_id, populate_existing=True)
+            meta = draft.prompt_context.get("reply_sequence") if draft else None
+            if (not isinstance(meta, dict) or meta.get("state") != "scheduled"
+                    or meta.get("id") != reservation.sequence_id
+                    or meta.get("stop_reason")
+                    or meta.get("principal_subject") != command.principal.subject
+                    or meta.get("workspace_id") != command.principal.access_scope.workspace_id
+                    or meta.get("expected_account") != context.account_label
+                    or meta.get("expected_recipient_chat_id") != context.target_chat_id
+                    or (command.sequence_id and meta.get("id") != str(command.sequence_id))):
+                return False
+            if self._scheduled is not None and draft is not None:
+                self._scheduled.require_match(draft, command.principal)
+            if command.execution_id is not None:
+                row = (await self._session.execute(
+                    select(ReplyMediaBudgetReservation, ReplyMediaExecutionBudget)
+                    .join(ReplyMediaExecutionBudget)
+                    .where(
+                        ReplyMediaBudgetReservation.send_attempt_id == attempt.id,
+                        ReplyMediaBudgetReservation.expected_messages == 1,
+                        ReplyMediaExecutionBudget.execution_id == command.execution_id,
+                        ReplyMediaExecutionBudget.workspace_id
+                        == command.principal.access_scope.workspace_id,
+                        ReplyMediaExecutionBudget.principal_subject == command.principal.subject,
+                        ReplyMediaExecutionBudget.writes_reserved >= 1,
+                        ReplyMediaExecutionBudget.messages_reserved >= 1,
+                    ).with_for_update().execution_options(populate_existing=True)
+                )).one_or_none()
+                if row is None:
+                    return False
+                slot, budget = row
+                budget.writes_reserved -= 1
+                budget.messages_reserved -= 1
+                await self._session.delete(slot)
+                await self._session.flush()
+            self._session.add(AuditLog(
+                actor="gate", action="reply_sequence_pre_dispatch_deferred", bot_id=context.bot_id,
+                account_id=context.account_id, project_id=context.project_id,
+                metadata_={"attempt_id": str(attempt.id), "draft_id": str(context.draft_id),
+                           "sequence_id": meta["id"], "reason": "sequence_not_due"},
+            ))
+            await self._session.delete(attempt)
+        return True
 
     async def _require_no_pause(self, bot_id: UUID) -> None:
         # Keep retry_after across processes. Only a provider refusal can add
@@ -441,6 +539,17 @@ class SqlTelegramReplySender:
             if flags is None or not flags.is_active or not flags.send_enabled:
                 raise ReplySendError(
                     code="account_send_disabled", message="Sending is disabled for this account",
+                )
+            # The reserve transaction has ended. Catch a revoke or a
+            # same-id reconnect committed before this final admission.
+            current = await self._load_connection_candidates(
+                command=command, account_id=reservation.context.account_id,
+                origin_id=reservation.context.origin_connection_id or "",
+                for_update=True,
+            )
+            if not current or current != reservation.connections:
+                raise ReplySendError(
+                    code="send_context_changed", message="Business connection changed",
                 )
             await self._require_no_pause(reservation.context.bot_id)
             await self._require_reserved_execution_budget(command, reservation)
@@ -506,7 +615,7 @@ class SqlTelegramReplySender:
                 target_chat_id=context.target_chat_id,
                 context=context,
             )
-            existing = await self._load_attempt_model(draft_id=context.draft_id)
+            existing = await self._attempts.by_draft(draft_id=context.draft_id)
             if existing is not None:
                 self._validate_attempt_binding(existing, context)
                 await self._validate_saved_payload_binding(existing, context)
@@ -697,7 +806,7 @@ class SqlTelegramReplySender:
                     command=command,
                     conversation_id=intent.context.conversation_id,
                 )
-                existing = await self._load_attempt_model(draft_id=intent.context.draft_id)
+                existing = await self._attempts.by_draft(draft_id=intent.context.draft_id)
                 if existing is not None:
                     # Outcome owns the global attempt -> context lock order.  Once an
                     # attempt exists, keep this replay path read-only below the
@@ -831,10 +940,19 @@ class SqlTelegramReplySender:
                 message="Validated Telegram connection is no longer available",
             )
 
-        await self._apply_connection_probe(
-            account_id=current.account_id,
-            probe=probe,
-        )
+        # Keep the full equality check above. Revalidating unchanged
+        # rights must not invalidate another chat's preflight or admission
+        # by refreshing only last_update_at and updated_at.
+        if not _unchanged_connection(current_candidates, probe):
+            await self._apply_connection_probe(account_id=current.account_id, probe=probe)
+            current_candidates = await self._load_connection_candidates(
+                command=command, account_id=current.account_id,
+                origin_id=origin_id, for_update=True,
+            )
+            if not _unchanged_connection(current_candidates, probe):
+                raise ReplySendError(
+                    code="send_context_changed", message="Business connection changed",
+                )
         covered_task_ids = await self._load_covered_task_ids(
             conversation_id=current.conversation_id,
             account_id=current.account_id,
@@ -937,6 +1055,8 @@ class SqlTelegramReplySender:
             attempt=_snapshot_attempt(attempt),
             business_connection_id=probe.business_connection_id,
             covered_task_ids=covered_task_ids,
+            sequence_id=sequence.get("id") if isinstance(sequence, dict) else None,
+            connections=current_candidates,
         )
 
     async def _load_concurrent_replay(
@@ -952,7 +1072,7 @@ class SqlTelegramReplySender:
                 conversation_id=context.conversation_id,
             )
             context = await self._load_context_snapshot(command, for_update=False)
-            concurrent = await self._load_attempt_model(draft_id=context.draft_id)
+            concurrent = await self._attempts.by_draft(draft_id=context.draft_id)
             self._validate_confirmation(
                 command=command,
                 account_label_value=context.account_label,
@@ -985,59 +1105,54 @@ class SqlTelegramReplySender:
         media_evidence: dict[str, Any] | None = None,
     ) -> ReplySendResult:
         async with self._session.begin():
-            attempt = await self._load_attempt_by_id(
+            attempt = await self._attempts.by_id(
                 attempt_id=reservation.attempt.id,
                 for_update=True,
             )
             if attempt is None:
                 raise RuntimeError("Durable reply send reservation disappeared")
             self._validate_attempt_binding(attempt, reservation.context)
-            if attempt.status != SendAttemptStatus.SENDING.value:
-                return self._attempt_result(
-                    attempt=_snapshot_attempt(attempt),
-                    context=reservation.context,
-                    idempotent_replay=True,
+            replay = attempt.status != SendAttemptStatus.SENDING.value
+            if not replay:
+                if retry_after:
+                    self._record_pause(reservation.context.bot_id, retry_after)
+                attempt.status = status
+                await failed_attempt(self._session, attempt)
+                attempt.error_code = error_code
+                attempt.error_detail = error_detail
+                if provider_message_id is not None:
+                    attempt.provider_message_id = provider_message_id
+                attempt.finished_at = datetime.now(UTC)
+                if reservation.context.media is not None:
+                    await self._persist_media_receipt(
+                        reservation, status, media_evidence, error_code,
+                    )
+                if reservation.context.document_sha256 is not None:
+                    await self._attempts.clear_document_bytes(draft_id=reservation.context.draft_id)
+                self._session.add(
+                    AuditLog(
+                        actor=f"mcp:{command.principal.subject}"[:255],
+                        action=f"reply_send_{status}_from_mcp",
+                        bot_id=reservation.context.bot_id,
+                        account_id=reservation.context.account_id,
+                        project_id=reservation.context.project_id,
+                        metadata_={
+                            "attempt_id": str(attempt.id),
+                            "draft_id": str(reservation.context.draft_id),
+                            "task_id": str(reservation.context.task_id),
+                            "account_label": reservation.context.account_label,
+                            "target_chat_id": reservation.context.target_chat_id,
+                            "business_connection_id": (reservation.business_connection_id),
+                            "error_code": error_code,
+                        },
+                    )
                 )
+            snapshot = _snapshot_attempt(attempt)
 
-            if retry_after:
-                self._record_pause(reservation.context.bot_id, retry_after)
-            attempt.status = status
-            await failed_attempt(self._session, attempt)
-            attempt.error_code = error_code
-            attempt.error_detail = error_detail
-            if provider_message_id is not None:
-                attempt.provider_message_id = provider_message_id
-            attempt.finished_at = datetime.now(UTC)
-            if reservation.context.media is not None:
-                await self._persist_media_receipt(reservation, status, media_evidence, error_code)
-            if reservation.context.document_sha256 is not None:
-                await self._session.execute(
-                    update(ReplyDocument)
-                    .where(ReplyDocument.reply_draft_id == reservation.context.draft_id)
-                    .values(data=None)
-                )
-            self._session.add(
-                AuditLog(
-                    actor=f"mcp:{command.principal.subject}"[:255],
-                    action=f"reply_send_{status}_from_mcp",
-                    bot_id=reservation.context.bot_id,
-                    account_id=reservation.context.account_id,
-                    project_id=reservation.context.project_id,
-                    metadata_={
-                        "attempt_id": str(attempt.id),
-                        "draft_id": str(reservation.context.draft_id),
-                        "task_id": str(reservation.context.task_id),
-                        "account_label": reservation.context.account_label,
-                        "target_chat_id": reservation.context.target_chat_id,
-                        "business_connection_id": (reservation.business_connection_id),
-                        "error_code": error_code,
-                    },
-                )
-            )
-            return self._attempt_result(
-                attempt=_snapshot_attempt(attempt),
-                context=reservation.context,
-            )
+        # A renderer failure must not roll back a rejection or an unknown outcome.
+        return self._attempt_result(
+            attempt=snapshot, context=reservation.context, idempotent_replay=replay,
+        )
 
     async def _finalize_success(
         self,
@@ -1045,7 +1160,7 @@ class SqlTelegramReplySender:
         command: SendApprovedReplyCommand,
         reservation: _Reservation,
         telegram_result: dict[str, Any],
-    ) -> ReplySendResult:
+    ) -> _ReceiptSnapshot:
         finished_at = datetime.now(UTC)
         async with self._session.begin():
             conversation = await self._session.get(
@@ -1054,7 +1169,7 @@ class SqlTelegramReplySender:
             if conversation is None:
                 raise RuntimeError("Reply send context disappeared after delivery")
             await lock_dialog_ingress(self._session)
-            attempt = await self._load_attempt_by_id(
+            attempt = await self._attempts.by_id(
                 attempt_id=reservation.attempt.id,
                 for_update=True,
             )
@@ -1062,38 +1177,11 @@ class SqlTelegramReplySender:
                 raise RuntimeError("Durable reply send reservation disappeared")
             self._validate_attempt_binding(attempt, reservation.context)
             if attempt.status != SendAttemptStatus.SENDING.value:
-                return self._attempt_result(
-                    attempt=_snapshot_attempt(attempt),
-                    context=reservation.context,
-                    idempotent_replay=True,
-                )
+                return _ReceiptSnapshot(_snapshot_attempt(attempt), idempotent_replay=True)
 
-            conversation_result = await self._session.execute(
-                select(Conversation)
-                .where(Conversation.id == reservation.context.conversation_id)
-                .with_for_update()
+            conversation, draft = await self._attempts.lock_outcome_context(
+                context=reservation.context, covered_task_ids=reservation.covered_task_ids,
             )
-            conversation = conversation_result.scalar_one_or_none()
-            if conversation is not None:
-                await self._session.execute(
-                    select(ReplyTask.id)
-                    .where(
-                        ReplyTask.id.in_(reservation.covered_task_ids),
-                        ReplyTask.conversation_id == reservation.context.conversation_id,
-                        ReplyTask.account_id == reservation.context.account_id,
-                        ReplyTask.project_id == reservation.context.project_id,
-                    )
-                    .order_by(ReplyTask.id)
-                    .with_for_update()
-                )
-            draft_result = await self._session.execute(
-                select(ReplyDraft)
-                .where(ReplyDraft.id == reservation.context.draft_id)
-                .with_for_update()
-            )
-            draft = draft_result.scalar_one_or_none()
-            if draft is None or conversation is None:
-                raise RuntimeError("Reply send context disappeared after delivery")
 
             provider_message_id = _provider_message_id(telegram_result)
             if reservation.context.media is not None:
@@ -1110,75 +1198,27 @@ class SqlTelegramReplySender:
             attempt.error_detail = None
             attempt.finished_at = finished_at
             if reservation.context.document_sha256 is not None:
-                await self._session.execute(
-                    update(ReplyDocument)
-                    .where(ReplyDocument.reply_draft_id == reservation.context.draft_id)
-                    .values(data=None)
-                )
+                await self._attempts.clear_document_bytes(draft_id=reservation.context.draft_id)
 
-            snapshot_key = (
-                CAPTION_FORMAT_KEY
-                if reservation.context.document_sha256 is not None
-                else FORMAT_KEY
-            )
-            current_metadata = (
-                draft.prompt_context if isinstance(draft.prompt_context, dict) else {}
-            )
-            reserved_formatting = (
-                reservation.context.formatting.to_dict() if reservation.context.formatting else None
-            )
-            draft_changed_after_reservation = (
-                (
-                    reservation.context.media is not None
-                    and current_metadata.get("_gate_media_package")
-                    != reservation.context.media["sentinel"]
-                )
-                or draft.draft_text != reservation.context.draft_text
-                or draft.status != reservation.context.draft_status
-                or _canonical_json_fingerprint(current_metadata.get(snapshot_key))
-                != _canonical_json_fingerprint(reserved_formatting)
+            draft_changed_after_reservation = draft_changed(
+                reservation.context, draft_text=draft.draft_text, draft_status=draft.status,
+                prompt_context=draft.prompt_context,
             )
             if not draft_changed_after_reservation:
                 draft.status = ReplyDraftStatus.APPROVED.value
 
-            await self._session.execute(
-                update(ReplyTask)
-                .where(
-                    ReplyTask.id.in_(reservation.covered_task_ids),
-                    ReplyTask.conversation_id == reservation.context.conversation_id,
-                    ReplyTask.account_id == reservation.context.account_id,
-                    ReplyTask.project_id == reservation.context.project_id,
-                    ReplyTask.status == ReplyTaskStatus.NEEDS_REPLY.value,
-                )
-                .values(
-                    status=ReplyTaskStatus.REPLIED.value,
-                    due_at=None,
-                    updated_at=finished_at,
-                )
+            has_newer_unanswered = await self._attempts.mark_covered_tasks(
+                context=reservation.context, covered_task_ids=reservation.covered_task_ids,
+                finished_at=finished_at,
             )
-            remaining_result = await self._session.execute(
-                select(ReplyTask.id)
-                .where(
-                    ReplyTask.conversation_id == reservation.context.conversation_id,
-                    ReplyTask.account_id == reservation.context.account_id,
-                    ReplyTask.project_id == reservation.context.project_id,
-                    ReplyTask.status == ReplyTaskStatus.NEEDS_REPLY.value,
-                )
-                .limit(1)
-            )
-            has_newer_unanswered = remaining_result.scalar_one_or_none() is not None
             conversation_status_before_outcome = conversation.status
             conversation_requires_reply_before_outcome = conversation.requires_reply
-            conversation_terminal_state_preserved = conversation.status in {
-                ConversationStatus.CLOSED.value,
-                ConversationStatus.MUTED.value,
-            }
-            if not conversation_terminal_state_preserved:
-                conversation.status = (
-                    ConversationStatus.OPEN.value
-                    if has_newer_unanswered
-                    else ConversationStatus.REPLIED.value
-                )
+            next_status = conversation_status(
+                conversation.status, unanswered=has_newer_unanswered,
+            )
+            conversation_terminal_state_preserved = next_status is None
+            if next_status is not None:
+                conversation.status = next_status
                 conversation.requires_reply = has_newer_unanswered
             if conversation.last_outbound_at is None or conversation.last_outbound_at < finished_at:
                 conversation.last_outbound_at = finished_at
@@ -1268,10 +1308,7 @@ class SqlTelegramReplySender:
                     },
                 )
             )
-            return self._attempt_result(
-                attempt=_snapshot_attempt(attempt),
-                context=reservation.context,
-            )
+            return _ReceiptSnapshot(_snapshot_attempt(attempt), idempotent_replay=False)
 
     async def _load_media_snapshot(
         self,
@@ -1531,6 +1568,7 @@ class SqlTelegramReplySender:
         evidence: dict[str, Any] | None,
         error_code: str | None,
     ) -> None:
+        from app.infrastructure.reply_media import _metadata
         from app.models.reply_media import ReplyMediaItem, ReplyMediaPackage
 
         media = reservation.context.media
@@ -1585,7 +1623,19 @@ class SqlTelegramReplySender:
                 )
             ).all()
         )
-        for row, item_receipt in zip(rows, receipt["items"], strict=True):
+        # Provider order belongs to the approved snapshot. Concurrent edits
+        # must neither reassign an ACK by ordinal nor discard the package proof.
+        receipts = {item["media_ref"]: item for item in receipt["items"]}
+        for row in rows:
+            item_receipt = receipts.get(str(row.id))
+            if item_receipt is None:
+                continue
+            index = item_receipt["position"] - 1
+            original = media["snapshot"]["items"][index]
+            actual = _metadata(row).to_dict()
+            actual["ordinal"] = item_receipt["position"]
+            if actual != original or row.data != media["items"][index]["data"]:
+                continue
             row.receipt_json = deepcopy(item_receipt)
             row.provider_message_id = item_receipt.get("provider_message_id")
         # Retain only route-validated provider messages; one outward row per
@@ -1842,6 +1892,7 @@ class SqlTelegramReplySender:
     ) -> tuple[_ConnectionCandidate, ...]:
         statement = (
             select(TelegramBusinessConnection)
+            .execution_options(populate_existing=True)
             .where(
                 TelegramBusinessConnection.account_id == account_id,
                 TelegramBusinessConnection.account_id.in_(
@@ -1881,38 +1932,6 @@ class SqlTelegramReplySender:
             )
             for connection in result.scalars().all()
         )
-
-    async def _load_attempt_model(
-        self,
-        *,
-        draft_id: UUID,
-    ) -> SendAttempt | None:
-        """Read an attempt without reversing the global outcome lock order.
-
-        Authoritative reservation and concurrent-replay callers already hold the
-        conversation fence; preflight uses this only as an advisory early read. A new
-        reservation takes child context locks only after it proves no active attempt
-        exists, while replay deliberately keeps those child reads unlocked. Outcome
-        processing locks attempt first and conversation second, so taking an attempt
-        row lock here would create the inverse order. The unique draft constraint
-        remains the final idempotency guard.
-        """
-
-        statement = select(SendAttempt).where(SendAttempt.reply_draft_id == draft_id)
-        result = await self._session.execute(statement)
-        return result.scalar_one_or_none()
-
-    async def _load_attempt_by_id(
-        self,
-        *,
-        attempt_id: UUID,
-        for_update: bool,
-    ) -> SendAttempt | None:
-        statement = select(SendAttempt).where(SendAttempt.id == attempt_id)
-        if for_update:
-            statement = statement.with_for_update()
-        result = await self._session.execute(statement)
-        return result.scalar_one_or_none()
 
     async def _raise_if_task_send_blocked(
         self,
@@ -2283,56 +2302,10 @@ class SqlTelegramReplySender:
         context: _SendContextSnapshot,
         idempotent_replay: bool = False,
     ) -> ReplySendResult:
-        rich_ambiguous = (
-            isinstance(context.formatting, RichPreview) or context.media is not None
-        ) and attempt.status in {
-            SendAttemptStatus.SENDING.value,
-            SendAttemptStatus.RESERVED.value,
-        }
-        return ReplySendResult(
-            attempt_id=attempt.id,
-            draft_id=attempt.draft_id,
-            task_id=attempt.task_id,
-            account_id=attempt.account_id,
-            project_id=attempt.project_id,
-            account_alias=context.account_alias,
-            account_label=attempt.account_label,
-            recipient_chat_id=attempt.target_chat_id,
-            status=SendAttemptStatus.UNKNOWN.value if rich_ambiguous else attempt.status,
-            sent=attempt.status == SendAttemptStatus.SENT.value,
-            idempotent_replay=idempotent_replay,
-            provider_message_id=attempt.provider_message_id,
-            error_code=("media_receipt_pending" if context.media else "rich_receipt_pending")
-            if rich_ambiguous
-            else attempt.error_code,
-            error_detail=("media_receipt_pending" if context.media else "rich_receipt_pending")
-            if rich_ambiguous
-            else attempt.error_detail,
-            document_filename=context.document_filename,
-            document_media_type=context.document_media_type,
-            document_size_bytes=context.document_size_bytes,
-            document_sha256=context.document_sha256,
-            payload_sha256=context.media["package_sha256"]
-            if context.media
-            else (context.formatting.payload_sha256 if context.formatting else None),
-            delivery_mode=context.media["mode"]
-            if context.media
-            else ("rich" if isinstance(context.formatting, RichPreview) else None),
-            draft_revision=context.media["snapshot"]["scope"]["draft_revision"]
-            if context.media is not None
-            else (
-                context.formatting.revision if isinstance(context.formatting, RichPreview) else None
-            ),
-            runtime_revision=self._rich_receipt_context.get(attempt.id, (None, None))[0],
-            reservation_time=self._rich_receipt_context.get(attempt.id, (None, None))[1],
-            media=(
-                self._media_receipts.get(context.media["package_id"])
-                or _empty_media_receipt(
-                    context.media, "unknown" if rich_ambiguous else attempt.status
-                )
-            )
-            if context.media
-            else None,
+        return project_receipt(
+            attempt=attempt, context=context, idempotent_replay=idempotent_replay,
+            rich_context=self._rich_receipt_context.get(attempt.id),
+            media_receipts=self._media_receipts,
         )
 
 
@@ -2387,21 +2360,23 @@ def _send_fingerprint(context: _SendContextSnapshot) -> tuple[Any, ...]:
     )
 
 
+def _unchanged_connection(
+    candidates: tuple[_ConnectionCandidate, ...], probe: _ConnectionProbe,
+) -> bool:
+    enabled = [row for row in candidates if row.is_enabled]
+    return (
+        len(enabled) == 1
+        and enabled[0].id == probe.connection_id
+        and enabled[0].business_connection_id == probe.business_connection_id
+        and enabled[0].last_error is None
+        and enabled[0].rights_fingerprint == _canonical_json_fingerprint(probe.rights_dict())
+    )
+
+
 def _candidate_keys(
     candidates: tuple[_ConnectionCandidate, ...],
 ) -> tuple[tuple[UUID, str], ...]:
     return tuple((candidate.id, candidate.business_connection_id) for candidate in candidates)
-
-
-def _canonical_json_fingerprint(value: Any) -> str:
-    canonical = json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _runtime_send_enabled(*, settings: Settings, account_label_value: str) -> bool:
@@ -2471,7 +2446,10 @@ def _validate_rich_provider_result(
         type(message.get("message_id")) is not int
         or message["message_id"] < 1
         or not isinstance(chat, dict)
-        or str(chat.get("id")) != context.target_chat_id
+        or not matches_route(
+            message, chat_id=context.target_chat_id, business_connection_id=business_connection_id,
+            sender_id=context.account_telegram_user_id if "from" in message else None,
+        )
         or not isinstance(rich, dict)
         or not isinstance(rich.get("blocks"), list)
         or not rich["blocks"]
@@ -2499,7 +2477,10 @@ def _validate_document_provider_result(
     document = message.get("document")
     if (
         not isinstance(chat, dict)
-        or str(chat.get("id")) != context.target_chat_id
+        or not matches_route(
+            message, chat_id=context.target_chat_id, business_connection_id=business_connection_id,
+            sender_id=context.account_telegram_user_id if "from" in message else None,
+        )
         or not isinstance(document, dict)
         or not isinstance(document.get("file_id"), str)
         or not document.get("file_id")
@@ -2518,36 +2499,6 @@ def _validate_document_provider_result(
         )
     ):
         raise RuntimeError("Telegram document acknowledgement mismatched preparation")
-
-
-def _empty_media_receipt(media: dict[str, Any], status: str) -> dict[str, Any]:
-    return {
-        "package_id": str(media["package_id"]),
-        "mode": media["mode"],
-        "schema_version": "gate.media.v1",
-        "package_sha256": media["package_sha256"],
-        "expected_message_count": media["expected_message_count"],
-        "confirmed_message_count": 0,
-        "unknown_message_count": media["expected_message_count"],
-        "expected_item_count": len(media["items"]),
-        "confirmed_item_count": 0,
-        "unknown_item_count": len(media["items"]),
-        "status": status,
-        "provider_message_ids": [],
-        "items": [
-            {
-                "position": item["ordinal"],
-                "media_ref": item["media_ref"],
-                "sha256": item["output_sha256"],
-                "size_bytes": item["size_bytes"],
-                "caption_sha256": _media_item_caption_digest(media, item),
-                "outcome": "unknown",
-                "provider_message_id": None,
-                "provider_media_group_id": None,
-            }
-            for item in media["items"]
-        ],
-    }
 
 
 def _assess_media_provider_result(
@@ -2572,7 +2523,7 @@ def _assess_media_provider_result(
     seen: set[int] = set()
     expected_count = media["expected_message_count"]
     cardinality_matches = len(raw_messages) == expected_count
-    complete = result.get("ok") is True and cardinality_matches
+    complete = clean_success(result) and cardinality_matches
     group_ids: set[str] = set()
     ordered_ids: list[int] = []
     for index, message in enumerate(raw_messages):
@@ -2585,7 +2536,11 @@ def _assess_media_provider_result(
             type(message_id) is int
             and message_id > 0
             and isinstance(chat, dict)
-            and str(chat.get("id")) == context.target_chat_id
+            and matches_route(
+                message, chat_id=context.target_chat_id,
+                business_connection_id=business_connection_id,
+                sender_id=context.account_telegram_user_id,
+            )
             and message.get("business_connection_id") == business_connection_id
         )
         if not valid_route or message_id in seen:
@@ -2692,18 +2647,3 @@ def _rich_media_ack_matches(actual: Any, expected: list[dict[str, Any]]) -> bool
         elif got != wanted:
             return False
     return True
-
-
-def _media_item_caption_digest(media: dict[str, Any], item: dict[str, Any]) -> str:
-    rich = media["snapshot"].get("rich")
-    if not rich:
-        return str(item["caption_formatting_json"]["payload_sha256"])
-    target = f"attach://photo_{item['ordinal']}"
-    for block in rich["blocks"]:
-        children = (
-            block.get("blocks", []) if block.get("type") in {"slideshow", "collage"} else [block]
-        )
-        for photo in children:
-            if photo.get("type") == "photo" and photo["photo"]["media"] == target:
-                return _canonical_json_fingerprint(photo.get("caption"))
-    raise RuntimeError("Saved photo caption identity disappeared")

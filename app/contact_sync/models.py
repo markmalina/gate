@@ -76,7 +76,7 @@ class ContactReader(Protocol):
 
 
 class SnapshotPublisher(Protocol):
-    """Port for publishing one sanitized bounded snapshot chunk."""
+    """Port for publishing one sanitized whole snapshot, never an individual part."""
 
     async def publish(
         self,

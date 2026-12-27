@@ -19,6 +19,34 @@ def require(ok, message):
         raise ValueError(message)
 
 
+# Extra checks for publishing a new main receipt. The database snapshot
+# separately enforces all state tables. Do not apply a current allowlist to
+# offline recovery of pinned historical archives or to the separate RU scope.
+MAIN_REQUIRED = frozenset({"messages", "telegram_receipts", "reply_tasks", "reply_drafts"})
+MAIN_REVISIONS = {
+    "0130_audio_original": frozenset(),
+    "0131_gate_voice_cap": frozenset({"gate_openai_actions"}),
+}
+
+
+class MainSchemaIncomplete(ValueError):
+    """Preserve the pending pin and withhold verification until the layout is reviewed."""
+
+
+def require_main_schema(proof):
+    revisions = proof.get("migration")
+    tables = proof.get("tables")
+    if (
+        not isinstance(revisions, list)
+        or len(revisions) != 1
+        or not isinstance(revisions[0], str)
+        or revisions[0] not in MAIN_REVISIONS
+        or not isinstance(tables, dict)
+        or not (MAIN_REQUIRED | MAIN_REVISIONS[revisions[0]]) <= tables.keys()
+    ):
+        raise MainSchemaIncomplete("main_schema_incomplete")
+
+
 class Upload:
     def __init__(self, store, name, limit):
         self.store = store

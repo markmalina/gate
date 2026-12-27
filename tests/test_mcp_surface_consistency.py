@@ -248,10 +248,16 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
         assert descriptor["_meta"]["securitySchemes"] == security
 
     endpoint_tree = ast.parse(textwrap.dedent(inspect.getsource(mcp_routes.mcp_endpoint)))
-    assert _handled_tool_names(endpoint_tree) == set(expected_names) | {
+    direct = _handled_tool_names(endpoint_tree)
+    registered = set(mcp_routes.CORE_TOOLS)
+    assert registered == set(expected_names)
+    assert direct.isdisjoint(registered)
+    assert direct | registered == set(expected_names) | {
         "gate_watch_voice_submit", "gate_owner_api_task", "gate_owner_bonus_sync",
     }
-    assert _status_uses_legacy_core_tool_names(endpoint_tree)
+    status = mcp_routes.STATUS_TOOLS["gate_get_status"].handler
+    status_tree = ast.parse(textwrap.dedent(inspect.getsource(status)))
+    assert _status_uses_legacy_core_tool_names(status_tree)
 
     metadata = mcp_metadata_routes._mcp_metadata(settings=settings)
     for bucket in ("read_only_tools", "write_tools", "send_tools"):

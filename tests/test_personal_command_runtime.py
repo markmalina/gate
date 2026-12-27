@@ -1098,3 +1098,117 @@ async def test_readback_recovers_on_new_worker_lease_without_resending(runtime, 
     assert stored.receipt_ref == pending.receipt_ref and stored.telegram_sent_at == NOW
     assert len(client.sends) == len(fence.reservations) == 1
     await runtime.store.release_disconnected_owner(token)
+
+
+def _delay_after(monkeypatch, obj, method, seconds):
+    """Advance the store's monotonic clock only after the selected await returns."""
+    from app.personal_telegram import command_store
+
+    original = getattr(obj, method)
+    elapsed = 0
+
+    async def delayed(*args, **kwargs):
+        nonlocal elapsed
+        result = await original(*args, **kwargs)
+        elapsed = seconds * 1_000_000_000
+        return result
+
+    monkeypatch.setattr(command_store, "monotonic_ns", lambda: elapsed)
+    monkeypatch.setattr(obj, method, delayed)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "stage", ["acquire", "check", "renew", "renew_flush", "claim", "dispatch", "finish", "flush"]
+)
+async def test_elapsed_lease_wait_rolls_back_without_reopening_work(runtime, monkeypatch, stage):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    store = runtime.store
+    operation = await enqueue(runtime, "lease-wait")
+    if stage == "acquire":
+        _delay_after(monkeypatch, store, "_binding", 30)
+        with pytest.raises(CommandRuntimeError, match="session_ownership_lost"):
+            await store.acquire_owner(now=NOW, ttl=TTL)
+        async with runtime.sessions() as session:
+            row = await session.get(RuntimeBindingRow, runtime.scope.binding_id)
+            assert row.lease_owner is None and row.lease_generation == 0
+        return
+    token = await store.acquire_owner(now=NOW, ttl=TTL)
+    await store.renew_owner(token, now=NOW, ttl=TTL, health="ready", verified=True)
+    command = None if stage == "claim" else await store.claim(token, now=NOW)
+    if stage in {"renew_flush", "flush"}:
+        _delay_after(monkeypatch, AsyncSession, "flush", 29)
+    elif stage in {"claim", "dispatch"}:
+        _delay_after(monkeypatch, runtime.grants, "for_operation", 29)
+    else:
+        _delay_after(monkeypatch, store, "_operation" if stage == "finish" else "_binding", 29)
+    now = NOW + timedelta(seconds=1)
+    with pytest.raises(CommandRuntimeError, match="session_ownership_lost"):
+        if stage == "check":
+            await store.check_owner(token, now=now)
+        elif stage in {"renew", "renew_flush"}:
+            await store.renew_owner(token, now=now, ttl=TTL, health="paused")
+        elif stage == "claim":
+            await store.claim(token, now=now)
+        elif stage == "dispatch":
+            await store.require_dispatch(command, token, now=now)
+        else:
+            await store.finish(command, token, state="succeeded", now=now, receipt_ref="ack")
+    async with runtime.sessions() as session:
+        binding = await session.get(RuntimeBindingRow, runtime.scope.binding_id)
+        assert binding.lease_expires_at.replace(tzinfo=UTC) == NOW + TTL
+        assert binding.health_state == "ready"
+        row = await session.get(RuntimeOperationRow, operation.operation_id)
+        assert row.state == ("queued" if stage == "claim" else "running")
+        assert row.receipt_ref is None
+        attempts = (await session.scalars(select(RuntimeAttemptRow))).all()
+        assert [a.state for a in attempts] == ([] if stage == "claim" else ["unknown"])
+    await store.release_disconnected_owner(token)
+    status = await store.status(operation.operation_id, principal=runtime.principal)
+    assert status.state == ("queued" if stage == "claim" else "unknown")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["valid", "claim", "dispatch", "confirm"])
+async def test_elapsed_wait_honors_permit_and_readback_deadlines(runtime, monkeypatch, stage):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    operation = await enqueue(runtime, "short-permit", peer=PeerIdentity("self", 42))
+    store = runtime.store
+    permit = OperationPermit(
+        approval_ref="synthetic-approval", source_revision="a" * 40,
+        text_sha256=hashlib.sha256(b"synthetic").hexdigest(),
+        expires_at=NOW + timedelta(seconds=2),
+    )
+    await store.install_permit(operation.operation_id, permit=permit, now=NOW)
+    token = await store.acquire_owner(now=NOW, ttl=TTL)
+    await store.renew_owner(token, now=NOW, ttl=TTL, health="ready", verified=True)
+    if stage == "claim":
+        _delay_after(monkeypatch, AsyncSession, "flush", 2)
+        with pytest.raises(CommandRuntimeError, match="command_permit_inactive"):
+            await store.claim(token, now=NOW, operation_id=operation.operation_id, permit=permit)
+        async with runtime.sessions() as session:
+            assert (await session.scalars(select(RuntimeAttemptRow))).all() == []
+        return
+    command = await store.claim(token, now=NOW, operation_id=operation.operation_id, permit=permit)
+    if stage == "confirm":
+        await store.finish(
+            command, token, state="unknown", now=NOW, receipt_ref="telegram_123",
+            error_code="saved_message_readback_pending",
+        )
+        _delay_after(monkeypatch, store, "_operation", 30)
+        with pytest.raises(CommandRuntimeError, match="session_ownership_lost"):
+            await store.confirm_saved_readback(
+                operation.operation_id, token, permit=permit,
+                receipt_ref="telegram_123", message_date=NOW, now=NOW,
+            )
+        status = await store.status(operation.operation_id, principal=runtime.principal)
+        assert status.state == "unknown" and status.receipt_ref == "telegram_123"
+        return
+    _delay_after(monkeypatch, runtime.grants, "for_operation", 1 if stage == "valid" else 2)
+    if stage == "valid":
+        assert await store.require_dispatch(command, token, now=NOW) == permit.expires_at
+    else:
+        with pytest.raises(CommandRuntimeError, match="command_permit_inactive"):
+            await store.require_dispatch(command, token, now=NOW)

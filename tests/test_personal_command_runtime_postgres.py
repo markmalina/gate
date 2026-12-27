@@ -13,6 +13,7 @@ import pytest
 from app.application.personal_telegram_transport import ProviderOutcome, ProviderSendReceipt
 from app.core.mcp_security import AccessScope, Principal
 from app.infrastructure.personal_telegram_fence import SqlPersonalTelegramSendFence
+from app.models import canonical, relationship_crm  # noqa: F401
 from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID, Account, Base, PersonalTelegramSendFence
 from app.personal_telegram.command_scope import (
     CommandDelegation,

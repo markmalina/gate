@@ -55,6 +55,33 @@ from app.personal_telegram.owner_media_contract import (
     OWNER_MEDIA_PREPARE,
     OWNER_MEDIA_RESULT,
 )
+from app.personal_telegram.product_contract import (
+    BRIDGE_HEADER as BRIDGE_HEADER,
+)
+from app.personal_telegram.product_contract import (
+    BRIDGE_PATH as BRIDGE_PATH,
+)
+from app.personal_telegram.product_contract import (
+    MCP_RESOURCE as MCP_RESOURCE,
+)
+from app.personal_telegram.product_contract import (
+    PRODUCT_OWNER_SCOPE as PRODUCT_OWNER_SCOPE,
+)
+from app.personal_telegram.product_contract import (
+    PRODUCT_SCOPES as PRODUCT_SCOPES,
+)
+from app.personal_telegram.product_contract import (
+    RESULT_TOOL as RESULT_TOOL,
+)
+from app.personal_telegram.product_contract import (
+    SAVED_BRIDGE_PATH as SAVED_BRIDGE_PATH,
+)
+from app.personal_telegram.product_contract import (
+    SEND_TOOL as SEND_TOOL,
+)
+from app.personal_telegram.product_contract import (
+    valid_bridge_token as valid_bridge_token,
+)
 from app.personal_telegram.ru_channels import (
     CHANNEL_INPUTS,
     CHANNEL_POSTS_TOOL,
@@ -137,12 +164,8 @@ from app.personal_telegram.saved_messages_read import (
     SavedSearch,
 )
 
-BRIDGE_PATH = "/gate-m/personal/hello-world"
-SAVED_BRIDGE_PATH = "/gate-m/personal/saved-messages"
 BRIDGE_ORIGIN = "https://gate-ru-enrollment-staging.up.railway.app"
 BRIDGE_URL = f"{BRIDGE_ORIGIN}{BRIDGE_PATH}"
-BRIDGE_HEADER = "X-Gate-Personal-Bridge"
-MCP_RESOURCE = "https://gate-production-bab1.up.railway.app/mcp"
 SAVED_MEDIA_PATH = "/mcp/personal/saved-media"
 SAVED_MEDIA_UI_URI = "ui://gate-m/saved-media.html"
 RX_MEDIA_UI_URI = "ui://gate-m/rx-media.html"
@@ -156,7 +179,6 @@ OWNER_MEDIA_UI_LEGACY_URIS = (
 OWNER_MEDIA_UI_URI = "ui://gate-m/owner-media-v6.html"
 SAVED_MEDIA_UI_MIME = "text/html;profile=mcp-app"
 SAVED_MEDIA_CHUNK_TOOL = "gate_saved_media_view_chunk"
-PRODUCT_OWNER_SCOPE = "gate:personal:owner"
 READ_RATE_LIMIT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -171,18 +193,9 @@ READ_RATE_LIMIT_SCHEMA = {
     },
 }
 PRODUCT_READ_SCOPES = list(dict.fromkeys([SAVED_READ_SCOPE, *HISTORY_SCOPES.values()]))
-SEND_TOOL = "gate_personal_send_hello_world"
-RESULT_TOOL = "gate_personal_hello_world_result"
 PRODUCT_OPERATION_SCHEMA = {
     **OPERATION_SCHEMA,
     "properties": {**OPERATION_SCHEMA["properties"], "runtime_connected": {"type": "boolean"}},
-}
-PRODUCT_SCOPES = {
-    SEND_TOOL: "gate:personal:send_text",
-    RESULT_TOOL: "gate:personal:jobs:read",
-    SEARCH_TOOL: SAVED_READ_SCOPE,
-    READ_TOOL: SAVED_READ_SCOPE,
-    **HISTORY_SCOPES,
 }
 PRODUCT_READ_TOOLS: dict[
     str, type[SavedRead] | type[SavedSearch] | type[SavedList] | type[SavedGet]
@@ -240,10 +253,6 @@ READ_TOOL_DESCRIPTIONS = {
         "Saved copies include ID and time."
     ),
 }
-
-
-def valid_bridge_token(token: str) -> bool:
-    return re.fullmatch(r"[A-Za-z0-9_-]{43}", token) is not None
 
 
 def product_available(settings: Settings) -> bool:
@@ -813,9 +822,11 @@ async def product_call(
             result.validate_for(query)
         except (ValidationError, CommandRuntimeError):
             return _failure(request_id, "saved_messages_response_invalid")
-        return tool_result(
-            result.model_dump(mode="json"), f"RU Saved Messages: {len(result.messages)}", request_id
-        )
+        summary = f"RU Saved Messages: {len(result.messages)}"
+        if isinstance(query, SavedSearch):
+            # Telegram filters before its limit. Never report hidden-hit counts.
+            summary += ". Показаны доступные результаты Telegram. Полнота поиска не подтверждена."
+        return tool_result(result.model_dump(mode="json"), summary, request_id)
     operation_ref = payload.get("operation_ref")
     if (
         not isinstance(operation_ref, str)

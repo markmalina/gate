@@ -11,8 +11,11 @@ import hashlib
 import json
 import re
 import secrets
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
@@ -447,6 +450,7 @@ class SqlCommandStore:
 
     async def acquire_owner(self, *, now: datetime, ttl: timedelta) -> LeaseToken:
         _require_clock(now, ttl)
+        started = monotonic_ns()
         async with self.sessions.begin() as session:
             row = await self._binding(session)
             # Expiry is not proof that the old TCP owner has stopped.
@@ -476,6 +480,8 @@ class SqlCommandStore:
             )
             if generation is None:
                 raise CommandRuntimeError("session_owner_unavailable")
+            if _after_wait(now, started) >= now + ttl:
+                raise CommandRuntimeError("session_ownership_lost")
             return LeaseToken(owner, generation)
 
     @staticmethod
@@ -491,6 +497,30 @@ class SqlCommandStore:
         ):
             raise CommandRuntimeError("session_ownership_lost")
 
+    @asynccontextmanager
+    async def _owned(
+        self, token: LeaseToken, now: datetime
+    ) -> AsyncIterator[tuple[AsyncSession, RuntimeBindingRow, Callable[[], datetime]]]:
+        """Do not let lock waits or a renewal carry a transaction past its original lease."""
+        started = monotonic_ns()
+        async with self.sessions.begin() as session:
+            binding = await self._binding(session)
+            prior = binding.lease_expires_at
+
+            def checked_at() -> datetime:
+                current = _after_wait(now, started)
+                self._require_owner(binding, token, current)
+                if prior is None or _utc(prior) <= current:
+                    raise CommandRuntimeError("session_ownership_lost")
+                return current
+
+            checked_at()
+            yield session, binding, checked_at
+            # A blocked write must still be reversible when the lease is checked.
+            if session.new or session.dirty:
+                await session.flush()
+            checked_at()
+
     async def renew_owner(
         self,
         token: LeaseToken,
@@ -505,9 +535,7 @@ class SqlCommandStore:
             verified and health != "ready"
         ):
             raise CommandRuntimeError("health_state_invalid")
-        async with self.sessions.begin() as session:
-            row = await self._binding(session)
-            self._require_owner(row, token, now)
+        async with self._owned(token, now) as (_, row, _):
             if health == "ready" and row.custody_state != "prepared":
                 raise CommandRuntimeError("session_transition_not_ready")
             row.lease_expires_at = now + ttl
@@ -517,8 +545,8 @@ class SqlCommandStore:
                 row.last_verified_generation = token.generation
 
     async def check_owner(self, token: LeaseToken, *, now: datetime) -> None:
-        async with self.sessions.begin() as session:
-            self._require_owner(await self._binding(session), token, now)
+        async with self._owned(token, now):
+            pass
 
     async def release_disconnected_owner(self, token: LeaseToken) -> None:
         """Trusted worker calls ONLY after disconnect completed successfully."""
@@ -793,9 +821,7 @@ class SqlCommandStore:
         """Reserve durably, NOT authorize dispatch. V2 fresh grant/guard is mandatory."""
         if permit is not None and operation_id is None:
             raise CommandRuntimeError("command_permit_operation_required")
-        async with self.sessions.begin() as session:
-            binding = await self._binding(session)
-            self._require_owner(binding, token, now)
+        async with self._owned(token, now) as (session, binding, checked_at):
             if binding.health_state != "ready":
                 raise CommandRuntimeError("runtime_not_ready")
             quarantine = aliased(RuntimeOperationRow)
@@ -827,24 +853,25 @@ class SqlCommandStore:
             row = await session.scalar(queued)
             if row is None:
                 return None
-            if _utc(row.expires_at) <= now:
+            current = checked_at()
+            if _utc(row.expires_at) <= current:
                 row.state = "expired"
                 return None
             stored_permit = _operation_permit(row)
             if stored_permit != permit:
                 raise CommandRuntimeError("command_permit_conflict")
-            if stored_permit is not None and stored_permit.expires_at <= now:
+            if stored_permit is not None and stored_permit.expires_at <= current:
                 raise CommandRuntimeError("command_permit_inactive")
             peer_type, provider_id = row.peer_key.split(":")
             try:
-                await self._grants().for_operation(
+                grant = await self._grants().for_operation(
                     session,
                     owner_subject=row.owner_subject,
                     client_namespace=row.client_namespace,
                     delegation_id=row.delegation_id,
                     capability=row.capability,
                     peer=PeerIdentity(peer_type, int(provider_id)),
-                    now=now,
+                    now=current,
                     approval_ref=stored_permit.approval_ref if stored_permit else None,
                 )
             except CommandRuntimeError as exc:
@@ -869,6 +896,8 @@ class SqlCommandStore:
             )
             row.state = "running"
             row.attempt_id = attempt_id
+            await session.flush()
+            _require_active(checked_at(), row, grant, stored_permit)
             # Transaction exits before caller can perform provider I/O.
             return ClaimedCommand(
                 row.id,
@@ -891,9 +920,7 @@ class SqlCommandStore:
         now: datetime,
     ) -> datetime:
         """Recheck the reservation and return the earliest durable I/O deadline."""
-        async with self.sessions.begin() as session:
-            binding = await self._binding(session)
-            self._require_owner(binding, token, now)
+        async with self._owned(token, now) as (session, binding, checked_at):
             if (
                 binding.health_state != "ready"
                 or binding.last_verified_generation != token.generation
@@ -920,7 +947,8 @@ class SqlCommandStore:
                 or _operation_permit(row) != command.permit
             ):
                 raise CommandRuntimeError("command_dispatch_conflict")
-            if _utc(row.expires_at) <= now:
+            current = checked_at()
+            if _utc(row.expires_at) <= current:
                 raise CommandRuntimeError("command_expired")
             peer_kind, provider_id = row.peer_key.split(":")
             grant = await self._grants().for_operation(
@@ -930,22 +958,19 @@ class SqlCommandStore:
                 delegation_id=row.delegation_id,
                 capability=row.capability,
                 peer=PeerIdentity(peer_kind, int(provider_id)),
-                now=now,
+                now=current,
                 approval_ref=command.permit.approval_ref if command.permit else None,
             )
+            _require_active(checked_at(), row, grant, command.permit)
             deadlines = [_utc(binding.lease_expires_at), _utc(row.expires_at), grant.expires_at]
             if command.permit is not None:
-                if command.permit.expires_at <= now:
-                    raise CommandRuntimeError("command_permit_inactive")
                 deadlines.append(command.permit.expires_at)
             return min(deadlines)
 
     async def pending_saved_readback(
         self, operation_id: UUID, token: LeaseToken, *, permit: OperationPermit, now: datetime
     ) -> tuple[OperationStatus, str | None] | None:
-        async with self.sessions.begin() as session:
-            binding = await self._binding(session)
-            self._require_owner(binding, token, now)
+        async with self._owned(token, now) as (session, _, _):
             row = await self._operation(session, operation_id)
             if row.error_code == "saved_message_readback_pending":
                 if row.state != "unknown" or _operation_permit(row) != permit:
@@ -964,8 +989,7 @@ class SqlCommandStore:
         self, operation_id: UUID, token: LeaseToken, *, permit: OperationPermit,
         now: datetime, seconds: int,
     ) -> None:
-        async with self.sessions.begin() as session:
-            self._require_owner(await self._binding(session), token, now)
+        async with self._owned(token, now) as (session, _, _):
             row = await self._operation(session, operation_id)
             if (
                 row.state == "unknown" and row.error_code == "saved_message_readback_pending"
@@ -985,9 +1009,7 @@ class SqlCommandStore:
     ) -> OperationStatus:
         if message_date.utcoffset() is None:
             raise CommandRuntimeError("timezone_required")
-        async with self.sessions.begin() as session:
-            binding = await self._binding(session)
-            self._require_owner(binding, token, now)
+        async with self._owned(token, now) as (session, _, _):
             row = await self._operation(session, operation_id)
             if (
                 row.state == "succeeded"
@@ -1035,9 +1057,7 @@ class SqlCommandStore:
             and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", receipt_ref)
         ):
             raise CommandRuntimeError("command_outcome_invalid")
-        async with self.sessions.begin() as session:
-            binding = await self._binding(session)
-            self._require_owner(binding, token, now)
+        async with self._owned(token, now) as (session, _, _):
             row = await self._operation(session, command.operation_id)
             attempt = await session.get(RuntimeAttemptRow, command.attempt_id)
             if (
@@ -1053,6 +1073,25 @@ class SqlCommandStore:
             row.error_code = error_code
             attempt.state = state
             return _status(row)
+
+
+def _after_wait(now: datetime, started: int) -> datetime:
+    # Preserve the caller's clock and persisted timestamps. Round elapsed time up.
+    return now + timedelta(microseconds=(monotonic_ns() - started + 999) // 1000)
+
+
+def _require_active(
+    current: datetime,
+    row: RuntimeOperationRow,
+    grant: CommandDelegation,
+    permit: OperationPermit | None,
+) -> None:
+    if _utc(row.expires_at) <= current:
+        raise CommandRuntimeError("command_expired")
+    if grant.expires_at <= current:
+        raise CommandRuntimeError("delegation_inactive")
+    if permit is not None and permit.expires_at <= current:
+        raise CommandRuntimeError("command_permit_inactive")
 
 
 def _require_clock(now: datetime, ttl: timedelta) -> None:

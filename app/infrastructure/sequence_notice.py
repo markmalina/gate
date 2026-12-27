@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.telegram_ack import clean_success, text_receipt_matches
 from app.core.config import Settings
 from app.models.domain import (
     TELEGRAM_MARK_RU_ACCOUNT_ID,
@@ -236,9 +237,11 @@ async def dispatch_notice(factory: Factory, telegram: TelegramClient, settings: 
             response = await telegram.send_message(chat_id=str(binding[1]), text=message)
             result = response.get("result")
             state = "unknown"
-            if response.get("ok") is True and isinstance(result, dict):
+            if clean_success(response) and isinstance(result, dict):
                 mid = result.get("message_id")
-                if type(mid) is int and mid > 0:
+                if type(mid) is int and mid > 0 and text_receipt_matches(
+                    result, chat_id=str(binding[1]), business_connection_id=None, text=message,
+                ):
                     receipt, state = mid, "sent"
     except TelegramApiError as exc:
         state = "unknown" if started else "unavailable"

@@ -8,12 +8,12 @@ from uuid import uuid4
 
 import pytest
 from app.api.mcp_routes import _send_approved_reply_tool_result
-from app.application.mcp_inbox import get_reply_context
 from app.application.reply_drafts import ReplyDraftError, SaveReplyDraftService
 from app.application.reply_sends import ReplySendError
 from app.application.telegram_processing import AcceptTelegramReceiptCommand
 from app.core.telegram_connectors import TelegramConnectorKey
 from app.infrastructure.dialog_snapshots import dialog_snapshot
+from app.infrastructure.mcp_inbox import get_reply_context
 from app.infrastructure.reply_drafts import SqlReplyDraftWriter
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.reply_sequences import SqlReplySequenceWriter

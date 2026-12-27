@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.application.acceptance_trial import trial_command
 from app.application.dialog_snapshots import telegram_dialog_key
 from app.application.telegram_processing import (
     ALPHA_GROUP_CAPACITY_ERROR_CODES,
@@ -129,6 +130,13 @@ class SqlTelegramReceiptStore(TelegramReceiptStore):
             account_id = None
             if command.bot_key == TelegramConnectorKey.BUSINESS.value:
                 await lock_dialog_ingress(self._session)
+                decision = trial_command(command.payload)
+                if decision is not None:
+                    # Same transaction and lock order as final admission. Do not
+                    # acknowledge an owner stop before the tombstone is durable.
+                    from app.infrastructure.acceptance_run import decide
+
+                    await decide(self._session, receipt_id, decision)
                 if (
                     any(
                         kind in command.payload

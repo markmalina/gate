@@ -648,13 +648,16 @@ async def test_concurrent_media_reservation_charges_once_and_no_second_http() ->
         seed = await _seed_reply(sessions)
         _, command = await prepared(sessions, seed)
         telegram = MediaTelegram(blocked=True)
-        first = asyncio.create_task(deliver(sessions, telegram, command))
-        await asyncio.wait_for(telegram.started.wait(), timeout=5)
-        second = await deliver(sessions, telegram, command)
-        assert second.status == "unknown" and second.idempotent_replay
+        # Always drain or cancel the sender before the disposable schema is removed.
+        async with asyncio.TaskGroup() as group:
+            first = group.create_task(deliver(sessions, telegram, command))
+            await asyncio.wait_for(telegram.started.wait(), timeout=5)
+            second = await deliver(sessions, telegram, command)
+            assert second.status == "unknown" and second.idempotent_replay
+            assert len(telegram.calls) == 1
+            telegram.release.set()
+        assert first.result().sent
         assert len(telegram.calls) == 1
-        telegram.release.set()
-        assert (await first).sent
 
 
 @pytest.mark.anyio
@@ -748,8 +751,8 @@ async def test_shared_execution_budget_charges_plain_control_and_preserves_media
         _, command = await prepared(sessions, seed)
         telegram = MediaTelegram()
         assert (await deliver(sessions, telegram, command)).sent
-        from app.application.mcp_inbox import get_reply_context
         from app.application.reply_drafts import SaveReplyDraftService
+        from app.infrastructure.mcp_inbox import get_reply_context
         from app.infrastructure.reply_drafts import SqlReplyDraftWriter
 
         from test_reply_sends_postgres import _save_draft_command

@@ -816,7 +816,7 @@ async def _find_latest_test_guide_message(
         .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(1)
     )
-    return cast(Message | None, result.scalar_one_or_none())
+    return result.scalar_one_or_none()
 
 
 def _extract_telegram_message_id(payload: JsonObject | None) -> int | None:

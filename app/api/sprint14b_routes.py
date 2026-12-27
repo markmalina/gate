@@ -1,5 +1,3 @@
-# mypy: ignore-errors
-# ruff: noqa
 """Sprint 14b Telegram status with Business connection visibility."""
 
 from dataclasses import dataclass
@@ -75,7 +73,7 @@ async def sprint14b_telegram_webhook(
         and assignment_command is None
         and not isinstance(session, AsyncSession)
     )
-    if should_delegate or fake_session_non_status_admin:
+    if normalized is None or should_delegate or fake_session_non_status_admin:
         return await sprint14.sprint14_telegram_webhook(
             request=request,
             x_telegram_secret=x_telegram_secret,

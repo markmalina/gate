@@ -17,7 +17,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from pydantic import ValidationError
 
-from app.api.personal_product_mcp import MCP_RESOURCE
+from app.personal_telegram.product_contract import MCP_RESOURCE
 from app.personal_telegram.ru_group_attachment import (
     ATTACHMENT_PATH,
     ATTACHMENT_PROTECTION_MESSAGES,
@@ -78,14 +78,61 @@ async def _lookup(
         raise TransferError("group_attachment_lookup_failed") from None
 
 
+def _prefix_path(partial: Path) -> Path:
+    return partial.with_name(f".{partial.name}.verified.json")
+
+
+def _binding(media: GroupAttachment) -> str:
+    fields = [media.version, media.message_id, media.size, media.filename, media.mime_type]
+    return sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+def _save_prefix(partial: Path, media: GroupAttachment, offset: int, digest: str) -> None:
+    _save_state(_prefix_path(partial), {
+        "source": _binding(media), "offset": offset, "sha256": digest,
+    })
+
+
+def _verified_prefix(partial: Path, media: GroupAttachment) -> tuple[int, str]:
+    # Losing a checkpoint cannot turn an arbitrary local file into a proven source.
+    checkpoint = _prefix_path(partial)
+    try:
+        if partial.is_symlink() or checkpoint.is_symlink() or checkpoint.stat().st_size > 512:
+            raise ValueError
+        data = json.loads(checkpoint.read_text())
+        offset, digest = data["offset"], data["sha256"]
+        if (
+            data["source"] != _binding(media) or type(offset) is not int
+            or not 0 <= offset <= partial.stat().st_size <= media.size
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        ):
+            raise ValueError
+        return offset, digest
+    except (OSError, ValueError, KeyError, TypeError):
+        raise TransferError("group_attachment_checkpoint_reread_required") from None
+
+
 async def download_attachment(
     client: httpx.AsyncClient, bearer: str, media: GroupAttachment, partial: Path,
 ) -> None:
-    start = partial.stat().st_size if partial.exists() else 0
-    if start == media.size:
-        return
-    if start > media.size:
-        raise TransferError("group_attachment_partial_size_invalid")
+    start = 0
+    digest = sha256()
+    if partial.is_symlink():
+        raise TransferError("group_attachment_checkpoint_reread_required")
+    if partial.exists() and partial.stat().st_size:
+        start, saved_digest = _verified_prefix(partial, media)
+        remaining = start
+        with partial.open("rb") as source:
+            while remaining:
+                chunk = source.read(min(_BLOCK, remaining))
+                if not chunk:
+                    raise TransferError("group_attachment_checkpoint_truncated")
+                digest.update(chunk)
+                remaining -= len(chunk)
+        if digest.hexdigest() != saved_digest:
+            raise TransferError("group_attachment_checkpoint_mismatch")
+        if start == media.size:
+            return
     etag = '"' + media.version + '"'
     try:
         async with client.stream(
@@ -124,16 +171,47 @@ async def download_attachment(
                 or response.headers.get("Content-Encoding", "identity") != "identity"
             ):
                 raise TransferError("group_attachment_range_invalid")
-            with partial.open("ab") as output:
-                offset = start
-                async for data in response.aiter_bytes(chunk_size=256 * 1024):
-                    if offset + len(data) > media.size:
-                        raise TransferError("group_attachment_range_invalid")
-                    offset += output.write(data)
+            with partial.open("r+b" if partial.exists() else "xb") as output:
+                # A crash can leave an uncommitted tail beyond the last synced
+                # checkpoint. Replace that tail only after validating the new 206.
+                output.seek(start)
+                output.truncate()
+                offset = synced = start
+
+                def sync() -> None:
+                    output.flush()
+                    os.fsync(output.fileno())
+                    _save_prefix(partial, media, offset, digest.hexdigest())
+
+                if not start:
+                    sync()
+                try:
+                    async for data in response.aiter_bytes():
+                        if offset + len(data) > media.size:
+                            raise TransferError("group_attachment_range_invalid")
+                        # Slice the transport buffer without assembling a second copy.
+                        # A single large read may span multiple durable checkpoints.
+                        view = memoryview(data)
+                        while view:
+                            length = min(len(view), 256 * 1024, _BLOCK - (offset - synced))
+                            part = view[:length]
+                            if output.write(part) != length:
+                                raise TransferError("group_attachment_write_failed")
+                            digest.update(part)
+                            offset += length
+                            view = view[length:]
+                            if offset < media.size and offset - synced == _BLOCK:
+                                sync()
+                                synced = offset
+                finally:
+                    if synced < offset < media.size:
+                        sync()
                 if offset != media.size:
                     raise TransferError(
                         f"group_attachment_interrupted ({offset}/{media.size} bytes)"
                     )
+                # Only a clean end of the range makes its final byte authoritative.
+                sync()
     except httpx.HTTPError:
         saved = partial.stat().st_size if partial.exists() else start
         raise TransferError(f"group_attachment_interrupted ({saved}/{media.size} bytes)") from None
@@ -163,7 +241,8 @@ async def _download_with_refresh(
         media = refreshed
 
 
-def _file_hashes(source: Path, expected_size: int) -> tuple[str, str]:
+def _file_hashes(source: Path, expected_size: int) -> tuple[str, str, list[bytes]]:
+    blocks: list[bytes] = []
     original_digest = sha256()
     dropbox_digest = sha256()
     size = 0
@@ -171,10 +250,11 @@ def _file_hashes(source: Path, expected_size: int) -> tuple[str, str]:
         while chunk := stream.read(_BLOCK):
             size += len(chunk)
             original_digest.update(chunk)
-            dropbox_digest.update(sha256(chunk).digest())
+            blocks.append(sha256(chunk).digest())
+            dropbox_digest.update(blocks[-1])
     if size != expected_size:
         raise TransferError("group_attachment_local_size_mismatch")
-    return original_digest.hexdigest(), dropbox_digest.hexdigest()
+    return original_digest.hexdigest(), dropbox_digest.hexdigest(), blocks
 
 
 class _SessionExpired(TransferError):
@@ -183,14 +263,21 @@ class _SessionExpired(TransferError):
 
 def _save_state(checkpoint: Path, cursor: dict[str, Any]) -> None:
     # Only the local transfer client holds the opaque cursor. Never log it.
-    temp = tempfile.NamedTemporaryFile(dir=checkpoint.parent, mode="w", delete=False)
-    staging = Path(temp.name)
+    encoded = json.dumps(cursor, separators=(",", ":")).encode()
+    fd, name = tempfile.mkstemp(dir=checkpoint.parent)
+    staging = Path(name)
     try:
-        with temp:
-            json.dump(cursor, temp)
+        with os.fdopen(fd, "wb") as temp:
+            if temp.write(encoded) != len(encoded):
+                raise TransferError("group_attachment_write_failed")
             temp.flush()
             os.fsync(temp.fileno())
         os.replace(staging, checkpoint)
+        parent_fd = os.open(checkpoint.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
     finally:
         staging.unlink(missing_ok=True)
 
@@ -278,15 +365,25 @@ class DropboxTransfer:
             raise TransferError("dropbox_session_offset_invalid")
         return session, confirmed
 
-    async def _send(self, path: str, source: Path, size: int, checkpoint: Path) -> None:
+    async def _send(
+        self, path: str, source: Path, size: int, checkpoint: Path,
+        *, verified: list[bytes] | None = None,
+    ) -> None:
         commit = {
             "path": path, "mode": "add", "autorename": False, "strict_conflict": True, "mute": True,
         }
         with source.open("rb") as stream:
-            if size <= _BLOCK:
-                chunk = stream.read(_BLOCK)
-                if len(chunk) != size:
+            def read_block(offset: int) -> bytes:
+                length = min(_BLOCK, size - offset)
+                chunk = stream.read(length)
+                if len(chunk) != length:
                     raise TransferError("group_attachment_local_size_mismatch")
+                if verified is not None and sha256(chunk).digest() != verified[offset // _BLOCK]:
+                    raise TransferError("group_attachment_checkpoint_mismatch")
+                return chunk
+
+            if size <= _BLOCK:
+                chunk = read_block(0)
                 await self._upload("upload", commit, chunk)
                 return
             resume = None
@@ -297,9 +394,7 @@ class DropboxTransfer:
                     # Only an explicit not_found allows a new session.
                     checkpoint.unlink()
             if resume is None:
-                chunk = stream.read(_BLOCK)
-                if len(chunk) != _BLOCK:
-                    raise TransferError("group_attachment_local_size_mismatch")
+                chunk = read_block(0)
                 started = await self._upload("upload_session/start", {}, chunk)
                 session = started.get("session_id")
                 if not isinstance(session, str) or not session:
@@ -311,9 +406,7 @@ class DropboxTransfer:
             while offset < size:
                 cursor = {"session_id": session, "offset": offset}
                 _save_state(checkpoint, cursor)
-                chunk = stream.read(min(_BLOCK, size - offset))
-                if len(chunk) != min(_BLOCK, size - offset):
-                    raise TransferError("group_attachment_local_size_mismatch")
+                chunk = read_block(offset)
                 offset += len(chunk)
                 if offset == size:
                     await self._upload("upload_session/finish", {
@@ -327,7 +420,10 @@ class DropboxTransfer:
         expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         path = dropbox_destination(folder, media.filename)
-        original_digest, dropbox_digest = _file_hashes(source, media.size)
+        offset, pinned = _verified_prefix(source, media)
+        original_digest, dropbox_digest, blocks = _file_hashes(source, media.size)
+        if offset != media.size or pinned != original_digest:
+            raise TransferError("group_attachment_checkpoint_mismatch")
         if expected_sha256 is not None and original_digest != expected_sha256:
             raise TransferError("group_attachment_sha256_mismatch")
         binding = sha256(json.dumps([media.version, path, original_digest]).encode()).hexdigest()
@@ -336,7 +432,7 @@ class DropboxTransfer:
         outcome = "already_present"
         if prior is None:
             try:
-                await self._send(path, source, media.size, checkpoint)
+                await self._send(path, source, media.size, checkpoint, verified=blocks)
                 outcome = "uploaded"
             except TransferError as exc:
                 if str(exc) != "dropbox_upload_unconfirmed":
@@ -434,7 +530,13 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 existing = await dropbox.reuse(hashes, media, args.dropbox_folder, expected_sha256)
                 if existing is not None:
                     return existing
+                if _prefix_path(partial).exists():
+                    raise TransferError("group_attachment_checkpoint_reread_required")
             await _download_with_refresh(client, gate_token, query, media, partial)
+            # A long download or restart may span a change in permissions.
+            current = await _lookup(client, gate_token, query)
+            if current.model_copy(update={"attachment_ref": media.attachment_ref}) != media:
+                raise TransferError("group_attachment_changed")
             try:
                 receipt = await dropbox.copy(
                     partial, media, args.dropbox_folder, expected_sha256=expected_sha256,
@@ -442,12 +544,14 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             except TransferError as exc:
                 if str(exc) == "group_attachment_sha256_mismatch":
                     partial.unlink()
+                    _prefix_path(partial).unlink(missing_ok=True)
                 raise
             _save_state(hashes, {
                 "sha256": receipt["sha256"],
                 "dropbox_content_hash": receipt["dropbox_content_hash"],
             })
             partial.unlink()
+            _prefix_path(partial).unlink(missing_ok=True)
             return receipt
 
 

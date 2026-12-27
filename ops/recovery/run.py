@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pyrage
 from database import restore, snapshot
-from storage import Dropbox, Upload, freshness, require, rotation_plan
+from storage import Dropbox, Upload, freshness, require, require_main_schema, rotation_plan
 
 LIMIT = 5_000_000_000
 SMALL = 16 * 1024**2
@@ -34,6 +34,10 @@ def read_small(store, name, pin, identity):
     require(0 < pin["size"] <= SMALL, "manifest limit")
     store.read(name, pin, buf)
     return json.loads(pyrage.decrypt(buf.getvalue(), [identity]))
+
+
+class OriginalCoverageIncomplete(ValueError):
+    """The database was restored and stopped, but an original could not be verified."""
 
 
 def recover(store, pin, identity, target, scratch, access=None):
@@ -59,12 +63,17 @@ def recover(store, pin, identity, target, scratch, access=None):
         dump.seek(0)
         refs = restore(dump, meta, target, access)
     # No Dropbox access from the restored database. It is already stopped.
-    for account, workspace, file_id, revision, size, digest, binding in sorted(set(refs)):
-        require(
-            store.workspace and workspace == store.workspace and account == store.account,
-            "original scope",
-        )
-        store.verify_original(file_id, revision, size, digest, binding)
+    try:
+        for account, workspace, file_id, revision, size, digest, binding in sorted(set(refs)):
+            require(
+                store.workspace and workspace == store.workspace and account == store.account,
+                "original scope",
+            )
+            store.verify_original(file_id, revision, size, digest, binding)
+    except Exception:
+        # Keep the private pending pin. Do not publish a receipt or expose the
+        # storage error, path, account or response body in the failure signal.
+        raise OriginalCoverageIncomplete("external_originals_incomplete") from None
     proof = meta["proof"]
     return dict(
         **pin,
@@ -104,6 +113,10 @@ def backup(store, scope, dsn, owner, scratch):
     pin = dict(key=key, scope=scope, manifest=manifest)
     # Pin is a private recovery input. Preserve outside Dropbox even if the drill fails.
     print(json.dumps({"pending": pin}), flush=True)
+    # Keep a recoverable encrypted pair even on an unrecognized new schema.
+    # Only new main receipts are gated. Historical recover never writes verified.
+    if scope == "main":
+        require_main_schema(meta["proof"])
     with tempfile.TemporaryDirectory(dir=scratch) as root:
         report = recover(store, pin, verifier, Path(root) / "isolated", scratch)
     report["total_seconds"] = round(time.monotonic() - start, 3)

@@ -17,6 +17,7 @@ from app.application.dialog_snapshots import (
     SNAPSHOT_KEY,
 )
 from app.application.reply_sends import ReplySendError
+from app.application.reply_sequences import next_sequence_time
 from app.application.telegram_formatting import FORMAT_KEY
 from app.core.mcp_security import AccessScope, Principal
 from app.infrastructure.sequence_notice import add_notice_status, record_stop
@@ -285,21 +286,40 @@ async def continuation_deadline(
     return last + timedelta(seconds=60)
 
 
-async def require_continuation_due(session: AsyncSession, draft: ReplyDraft) -> None:
+async def require_continuation_due(
+    session: AsyncSession, draft: ReplyDraft, *, previous_finished_at: datetime | None = None,
+) -> None:
     meta = draft.prompt_context[KEY]
     parent = meta.get("continues_sequence_id")
+    deadline = None
     if parent:
         deadline = await continuation_deadline(
             session, draft, parent=parent, child=meta["id"], root=meta.get("root_sequence_id"),
             binding=meta,
         )
-        if deadline and datetime.now(UTC) < deadline:
-            raise ReplySendError(code="sequence_not_due", message="Wait after confirmed send")
+    now = datetime.now(UTC)
+    if "scheduled_at" not in meta and meta.get("dispatch_mode") == "work":
+        # Older manual journals stored no appointment. Their receipt and
+        # continuation bounds still apply, and discovery never dispatches them.
+        scheduled = now
+    else:
+        try:
+            scheduled = datetime.fromisoformat(meta["scheduled_at"])
+            if scheduled.tzinfo is None:
+                raise ValueError
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ReplySendError(
+                code="context_changed", message="Missing or invalid sequence appointment",
+            ) from exc
+    if now < next_sequence_time(
+        scheduled, previous_finished_at=previous_finished_at, continuation_at=deadline,
+    ):
+        raise ReplySendError(code="sequence_not_due", message="Wait for the sequence deadline")
 
 
 async def sequence_progress(
     session: AsyncSession, *, draft: ReplyDraft, current_attempt_id: UUID | None = None,
-) -> tuple[set[UUID], set[str]]:
+) -> tuple[set[UUID], set[str], datetime | None]:
     """Ignore only journal-proven own messages when checking the approved ID.
 
     Unconfirmed early echoes stop the series permanently. Later success can
@@ -319,6 +339,11 @@ async def sequence_progress(
             ReplyDraft.account_id == draft.account_id,
             ReplyDraft.project_id == draft.project_id,
             ReplyDraft.conversation_id == draft.conversation_id,
+            ReplyDraft.reply_task_id == draft.reply_task_id,
+            ReplyDraft.prompt_context[KEY]["workspace_id"].as_string()
+            == metadata.get("workspace_id"),
+            ReplyDraft.prompt_context[KEY]["principal_subject"].as_string()
+            == metadata.get("principal_subject"),
             ReplyDraft.prompt_context[KEY]["id"].as_string() == sequence_id,
         )
     )).all()
@@ -354,6 +379,7 @@ async def sequence_progress(
         Message.chat_id == metadata.get("expected_recipient_chat_id"),
         Message.direction == "outbound", Message.telegram_message_id.in_(provider_ids),
     ))).all() if provider_ids else []
+    previous_finished_at: datetime | None = None
     ignored_messages: set[UUID] = set()
     ignored_receipts: set[str] = set()
     for index in range(size):
@@ -383,8 +409,9 @@ async def sequence_progress(
             if (attempt is None or attempt.status != "sent" or attempt.finished_at is None
                     or not attempt.provider_message_id):
                 raise ReplySendError(code="context_changed", message="Unconfirmed predecessor")
-            if datetime.now(UTC) < attempt.finished_at + timedelta(seconds=60):
-                raise ReplySendError(code="sequence_not_due", message="Wait after confirmed send")
+            previous_finished_at = max(
+                previous_finished_at or attempt.finished_at, attempt.finished_at,
+            )
         elif attempt is not None and attempt.id != current_attempt_id:
             raise ReplySendError(code="context_changed", message="Unexpected sequence attempt")
         if attempt is None:
@@ -412,12 +439,14 @@ async def sequence_progress(
             )
             if proven and message.text == item.draft_text:
                 ignored_messages.add(message.id)
-    return ignored_messages, ignored_receipts
+    return ignored_messages, ignored_receipts, previous_finished_at
 
 
 async def scoped_sequence_status(
-    session: AsyncSession, *, scope: AccessScope, task_id: UUID,
+    session: AsyncSession, *, scope: AccessScope, task_id: UUID, principal_subject: str | None,
 ) -> list[dict[str, Any]]:
+    if not principal_subject or not scope.is_explicit:
+        return []
     rows = (await session.execute(
         select(ReplyDraft, SendAttempt)
         .outerjoin(SendAttempt, SendAttempt.reply_draft_id == ReplyDraft.id)
@@ -426,6 +455,7 @@ async def scoped_sequence_status(
             ReplyDraft.account_id.in_(scope.account_ids),
             ReplyDraft.project_id.in_(scope.project_ids),
             ReplyDraft.prompt_context[KEY]["workspace_id"].as_string() == scope.workspace_id,
+            ReplyDraft.prompt_context[KEY]["principal_subject"].as_string() == principal_subject,
         ).order_by(ReplyDraft.created_at, ReplyDraft.id)
     )).all()
     groups: dict[str, dict[str, Any]] = {}
@@ -503,6 +533,12 @@ async def scoped_sequence_status(
             current = groups[child]
         else:
             group["current_sequence_id"] = current["sequence_id"]
+    # Validate the chain first. A missing child leaves the current version
+    # unknown, and neither direction may reveal an out-of-scope identifier.
+    for group in groups.values():
+        for link in ("continued_by", "continues_sequence_id"):
+            if group[link] not in groups:
+                group[link] = None
     await add_notice_status(
         session, groups, scope.account_ids, scope.project_ids, scope.workspace_id,
     )

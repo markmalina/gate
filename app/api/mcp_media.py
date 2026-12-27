@@ -249,7 +249,7 @@ async def media_tool_result(
         return _result(request_id, content, blocks)
     except ReplyDraftError as exc:
         if exc.code in {"context_changed", "context_snapshot_required", "context_unavailable"}:
-            from app.api.mcp_routes import _dialog_context_error_result
+            from app.api.mcp_dialog_errors import _dialog_context_error_result
 
             return await _dialog_context_error_result(
                 request_id=request_id,

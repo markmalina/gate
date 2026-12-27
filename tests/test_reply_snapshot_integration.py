@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-from app.api import mcp_routes
+from app.api import mcp_dialog_errors, mcp_routes
 from app.api.deps import get_db_session
 from app.api.routes import get_telegram_client
 from app.core.config import get_settings
@@ -473,7 +473,7 @@ async def test_actual_prepare_refusal_keeps_original_error_without_private_conte
     async with _postgres_sessions() as sessions:
         seed = await _seed_reply(sessions)
         reader = AsyncMock(side_effect=RuntimeError("synthetic private context detail"))
-        monkeypatch.setattr(mcp_routes, "get_reply_context", reader)
+        monkeypatch.setattr(mcp_dialog_errors, "get_reply_context", reader)
         async with connected(
             monkeypatch, sessions, seed, read=failure != "no_read_scope",
         ) as (call, telegram, _):

@@ -76,7 +76,16 @@ class ProjectBudget:
         async with self.sessions() as session, session.begin():
             row = await session.scalar(
                 select(Hold)
-                .where(Hold.id == key, Hold.scope_kind == _SCOPE, Hold.state == "reserved")
+                .where(
+                    Hold.id == key,
+                    Hold.workspace_id == select(Workspace.id).where(
+                        Workspace.key == self.workspace
+                    ).scalar_subquery(),
+                    Hold.scope_kind == _SCOPE,
+                    Hold.product == "gate",
+                    Hold.operation == "transcription",
+                    Hold.state == "reserved",
+                )
                 .with_for_update()
             )
             if row is None:

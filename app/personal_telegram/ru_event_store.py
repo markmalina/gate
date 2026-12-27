@@ -96,6 +96,7 @@ class Subscription:
     detail: str
     position: int
     started_at: datetime
+    start_position: int
 
 
 def subscription_id(namespace: str, url: str, filters: dict[str, Any]) -> str:
@@ -122,6 +123,10 @@ class EventStore:
 
     def _item(self, row: SubscriptionRow) -> Subscription:
         data = self._open(row.target)
+        # Legacy subscriptions have no evidence authorizing a wider read.
+        floor = data.get("start_position", row.position)
+        if type(floor) is not int or not 0 <= floor <= row.position:
+            raise CommandRuntimeError("ru_event_scope_denied")
         return Subscription(
             row.id,
             data["target"],
@@ -129,6 +134,7 @@ class EventStore:
             data["detail"],
             row.position,
             _utc(row.started_at),
+            floor,
         )
 
     async def check_schema(self) -> None:
@@ -186,7 +192,9 @@ class EventStore:
                 )
                 session.add(row)
             row.credentials = self._seal(values)
-            row.target = self._seal({"target": target, "kinds": kinds, "detail": detail})
+            row.target = self._seal({
+                "target": target, "kinds": kinds, "detail": detail, "start_position": position,
+            })
             row.started_at, row.expires_at, row.position = verified_at, expires_at, position
             row.state, row.gap_detected_at = "active", None
 
@@ -271,9 +279,12 @@ class EventStore:
                 or (position is None and received_at < sub.started_at)
             ):
                 return
+            # A history high-water mark is not proof of delivery. Use the
+            # immutable subscription boundary and the durable delivery key.
+            floor = self._item(row).start_position
             for message in messages:
                 if (
-                    message.message_id <= sub.position
+                    message.message_id <= floor
                     or message.sent_at < sub.started_at.replace(microsecond=0)
                     or message.direction != "incoming"
                     or message.author == "ru"
@@ -314,8 +325,13 @@ class EventStore:
                         body=self.cipher.encrypt(event_json(payload)),
                     )
                 )
-            if position is not None:
-                row.position = max(row.position, position)
+            if position is not None and position > row.position:
+                # Preserve a legacy floor before the first forward step.
+                if floor == row.position:
+                    data = self._open(row.target)
+                    if "start_position" not in data:
+                        row.target = self._seal({**data, "start_position": floor})
+                row.position = position
             if gap and row.gap_detected_at is None:
                 row.gap_detected_at = now
                 LOG.warning("RU event recovery page limit or access gap")

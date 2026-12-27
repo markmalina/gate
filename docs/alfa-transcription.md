@@ -26,7 +26,7 @@ A direct binary integration may instead POST the media body to `/alpha/transcrip
 - Source bytes and transcript text stay in private Dropbox storage, never PostgreSQL, GitHub, issues, or logs.
 - PostgreSQL stores only paths, SHA-256 digests, bounded metadata, states, provider request references, usage and cost.
 - The part row is committed as `running` with `attempts=1` before the OpenAI request.
-- A process interruption with a `running` part becomes `unknown` on startup. It is never retried automatically.
+- Startup and subsequent polls respect each active two-hour job lease. Once the job is due, a remaining `running` part and its job become `unknown` together under lock. A late result cannot overwrite that decision or authorize a retry.
 - Known failures may be retried only through an explicit tool call, which creates a new immutable `attempt_version`.
 - Duplicate source SHA-256 values reuse the canonical job.
 - Artifact-storage failures after successful ASR retry only assembly, not transcription.

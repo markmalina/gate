@@ -220,7 +220,7 @@ def test_production_rich_activation_is_source_controlled_and_staging_is_off() ->
 
     config = tomllib.loads((Path(__file__).parents[1] / "railway.toml").read_text())
     assert (
-        "export GATE_RICH_SEND_ENABLED=${GATE_RICH_SEND_ENABLED:-true}"
+        "export GATE_RICH_SEND_ENABLED=${GATE_RICH_SEND_ENABLED-true}"
         in config["deploy"]["startCommand"]
     )
     assert (

@@ -251,6 +251,22 @@ async def test_daily_feed_does_not_read_audio_bytes(monkeypatch: pytest.MonkeyPa
                 assert b64decode(file["data_base64"], validate=True) == originals[model]
                 assert any(f"{model.__tablename__}.data" in sql for sql in statements)
 
+                original = originals[model]
+                changed = bytes([original[0] ^ 1]) + original[1:]
+                async with sessions.begin() as session:
+                    await session.execute(
+                        update(model)
+                        .where(model.id == (voice_id if model is TelegramVoiceArchive else call_id))
+                        .values(data=changed)
+                    )
+                refused = (
+                    (await client.post("/mcp", json=request(selector))).raise_for_status().json()
+                )
+                assert refused["result"]["isError"] is True
+                assert refused["result"]["structuredContent"] == {"error": "original_unavailable"}
+                assert len(refused["result"]["content"]) == 1
+                assert refused["result"]["content"][0]["type"] == "text"
+
             for statements_for_feed in (small_feed_sql, large_feed_sql):
                 assert len(statements_for_feed) == 3
                 assert "FROM telegram_voice_archives " in statements_for_feed[1]

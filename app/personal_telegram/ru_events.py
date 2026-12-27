@@ -43,6 +43,9 @@ LOG = logging.getLogger(__name__)
 RECOVERY_PAGE = 100
 RECOVERY_PAGES = 3
 RECOVERY_INTERVAL = 60
+# Include one late answer behind 240 outgoing IDs. Keep 59 or more
+# forward positions within the existing three-page recovery budget.
+RECOVERY_OVERLAP_IDS = 241
 SUBSCRIPTION_TTL_MS = 60 * 60 * 1000
 
 
@@ -308,7 +311,7 @@ class RuEvents:
             raise ValueError("invalid_peer_reference")
         return HistoryTarget.load([value.get("peer"), value.get("entry"), value.get("access_hash")])
 
-    async def _recover(self) -> None:
+    async def _recover(self, *, overlap: bool = True) -> None:
         from telethon.errors import RPCError  # type: ignore[import-untyped]
 
         subs = await self.store.active()
@@ -337,6 +340,8 @@ class RuEvents:
                         return
                     raise
                 position = sub.position
+                if overlap:
+                    position = max(sub.start_position, position - RECOVERY_OVERLAP_IDS)
                 for page in range(RECOVERY_PAGES):
                     rows = await client.event_history(dialog, after=position, limit=RECOVERY_PAGE)
                     position = max((row.id for row in rows), default=position)
@@ -443,8 +448,11 @@ class RuEvents:
             while True:
                 try:
                     if self.changed.is_set() or loop.time() >= recover_at:
+                        # Overlap on startup, reconfiguration, queue overflow
+                        # and recovery. Periodic healthy polls remain forward-only.
+                        overlap = self.changed.is_set()
                         self.changed.clear()
-                        await self._recover()
+                        await self._recover(overlap=overlap)
                         recover_at = loop.time() + RECOVERY_INTERVAL
                     try:
                         message, received_at = await asyncio.wait_for(

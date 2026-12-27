@@ -356,3 +356,213 @@ async def test_by_restart_probe_runs_once_and_never_uses_ru_envelope(
     else:
         assert not events
         assert "s2_by_saved_session_probe_unavailable" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_by_probe_excludes_sender_and_other_runs_through_disconnect(
+    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import Settings
+    from app.personal_telegram.by_sender_worker import BySender
+    from app.personal_telegram.command_scope import CommandRuntimeError
+
+    config = by_web.read_config(environment)
+    assert config is not None
+    web.save_envelope(config, owner_id=123, session="fixture-by-session")
+    original = config.envelope_path.read_bytes()
+    devices = []
+    disconnecting, release = asyncio.Event(), asyncio.Event()
+
+    class Telegram:
+        def __init__(self, session, *args, **kwargs):
+            devices.append(kwargs["device_model"])
+
+        async def connect(self):
+            pass
+
+        async def get_me(self):
+            return User(id=123, is_self=True, phone="375000000000")
+
+        async def disconnect(self):
+            if len(devices) == 1:
+                disconnecting.set()
+                await release.wait()
+
+        def is_connected(self):
+            return False
+
+    for module in (web, pytest.importorskip("telethon")):
+        monkeypatch.setattr(module, "TelegramClient", Telegram)
+    monkeypatch.setattr(web, "StringSession", lambda value: value)
+    monkeypatch.setattr("telethon.sessions.StringSession", lambda value: value)
+    sender = BySender(config, Settings(), "T" * 43, "fixture-owner", "fixture-client")
+    probe = asyncio.create_task(web.verify_saved_session(config, "first"))
+    try:
+        await asyncio.wait_for(disconnecting.wait(), timeout=2)
+        await web.verify_saved_session(config, "second")
+        assert devices == ["Gate BY S2"]
+        with pytest.raises(CommandRuntimeError, match="by_sender_busy"):
+            async with sender.connected():
+                pytest.fail("sender connected during probe")
+    finally:
+        release.set()
+        await probe
+    async with sender.connected():
+        await web.verify_saved_session(config, "second")
+        assert devices == ["Gate BY S2", "Gate BY M"]
+    assert not (config.vault / ".verify-second").exists()
+    await web.verify_saved_session(config, "second")
+    await web.verify_saved_session(config, "second")
+    assert devices == ["Gate BY S2", "Gate BY M", "Gate BY S2"]
+    assert config.envelope_path.read_bytes() == original
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["missing", "damaged", "revoked"])
+async def test_by_storage_and_revocation_fail_closed(
+    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, case: str,
+) -> None:
+    config = by_web.read_config(environment)
+    assert config is not None
+    if case == "damaged":
+        config.envelope_path.write_bytes(b"fixture-invalid-envelope")
+    if case == "revoked":
+        web.save_envelope(config, owner_id=123, session="fixture-by-session")
+    events = []
+
+    class Telegram:
+        def __init__(self, *args, **kwargs):
+            events.append("init")
+
+        async def connect(self):
+            events.append("connect")
+
+        async def get_me(self):
+            events.append("revoked")
+            return None
+
+        async def disconnect(self):
+            events.append("disconnect")
+
+        def is_connected(self):
+            return False
+
+    monkeypatch.setattr(web, "StringSession", lambda value: value)
+    monkeypatch.setattr(web, "TelegramClient", Telegram)
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        await web.verify_saved_session(config, "test")
+        await web.verify_saved_session(config, "test")
+    expected = ["init", "connect", "revoked", "disconnect"] if case == "revoked" else []
+    assert events == expected
+    for secret in ("375000000000", "fixture-by-session", "fixture-invalid-envelope"):
+        assert secret not in caplog.text
+    assert "verified_and_disconnected" not in caplog.text
+    marker = "probe_failed" if case == "revoked" else "probe_unavailable"
+    assert marker in caplog.text
+
+
+@pytest.mark.parametrize("failure", [1, 2])
+def test_by_interrupted_save_allows_safe_restart(
+    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch, failure: int,
+) -> None:
+    config = by_web.read_config(environment)
+    assert config is not None
+    sync = web.os.fsync
+    calls = 0
+
+    def interrupt(fd: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == failure:
+            raise OSError("fixture-fsync")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(web.os, "fsync", interrupt)
+        with pytest.raises(OSError, match="fixture-fsync"):
+            web.save_envelope(config, owner_id=123, session="fixture-by-session")
+    assert not config.envelope_path.exists()
+    assert not list(config.vault.glob(".enrollment-*"))
+    web.save_envelope(config, owner_id=123, session="fixture-by-session")
+    original = config.envelope_path.read_bytes()
+    with pytest.raises(FileExistsError):
+        web.save_envelope(config, owner_id=124, session="fixture-other")
+    assert config.envelope_path.read_bytes() == original
+    assert open_cloud_session(config.cipher, original).owner_user_id == 123
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("role", ["sender", "probe"])
+@pytest.mark.parametrize("failure", ["cancel", "exception", "connected"])
+async def test_by_uncertain_disconnect_excludes_all_roles_until_exit(
+    environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    role: str, failure: str,
+) -> None:
+    from app.core.config import Settings
+    from app.personal_telegram import s2_session_vault as vault
+    from app.personal_telegram.by_sender_worker import BySender
+    from app.personal_telegram.command_scope import CommandRuntimeError
+
+    config = by_web.read_config(environment)
+    assert config is not None
+    web.save_envelope(config, owner_id=123, session="fixture-by-session")
+    disconnecting = asyncio.Event()
+    quarantine: set[int] = set()
+    monkeypatch.setattr(vault, "_UNCONFIRMED_BY_LOCKS", quarantine, raising=False)
+    devices = []
+
+    class Telegram:
+        def __init__(self, session, *args, **kwargs):
+            devices.append(kwargs["device_model"])
+
+        async def connect(self):
+            pass
+
+        async def get_me(self):
+            return User(id=123, is_self=True, phone="375000000000")
+
+        async def disconnect(self):
+            if len(devices) != 1:
+                return
+            disconnecting.set()
+            if failure == "cancel":
+                await asyncio.Event().wait()
+            if failure == "exception":
+                raise OSError("fixture")
+
+        def is_connected(self):
+            return failure == "connected" and len(devices) == 1
+
+    for module in (web, pytest.importorskip("telethon")):
+        monkeypatch.setattr(module, "TelegramClient", Telegram)
+    monkeypatch.setattr(web, "StringSession", lambda value: value)
+    monkeypatch.setattr("telethon.sessions.StringSession", lambda value: value)
+
+    async def run_sender():
+        sender = BySender(config, Settings(), "T" * 43, "fixture-owner", "fixture-client")
+        async with sender.connected():
+            pass
+
+    try:
+        job = asyncio.create_task(
+            run_sender() if role == "sender" else web.verify_saved_session(config, "first")
+        )
+        if failure == "cancel":
+            await asyncio.wait_for(disconnecting.wait(), timeout=2)
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        else:
+            await job
+        await web.verify_saved_session(config, "second")
+        assert not (config.vault / ".verify-second").exists()
+        with pytest.raises(CommandRuntimeError, match="by_sender_busy"):
+            await run_sender()
+        assert len(devices) == 1 and len(quarantine) == 1
+    finally:
+        # Simulate the OS closing the previous process's descriptors on exit.
+        for descriptor in quarantine:
+            web.os.close(descriptor)
+    await web.verify_saved_session(config, "second")
+    assert len(devices) == 2 and devices[-1] == "Gate BY S2"

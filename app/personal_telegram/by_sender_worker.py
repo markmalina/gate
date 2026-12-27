@@ -6,7 +6,6 @@ import asyncio
 import base64
 import hmac
 import json
-import os
 import re
 import secrets
 import sqlite3
@@ -21,9 +20,9 @@ from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import ValidationError
 
-from app.api.mcp_results import read_mcp_payload
 from app.application.personal_telegram_transport import PersonalTelegramTransportError
 from app.core.config import Settings
+from app.core.http_payload import read_mcp_payload
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram import mtproto_large
@@ -48,7 +47,7 @@ from app.personal_telegram.rx_bridge import safe_code
 from app.personal_telegram.rx_contract import valid_work_file_host
 from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.s2_enrollment_web import Config, verify_owner
-from app.personal_telegram.s2_session_vault import read_session_envelope
+from app.personal_telegram.s2_session_vault import by_session_lock, read_session_envelope
 from app.personal_telegram.sender_contract import (
     BY_SENDER_HEADER,
     BY_SENDER_PATH,
@@ -142,22 +141,15 @@ class BySender:
 
     @asynccontextmanager
     async def connected(self, *, timeout: int = 18) -> AsyncIterator[Any]:
-        from fcntl import LOCK_EX, LOCK_NB, flock
-
         from telethon import TelegramClient  # type: ignore[import-untyped]
         from telethon.sessions import StringSession  # type: ignore[import-untyped]
 
         if self.connection_blocked:
             raise CommandRuntimeError("by_sender_disconnect_unconfirmed")
         config = self.config
-        lock = os.open(
-            config.vault / ".by-sender.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600,
-        )
-        try:
-            try:
-                flock(lock, LOCK_EX | LOCK_NB)
-            except BlockingIOError:
-                raise CommandRuntimeError("by_sender_busy") from None
+        with by_session_lock(config.vault) as lease:
+            if lease is None:
+                raise CommandRuntimeError("by_sender_busy")
             saved = read_session_envelope(
                 config.envelope_path, config.cipher, api_id=config.application.api_id,
                 session_ref=config.session_ref,
@@ -171,6 +163,7 @@ class BySender:
                 connection_retries=0, flood_sleep_threshold=0, timeout=5,
                 device_model="Gate BY M",
             )
+            lease.disconnect_pending = True
             try:
                 async with asyncio.timeout(timeout):
                     await client.connect()
@@ -182,11 +175,11 @@ class BySender:
             finally:
                 try:
                     await asyncio.wait_for(client.disconnect(), timeout=6)
-                    self.connection_blocked = bool(client.is_connected())
+                    lease.disconnect_pending = client.is_connected() is not False
                 except Exception:
-                    self.connection_blocked = True
-        finally:
-            os.close(lock)
+                    pass
+                finally:
+                    self.connection_blocked = lease.disconnect_pending
 
     async def read(
         self, namespace: str, query: ByDialogsQuery | ByMessagesQuery,
