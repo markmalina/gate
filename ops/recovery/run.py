@@ -36,6 +36,10 @@ def read_small(store, name, pin, identity):
     return json.loads(pyrage.decrypt(buf.getvalue(), [identity]))
 
 
+class OriginalCoverageIncomplete(ValueError):
+    """The database was restored and stopped, but an original could not be verified."""
+
+
 def recover(store, pin, identity, target, scratch, access=None):
     started = time.monotonic()
     key = pin["key"]
@@ -59,12 +63,17 @@ def recover(store, pin, identity, target, scratch, access=None):
         dump.seek(0)
         refs = restore(dump, meta, target, access)
     # No Dropbox access from the restored database. It is already stopped.
-    for account, workspace, file_id, revision, size, digest, binding in sorted(set(refs)):
-        require(
-            store.workspace and workspace == store.workspace and account == store.account,
-            "original scope",
-        )
-        store.verify_original(file_id, revision, size, digest, binding)
+    try:
+        for account, workspace, file_id, revision, size, digest, binding in sorted(set(refs)):
+            require(
+                store.workspace and workspace == store.workspace and account == store.account,
+                "original scope",
+            )
+            store.verify_original(file_id, revision, size, digest, binding)
+    except Exception:
+        # Keep the private pending pin. Do not publish a receipt or expose the
+        # storage error, path, account or response body in the failure signal.
+        raise OriginalCoverageIncomplete("external_originals_incomplete") from None
     proof = meta["proof"]
     return dict(
         **pin,

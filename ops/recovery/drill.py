@@ -7,6 +7,7 @@ import os
 import subprocess
 import tempfile
 import tomllib
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import TestCase, main, skipUnless
@@ -88,6 +89,84 @@ def seed(db, scope):
         """)
 
 
+def migrate_source(env, store):
+    dsn = (
+        f"postgresql+asyncpg://recovery:{env['PGPASSWORD']}@"
+        f"127.0.0.1:{env['PGPORT']}/recovered"
+    )
+    subprocess.run(
+        [os.environ["GATE_TEST_ALEMBIC"], "upgrade", "head"],
+        env={
+            "DATABASE_URL": dsn,
+            "GATE_ENV": "ci",
+            "TELEGRAM_BOT_USERNAME": "gate_m_bot",
+            "PYTHONPATH": ".",
+            "PATH": os.environ["PATH"],
+        },
+        check=True,
+        capture_output=True,
+    )
+    with inspect_target(env) as db:
+        external = db.execute("""SELECT EXISTS (SELECT FROM information_schema.columns
+            WHERE table_name='watch_voice_notes'
+            AND column_name='original_receipt')""").fetchone()[0]
+        if external:
+            sha = hashlib.sha256(store.body).hexdigest()
+            receipt = dict(
+                row="1",
+                account=store.account,
+                workspace=store.workspace,
+                sha256=sha,
+                file_id="id:original",
+                revision="test-revision",
+                parent_digest=hashlib.sha256(b"demo\n/alpha/voice/one").hexdigest(),
+            )
+            db.execute(
+                """INSERT INTO watch_voice_notes
+            (id,workspace_key,account_id,file_id,revision,source_path,filename,
+             media_type,size_bytes,sha256,data,dropbox_modified_at,received_at,
+             transcription_state,transcript,delivery_state,next_part,original_receipt)
+            VALUES ('1',%s,%s,'id:original','test-revision','/Alpha/Voice/One',
+            'test','audio/mpeg',
+            %s,%s,NULL,now(),now(),'transcribed','Тест','delivered',1,%s::jsonb)""",
+                (
+                    store.workspace,
+                    store.account,
+                    len(store.body),
+                    sha,
+                    json.dumps(receipt),
+                ),
+            )
+    return dsn, external
+
+
+def read_restored(target, access, query):
+    port = access.read_text().split(":")[1]
+    env = dict(
+        BASE,
+        PGHOST="127.0.0.1",
+        PGPORT=port,
+        PGPASSFILE=str(access),
+        PGUSER="bootstrap",
+        PGDATABASE="recovered",
+        PGSSLMODE="disable",
+    )
+    ctl = ["pg_ctl", "-D", target / "pg", "-w"]
+    subprocess.run(
+        [*ctl, "start", "-l", target / "private.log"],
+        check=True,
+        env=BASE,
+        capture_output=True,
+    )
+    try:
+        rows = subprocess.check_output(["psql", "-XAtw", "-c", query], env=env)
+        return rows.strip()
+    finally:
+        subprocess.run(
+            [*ctl, "stop", "-m", "fast"], env=BASE, check=True, capture_output=True
+        )
+
+
 class Drill(TestCase):
     @skipUnless(os.getenv("GATE_TEST_ALEMBIC"), "optional full Gate migrations")
     def test_migrations(self):
@@ -96,84 +175,15 @@ class Drill(TestCase):
             owner = pyrage.x25519.Identity.generate()
             store = Memory()
             with fresh_cluster(root / "source") as env:
-                dsn = (
-                    f"postgresql+asyncpg://recovery:{env['PGPASSWORD']}@"
-                    f"127.0.0.1:{env['PGPORT']}/recovered"
-                )
-                subprocess.run(
-                    [os.environ["GATE_TEST_ALEMBIC"], "upgrade", "head"],
-                    env={
-                        "DATABASE_URL": dsn,
-                        "GATE_ENV": "ci",
-                        "TELEGRAM_BOT_USERNAME": "gate_m_bot",
-                        "PYTHONPATH": ".",
-                        "PATH": os.environ["PATH"],
-                    },
-                    check=True,
-                    capture_output=True,
-                )
-                with inspect_target(env) as db:
-                    external = db.execute("""SELECT EXISTS (SELECT FROM information_schema.columns
-                        WHERE table_name='watch_voice_notes'
-                        AND column_name='original_receipt')""").fetchone()[0]
-                    if external:
-                        sha = hashlib.sha256(store.body).hexdigest()
-                        receipt = dict(
-                            row="1",
-                            account=store.account,
-                            workspace=store.workspace,
-                            sha256=sha,
-                            file_id="id:original",
-                            revision="test-revision",
-                            parent_digest=hashlib.sha256(b"demo\n/alpha/voice/one").hexdigest(),
-                        )
-                        db.execute(
-                            """INSERT INTO watch_voice_notes
-                        (id,workspace_key,account_id,file_id,revision,source_path,filename,
-                         media_type,size_bytes,sha256,data,dropbox_modified_at,received_at,
-                         transcription_state,transcript,delivery_state,next_part,original_receipt)
-                        VALUES ('1',%s,%s,'id:original','test-revision','/Alpha/Voice/One',
-                        'test','audio/mpeg',
-                        %s,%s,NULL,now(),now(),'transcribed','Тест','delivered',1,%s::jsonb)""",
-                            (
-                                store.workspace,
-                                store.account,
-                                len(store.body),
-                                sha,
-                                json.dumps(receipt),
-                            ),
-                        )
+                dsn, external = migrate_source(env, store)
                 report = backup(store, "main", dsn, owner.to_public(), root)
                 self.assertEqual(report["checked_originals"], int(external))
             pin = {k: report[k] for k in ("key", "manifest", "scope")}
             access = root / "restore.pgpass"
             again = recover(store, pin, owner, root / "owner", root, access)
             target = root / "owner"
-            port = access.read_text().split(":")[1]
-            env = dict(
-                BASE,
-                PGHOST="127.0.0.1",
-                PGPORT=port,
-                PGPASSFILE=str(access),
-                PGUSER="bootstrap",
-                PGDATABASE="recovered",
-                PGSSLMODE="disable",
-            )
-            ctl = ["pg_ctl", "-D", target / "pg", "-w"]
-            subprocess.run(
-                [*ctl, "start", "-l", target / "private.log"],
-                check=True,
-                env=BASE,
-                capture_output=True,
-            )
-            try:
-                query = "SELECT count(*) FROM alembic_version"
-                rows = subprocess.check_output(["psql", "-XAtw", "-c", query], env=env)
-                self.assertEqual(rows.strip(), b"1")
-            finally:
-                subprocess.run(
-                    [*ctl, "stop", "-m", "fast"], env=BASE, check=True, capture_output=True
-                )
+            query = "SELECT count(*) FROM alembic_version"
+            self.assertEqual(read_restored(target, access, query), b"1")
             self.assertGreater(again["tables"], 100)
             print(
                 "GATE",
@@ -183,6 +193,78 @@ class Drill(TestCase):
                 report["restore_seconds"],
                 again["restore_seconds"],
             )
+
+    @skipUnless(os.getenv("GATE_TEST_ALEMBIC"), "optional full Gate migrations")
+    def test_external_coverage_incomplete(self):
+        class Damaged(Memory):
+            verify_original = Dropbox.verify_original
+            mode = "missing"
+            probes = 0
+
+            def request(self, operation, args):
+                assert operation == "download" and args == {"path": "id:original"}
+                self.probes += 1
+                if self.mode == "missing":
+                    raise FileNotFoundError("synthetic-private-marker")
+                reply = io.BytesIO(self.body[:-1])
+                reply.headers = {"Dropbox-API-Result": json.dumps({
+                    "id": "id:original", "rev": "test-revision", "size": len(self.body),
+                    "path_lower": "/alpha/voice/one",
+                    "sharing_info": {"parent_shared_folder_id": "demo"},
+                })}
+                return reply
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = pyrage.x25519.Identity.generate()
+            store = Damaged()
+            out, errors = io.StringIO(), io.StringIO()
+            with fresh_cluster(root / "source") as env:
+                dsn, external = migrate_source(env, store)
+                self.assertTrue(external)
+                with redirect_stdout(out), redirect_stderr(errors), self.assertRaises(
+                    Exception
+                ) as missing:
+                    backup(store, "main", dsn, owner.to_public(), root)
+                with inspect_target(env) as db:
+                    self.assertTrue(db.execute(
+                        "SELECT transcript='Тест' AND data IS NULL FROM watch_voice_notes"
+                    ).fetchone()[0])
+            # The private pending pin must survive a failed drill. Never echo it.
+            packet = json.loads(out.getvalue())
+            self.assertTrue(set(packet) == {"pending"})
+            pin = packet["pending"]
+            self.assertTrue(set(pin) == {"key", "scope", "manifest"})
+            self.assertTrue(set(store.items) == {
+                pin["key"] + ".dump.age", pin["key"] + ".manifest.age",
+            })
+            before = dict(store.items)
+            store.mode = "short"
+            target, access = root / "offline", root / "restore.pgpass"
+            replay = io.StringIO()
+            with redirect_stdout(replay), redirect_stderr(errors), self.assertRaises(
+                Exception
+            ) as short:
+                recover(store, pin, owner, target, root, access)
+            self.assertFalse(errors.getvalue() or replay.getvalue())
+            self.assertTrue(store.items == before)
+            self.assertEqual(store.probes, 2)
+            self.assertFalse((target / "pg/postmaster.pid").exists())
+            self.assertEqual(access.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+            query = """
+                SELECT (SELECT count(*) FROM watch_voice_notes
+                        WHERE transcript='Тест' AND data IS NULL
+                        AND original_receipt->>'revision'='test-revision') = 1
+                    AND NOT EXISTS (SELECT FROM send_attempts)
+                    AND NOT EXISTS (SELECT FROM telegram_outbox_events)
+                    AND NOT EXISTS (SELECT FROM billing_budget_reservations);
+            """
+            self.assertEqual(read_restored(target, access, query), b"t")
+            self.assertFalse((target / "pg/postmaster.pid").exists())
+            for error in (missing.exception, short.exception):
+                self.assertEqual(type(error).__name__, "OriginalCoverageIncomplete")
+                self.assertTrue(str(error) == "external_originals_incomplete")
 
     def test_frozen_boundary(self):
         with tempfile.TemporaryDirectory() as tmp:
