@@ -304,9 +304,9 @@ jobs:
           # than consuming the entire job without a diagnosable failure.
           diagnostic_log="$RUNNER_TEMP/synthetic-merge-pytest.log"
           set +e
-          # The exact-head PostgreSQL suite took 618s in CI 45055546738.
-          # Preserve bounded diagnostics while allowing realistic runner variance.
-          timeout --signal=ABRT --kill-after=10s 16m \
+          # The 16m limit interrupted runs 52139114915 and 52141340433 at 91%.
+          # Leave six minutes of the 25m job for setup, diagnostics and restore.
+          timeout --signal=ABRT --kill-after=10s 19m \
             python -u -X faulthandler -m pytest -vv \
             -o faulthandler_timeout=60 --durations=25 \
             > "$diagnostic_log" 2>&1
