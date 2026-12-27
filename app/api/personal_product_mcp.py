@@ -813,9 +813,11 @@ async def product_call(
             result.validate_for(query)
         except (ValidationError, CommandRuntimeError):
             return _failure(request_id, "saved_messages_response_invalid")
-        return tool_result(
-            result.model_dump(mode="json"), f"RU Saved Messages: {len(result.messages)}", request_id
-        )
+        summary = f"RU Saved Messages: {len(result.messages)}"
+        if isinstance(query, SavedSearch):
+            # Telegram filters before its limit. Never report hidden-hit counts.
+            summary += ". Показаны доступные результаты Telegram. Полнота поиска не подтверждена."
+        return tool_result(result.model_dump(mode="json"), summary, request_id)
     operation_ref = payload.get("operation_ref")
     if (
         not isinstance(operation_ref, str)

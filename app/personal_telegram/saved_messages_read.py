@@ -88,7 +88,18 @@ def is_owned_saved_message(message: Any, owner_id: int) -> bool:
     )
 
 
-def _project_messages(response: Any, owner_id: int, limit: int) -> list[SavedMessage]:
+def saved_message_protected(message: object) -> bool:
+    """Check policy before reading any text, including a caption or its length."""
+    return bool(
+        getattr(message, "noforwards", True)
+        or getattr(message, "ttl_period", None)
+        or getattr(getattr(message, "media", None), "ttl_seconds", None)
+    )
+
+
+def _project_messages(
+    response: Any, owner_id: int, limit: int, *, search: bool
+) -> list[SavedMessage]:
     from telethon.tl import types
 
     messages = getattr(response, "messages", None)
@@ -104,13 +115,18 @@ def _project_messages(response: Any, owner_id: int, limit: int) -> list[SavedMes
             continue
         if not isinstance(message, types.Message) or not is_owner(message.peer_id):
             raise CommandRuntimeError("saved_messages_response_invalid")
+        protected = saved_message_protected(message)
+        if protected and search:
+            # Even an ID-only search hit would expose a protected match.
+            continue
         owned = is_owned_saved_message(message, owner_id)
+        content = message.message if owned and not protected else None
         results[message.id] = SavedMessage(
             telegram_message_id=message.id,
             telegram_sent_at=message.date,
             kind="owned" if owned else "saved_copy",
-            text=message.message[:MAX_TEXT] if owned else None,
-            text_truncated=owned and len(message.message) > MAX_TEXT,
+            text=content[:MAX_TEXT] if content is not None else None,
+            text_truncated=content is not None and len(content) > MAX_TEXT,
         )
     return sorted(results.values(), key=lambda message: message.telegram_message_id, reverse=True)
 
@@ -151,7 +167,9 @@ async def read_saved_messages(
             max_id=0,
             hash=0,
         )
-    messages = _project_messages(await invoke(request), owner_id, limit)
+    messages = _project_messages(
+        await invoke(request), owner_id, limit, search=isinstance(query, SavedSearch)
+    )
     if isinstance(query, SavedRead):
         newer = [m for m in messages if m.telegram_message_id > query.message_id]
         center = [m for m in messages if m.telegram_message_id == query.message_id]

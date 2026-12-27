@@ -272,10 +272,18 @@ def _continuation(query: DialogQuery, tokens: RxTokens, now: int) -> dict[str, A
     try:
         state = tokens.decode(query.cursor)
         if state.get("purpose") == "ru-dialog-page-v2":
+            # An empty main RPC advances to archive without consuming a row.
+            # This can also be the first RPC after a full 400-row window.
+            at_archive = (
+                state.get("step") == "page" and state["filter"]["folder"] == "all"
+                and state["folder"] == "archive" and state["folder_count"] == 0
+                and state["offset"] is None and not state["pending"] and not state["exhausted"]
+            )
             if (query.model_fields_set - {"cursor", "page_size"}
                     or not 0 <= now - state["as_of"] <= SNAPSHOT_SECONDS
                     or state.get("step") not in {"page", "resume"}
-                    or (state["step"] == "resume") != (state["scanned"] == 0)):
+                    or (state["step"] == "resume" and state["scanned"] != 0)
+                    or (state["step"] == "page" and state["scanned"] == 0 and not at_archive)):
                 raise ValueError("Invalid continuation")
             raw = zlib.decompress(base64.b64decode(state["seen"], validate=True))
             state["seen"] = [peer for peer, in struct.iter_unpack(">q", raw)]
@@ -381,14 +389,26 @@ async def _scan(
     limit = min(SCAN_SIZE, SCAN_LIMIT - state["scanned"])
     if extended and len(state["seen"]) >= SCAN_LIMIT:
         limit = min(limit, 20 if len(state["seen"]) < 1500 else 5)
+    folder_id = int(state["folder"] == "archive")
     response = await client(functions.messages.GetDialogsRequest(
         offset_date=datetime.fromtimestamp(offset_time, UTC) if offset_time is not None else None,
         offset_id=offset_id, offset_peer=_get_offset_peer(offset_peer), limit=limit,
-        hash=0, exclude_pinned=offset is not None, folder_id=int(state["folder"] == "archive"),
+        hash=0, exclude_pinned=offset is not None, folder_id=folder_id,
     ))
     if not isinstance(response, (types.messages.Dialogs, types.messages.DialogsSlice)):
         raise CommandRuntimeError("dialog_catalog_provider_response_invalid")
-    rows = [row for row in response.dialogs[:limit] if isinstance(row, types.Dialog)]
+    rows = []
+    for row in response.dialogs[:limit]:
+        if not isinstance(row, types.Dialog):
+            continue
+        # The provider may omit folder_id. An explicit contradiction cannot
+        # supply a card, a deduplication key or an offset for this folder.
+        if row.folder_id is not None and (
+            type(row.folder_id) is not int or row.folder_id != folder_id
+        ):
+            state["coverage"] = "telegram_changed"
+            continue
+        rows.append(row)
     entities = {
         utils.get_peer_id(entity): entity for entity in [*response.users, *response.chats]
         if isinstance(entity, (types.User, types.Chat, types.Channel))

@@ -8,12 +8,12 @@ import hmac
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
-from app.personal_telegram.saved_messages_read import MessageId
+from app.personal_telegram.saved_messages_read import MessageId, saved_message_protected
 
 LIST_TOOL = "gate_personal_list_saved_messages"
 GET_TOOL = "gate_personal_get_saved_message"
@@ -77,6 +77,14 @@ class SavedHistoryItem(BaseModel):
     text_truncated: bool = Field(strict=True)
     attachment: SavedAttachment | None = None
     media_status: MediaStatus
+
+    @model_validator(mode="after")
+    def protect_legacy_caption(self) -> Self:
+        # A previous worker may have withheld the file but included its caption.
+        if self.media_status == "protected":
+            self.text = None
+            self.text_truncated = False
+        return self
 
 
 class SavedHistoryResult(BaseModel):
@@ -205,7 +213,7 @@ def _attachment(
     document, kind, status = _media_metadata(message)
     if kind is None:
         return None, status, None
-    if message.noforwards or message.ttl_period or message.media.ttl_seconds:
+    if saved_message_protected(message):
         return None, "protected", None
     mime = document.mime_type.lower()
     prefix = "audio" if kind in {"audio", "voice"} else "video"
@@ -243,6 +251,7 @@ def _project(
         or (message.saved_peer_id is not None and not owner(message.saved_peer_id))
         or (message.from_id is not None and not owner(message.from_id))
     )
+    protected = saved_message_protected(message)
     attachment, media_status, _ = _attachment(
         message, owner_id=owner_id, key=key, expires=expires
     )
@@ -256,9 +265,8 @@ def _project(
         ) or (
             isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
         ):
-            blocked = message.noforwards or message.ttl_period or media.ttl_seconds
-            media_status = "protected" if blocked else "lookup_required"
-    content = message.message or ""
+            media_status = "protected" if protected else "lookup_required"
+    content = "" if protected else (message.message or "")
     return SavedHistoryItem(
         telegram_message_id=message.id,
         telegram_saved_at=message.date,
