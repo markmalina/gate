@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -11,6 +10,53 @@ from typing import Literal, Protocol
 TELEGRAM_WORKER = "telegram"
 REPLY_SEQUENCE_WORKER = "reply_sequence"
 REPLY_SEQUENCE_NOTICE = "reply_sequence_notice"
+
+# Only reviewed diagnostics may leave the registry. A token-shaped value
+# supplied by an adapter can still contain an identifier or a credential.
+_WORKER_ERROR_CODES = frozenset(
+    {
+        "alpha_canary_group_already_pinned",
+        "alpha_canary_group_capacity_reached",
+        "alpha_canary_not_configured",
+        "alpha_canary_processing_failed",
+        "alpha_rate_limited_deferred",
+        "become_consent_intake_failed",
+        "become_consent_intake_not_configured",
+        "become_media_intake_failed",
+        "become_media_intake_not_configured",
+        "become_registration_installation_missing",
+        "become_registration_intake_failed",
+        "become_registration_intake_not_configured",
+        "canonical_ingress_persist_failed",
+        "canonical_projection_failed",
+        "identity_snapshot_failed",
+        "processing_deferred",
+        "processing_error",
+        "reply_sequence_iteration_failed",
+        "sequence_notice_dispatch_failed",
+        "shadow_classification_failed",
+        "telegram_business_text_inbox_not_configured",
+        "telegram_business_text_inbox_projection_failed",
+        "telegram_business_text_parity_failed",
+        "telegram_business_text_parity_identity_invalid",
+        "telegram_voice_archive_audio_missing",
+        "telegram_voice_archive_direction_invalid",
+        "telegram_voice_archive_disabled",
+        "telegram_voice_archive_failed",
+        "telegram_voice_archive_not_configured",
+        "telegram_voice_identity_failed",
+        "telegram_voice_identity_invalid",
+        "telegram_voice_identity_unresolved",
+        "telegram_voice_not_configured",
+        "telegram_voice_processing_failed",
+        "telegram_voice_transcript_persist_failed",
+        "telegram_voice_transcription_result_missing",
+        "telegram_voice_update_invalid",
+        "telegram_worker_iteration_failed",
+        "worker_iteration_failed",
+        "worker_update_id_mismatch",
+    }
+)
 
 
 class WorkerRuntimeState(StrEnum):
@@ -148,14 +194,19 @@ class WorkerHealthRegistry:
                 last_error_code=observation.last_error_code,
                 last_failure_age_seconds=None,
             )
-        age = max(0.0, (observed_at - observation.last_heartbeat_at).total_seconds())
+        age = (observed_at - observation.last_heartbeat_at).total_seconds()
         failure_age = (
             max(0.0, (observed_at - observation.last_failure_at).total_seconds())
             if observation.last_failure_at is not None
             else None
         )
         stale = age > self._heartbeat_stale_after_seconds
-        degraded = stale or observation.consecutive_failures > 0
+        error_code = observation.last_error_code
+        if age < 0:
+            error_code = "worker_heartbeat_unknown"
+        elif stale:
+            error_code = "worker_heartbeat_stale"
+        degraded = age < 0 or stale or observation.consecutive_failures > 0
         return WorkerHealthSnapshot(
             name=name,
             enabled=True,
@@ -165,12 +216,8 @@ class WorkerHealthRegistry:
                 else WorkerRuntimeState.HEALTHY
             ),
             consecutive_failures=observation.consecutive_failures,
-            heartbeat_age_seconds=age,
-            last_error_code=(
-                "worker_heartbeat_stale"
-                if stale
-                else observation.last_error_code
-            ),
+            heartbeat_age_seconds=age if age >= 0 else None,
+            last_error_code=error_code,
             last_failure_age_seconds=failure_age,
         )
 
@@ -190,6 +237,6 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def _safe_error_code(value: str) -> str:
-    if re.fullmatch(r"[a-z][a-z0-9_]{0,127}", value):
+    if value in _WORKER_ERROR_CODES:
         return value
     return "worker_iteration_failed"
