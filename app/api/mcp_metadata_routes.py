@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
+from app.api import acceptance_entry
 from app.api.communication_feed_mcp import (
     router as communication_feed_router,
 )
@@ -162,7 +163,8 @@ def _tool_diagnostics(settings: Settings) -> tuple[dict[str, list[str]], JsonObj
             tools["app_only"].append(name)
             continue
         scope = MCP_TOOL_SCOPES.get(name)
-        if scope is None:
+        # The Business preview has its own multi-scope authorization path.
+        if scope is None and name != acceptance_entry.NAME:
             personal_tools.append(name)
         if scope == "gate:messages:send" or name == SEND_TOOL or name in DIALOG_EXECUTE_RESULTS:
             tools["send"].append(name)

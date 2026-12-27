@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from app.api import acceptance_entry, mcp_routes
+from app.api import acceptance_entry, mcp_metadata_routes, mcp_routes
 from app.application.acceptance_plan import NOTICE, TASK
 from app.core.config import Settings
 from app.infrastructure.acceptance_supervisor import TrialSupervisor
@@ -42,6 +42,21 @@ def settings():
         TELEGRAM_BOT_USERNAME="gate_m_bot",
         MCP_OAUTH_JWKS_URL="https://test.invalid/jwks",
     )
+
+
+@pytest.mark.parametrize("personal", [False, True])
+def test_business_preview_does_not_change_personal_command_diagnostics(personal):
+    config = settings().model_copy(update={"gate_personal_command_tools_enabled": personal})
+    before = mcp_metadata_routes._mcp_metadata(
+        settings=config.model_copy(update={"gate_account_by_send_enabled": False})
+    )
+    after = mcp_metadata_routes._mcp_metadata(settings=config)
+    assert before["personal_commands"]["enabled"] is personal
+    assert after["personal_commands"] == before["personal_commands"]
+    assert acceptance_entry.NAME not in before["write_tools"]
+    assert after["write_tools"].count(acceptance_entry.NAME) == 1
+    assert after["send_tools"] == before["send_tools"]
+    assert after["read_only_tools"] == before["read_only_tools"]
 
 
 def test_discovery_only_for_configured_service():
