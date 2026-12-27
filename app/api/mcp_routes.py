@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.owner_tasks as owner_tasks
 from app.api import owner_tasks as owner_routes
-from app.api import owner_bonus
+from app.api import owner_bonus, acceptance_entry
 from app.application.dialog_snapshots import (
     CONTEXT_CHANGED_REPLY_TEXT,
     REVISION_PATTERN,
@@ -404,6 +404,10 @@ async def mcp_endpoint(
             return _jsonrpc_error(request_id=request_id, code=-32602, message="Invalid params")
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
+        if tool_name == acceptance_entry.NAME and acceptance_entry.configured(settings):
+            return await acceptance_entry.call(
+                request, request_id, settings, authorization, arguments, _resolve_workspace_principal
+            )
         if isinstance(tool_name, str) and tool_name in mtproto_mcp.TOOLS:
             return await mtproto_mcp.call(
                 settings, request_id, tool_name, arguments, authorization, telegram, session,
@@ -996,6 +1000,7 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
         *sender_tools(settings),
         *mtproto_mcp.tools(settings),
         *emoji_tools.tools(settings),
+        *acceptance_entry.descriptors(settings),
     ]
 
 

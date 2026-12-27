@@ -28,9 +28,8 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.fixture
-async def prepared(trial, request):  # noqa: F811
-    sessions, _, _, payload = trial
+async def _drafts(seed, request):
+    sessions, _, _, payload = seed
     async with sessions.begin() as s:
         task = (await s.scalars(select(ReplyTask))).one()
         await s.execute(update(Conversation).values(last_inbound_at=datetime.now(UTC)))
@@ -45,9 +44,6 @@ async def prepared(trial, request):  # noqa: F811
                 )
             )
             ids.append(draft.draft_id)
-    async with sessions.begin() as s:
-        execution, preview = await run.prepare(s, OWNER, tuple(ids))
-    assert execution.plan.fingerprint() in preview
 
     async def ingress(number, command, identity=10101):
         now = datetime.now(UTC)
@@ -68,6 +64,16 @@ async def prepared(trial, request):  # noqa: F811
                     bot_key="telegram_business", update_id=number, payload=record, received_at=now
                 )
             )
+
+    return sessions, tuple(ids), ingress
+
+
+@pytest.fixture
+async def prepared(trial, request):  # noqa: F811
+    sessions, ids, ingress = await _drafts(trial, request)
+    async with sessions.begin() as s:
+        execution, preview = await run.prepare(s, OWNER, tuple(ids))
+    assert execution.plan.fingerprint() in preview
 
     return sessions, execution, ingress
 

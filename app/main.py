@@ -16,6 +16,8 @@ from starlette.responses import Response
 import httpx
 
 from app.bootstrap.routing import install_routes
+from app.api import acceptance_entry
+from app.infrastructure.acceptance_supervisor import TrialSupervisor
 from app.application.worker_health import WorkerHealthRegistry
 from app.bootstrap.audio import build_watch_signals
 from app.bootstrap.resources import reserve_lifespan
@@ -369,10 +371,20 @@ async def _running_lifespan(_app: FastAPI) -> AsyncIterator[None]:
                             "archive990",
                             partial(run_batch, settings, database_runtime.session_factory, http_client)
                         )
+                    if acceptance_entry.configured(settings) and api_base_url == "https://api.telegram.org":
+                        _app.state.owner_trial = TrialSupervisor(
+                            database_runtime.session_factory, settings, _app.state.telegram_client
+                        )
                     yield
                 finally:
                     try:
-                        await tasks.stop()
+                        try:
+                            if hasattr(_app.state, "owner_trial"):
+                                supervisor = _app.state.owner_trial
+                                delattr(_app.state, "owner_trial")
+                                await supervisor.stop()
+                        finally:
+                            await tasks.stop()
                     finally:
                         if hasattr(_app.state, "readiness_service"):
                             delattr(_app.state, "readiness_service")
