@@ -3,13 +3,28 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from typing import cast as checked
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, String, and_, case, cast, func, or_, select, union_all
+from sqlalchemy import (
+    BindParameter,
+    ColumnElement,
+    Integer,
+    Select,
+    String,
+    and_,
+    bindparam,
+    case,
+    cast,
+    func,
+    or_,
+    select,
+    union_all,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import InstrumentedAttribute, defer, undefer
-from sqlalchemy.sql.selectable import Subquery
+from sqlalchemy.orm import InstrumentedAttribute, aliased, defer, undefer
+from sqlalchemy.sql.selectable import CTE, Subquery
 
 from app.application import mcp_inbox as inbox
 from app.application.inbox_projection import DialogPosition, HistoryRow, JsonObject
@@ -46,6 +61,8 @@ from app.models.domain import (
 )
 
 ANSWERED_MESSAGE_SOURCES = ("telegram", "gate-approved-draft")
+# At the default page size and below, the extra planner cost can outweigh batching.
+_ANSWERED_INLINE_LIMIT = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,65 +149,18 @@ class SqlInboxReader:
         return [checked(PendingRow, tuple(row)) for row in result.all()]
 
     async def answered(self, limit: int) -> Sequence[AnsweredRow]:
-        session, scope = self.session, self.scope
-        accounts = scope.account_ids
-        projects = scope.project_ids
-        owner_telegram_ids = _owner_telegram_ids_subquery(accounts)
-        answered_task_id = (
-            select(ReplyTask.id)
-            .join(Conversation, ReplyTask.conversation_id == Conversation.id)
-            .where(
-                ReplyTask.account_id == Message.account_id,
-                ReplyTask.project_id == Message.project_id,
-                Conversation.account_id == Message.account_id,
-                Conversation.project_id == Message.project_id,
-                Conversation.chat_id == Message.chat_id,
+        accounts, projects = self.scope.account_ids, self.scope.project_ids
+        if limit <= _ANSWERED_INLINE_LIMIT:
+            answered_result = await self.session.execute(_answered_query(accounts, projects, limit))
+        else:
+            answered_result = await self.session.execute(
+                _batched_answered(),
+                {
+                    "answered_accounts": tuple(accounts),
+                    "answered_projects": tuple(projects),
+                    "answered_limit": limit,
+                },
             )
-            .order_by(ReplyTask.created_at.desc(), ReplyTask.id.desc())
-            .limit(1)
-            .correlate(Message)
-            .scalar_subquery()
-        )
-        answered_result = await session.execute(
-            select(
-                Message,
-                TelegramUpdate,
-                Account,
-                answered_task_id.label("reply_task_id"),
-                PersonIdentity.metadata_["telegram_contact_name"]
-                .as_string()
-                .label("resolved_contact_name"),
-            )
-            .join(Account, Message.account_id == Account.id)
-            .outerjoin(
-                PersonIdentity,
-                and_(
-                    PersonIdentity.account_id == Message.account_id,
-                    PersonIdentity.platform == "telegram",
-                    PersonIdentity.platform_user_id
-                    == func.coalesce(Message.recipient_id, Message.chat_id),
-                ),
-            )
-            .outerjoin(
-                TelegramUpdate,
-                and_(
-                    TelegramUpdate.bot_id == Message.bot_id,
-                    TelegramUpdate.update_id == Message.telegram_update_id,
-                ),
-            )
-            .where(
-                Message.account_id.in_(accounts),
-                Message.project_id.in_(projects),
-                Message.direction == MessageDirection.OUTBOUND.value,
-                Message.chat_id.not_in(select(owner_telegram_ids.c.owner_id)),
-                _answered_message_filter(),
-            )
-            .order_by(
-                func.coalesce(Message.sent_at, Message.created_at).desc(),
-                Message.id.desc(),
-            )
-            .limit(limit)
-        )
         return [checked(AnsweredRow, tuple(row)) for row in answered_result.all()]
 
     async def ru_task(self, account_id: UUID, chat_id: str) -> UUID | None:
@@ -487,7 +457,153 @@ def _reply_cursor_filter(
     return or_(*clauses)
 
 
-def _owner_telegram_ids_subquery(accounts: frozenset[UUID]) -> Subquery:
+_ScopeIds = frozenset[UUID] | BindParameter[UUID]
+_AnsweredQuery = Select[tuple[Message, TelegramUpdate, Account, UUID, str]]
+
+
+@cache
+def _batched_answered() -> _AnsweredQuery:
+    """Reuse only the SQL expression. All scope values are bound per execution."""
+    return _answered_query(
+        bindparam("answered_accounts", expanding=True),
+        bindparam("answered_projects", expanding=True),
+        bindparam("answered_limit", type_=Integer),
+        batch=True,
+    )
+
+
+def _answered_query(
+    accounts: _ScopeIds,
+    projects: _ScopeIds,
+    limit: int | BindParameter[int],
+    *,
+    batch: bool = False,
+) -> _AnsweredQuery:
+    owner_telegram_ids = _owner_telegram_ids_subquery(accounts)
+    filters = (
+        Message.account_id.in_(accounts),
+        Message.project_id.in_(projects),
+        Message.direction == MessageDirection.OUTBOUND.value,
+        Message.chat_id.not_in(select(owner_telegram_ids.c.owner_id)),
+        _answered_message_filter(),
+    )
+    answered_task_id: ColumnElement[UUID]
+    if batch:
+        # Account is a required FK. Both optional lookups have unique keys, so
+        # joining them after the limit preserves page membership and cardinality.
+        page = (
+            select(Message)
+            .where(*filters)
+            .order_by(func.coalesce(Message.sent_at, Message.created_at).desc(), Message.id.desc())
+            .limit(limit)
+            .cte("answered_page")
+        )
+        message = aliased(Message, page)
+        latest = _latest_answered_tasks(page)
+        query = select(message, TelegramUpdate, Account).outerjoin(
+            latest,
+            and_(
+                latest.c.account_id == message.account_id,
+                latest.c.project_id == message.project_id,
+                latest.c.chat_id == message.chat_id,
+            ),
+        )
+        answered_task_id = latest.c.task_id
+    else:
+        message = Message
+        query = select(Message, TelegramUpdate, Account).where(*filters).limit(limit)
+        answered_task_id = (
+            select(ReplyTask.id)
+            .join(Conversation, ReplyTask.conversation_id == Conversation.id)
+            .where(
+                ReplyTask.account_id == Message.account_id,
+                ReplyTask.project_id == Message.project_id,
+                Conversation.account_id == Message.account_id,
+                Conversation.project_id == Message.project_id,
+                Conversation.chat_id == Message.chat_id,
+            )
+            .order_by(ReplyTask.created_at.desc(), ReplyTask.id.desc())
+            .limit(1)
+            .correlate(Message)
+            .scalar_subquery()
+        )
+    return (
+        query.join(Account, message.account_id == Account.id)
+        .outerjoin(
+            PersonIdentity,
+            and_(
+                PersonIdentity.account_id == message.account_id,
+                PersonIdentity.platform == "telegram",
+                PersonIdentity.platform_user_id
+                == func.coalesce(message.recipient_id, message.chat_id),
+            ),
+        )
+        .outerjoin(
+            TelegramUpdate,
+            and_(
+                TelegramUpdate.bot_id == message.bot_id,
+                TelegramUpdate.update_id == message.telegram_update_id,
+            ),
+        )
+        .add_columns(
+            answered_task_id.label("reply_task_id"),
+            PersonIdentity.metadata_["telegram_contact_name"]
+            .as_string()
+            .label("resolved_contact_name"),
+        )
+        .order_by(func.coalesce(message.sent_at, message.created_at).desc(), message.id.desc())
+    )
+
+
+def _latest_answered_tasks(page: CTE) -> CTE:
+    """Rank tasks for distinct page keys, including all connections of a scoped chat."""
+    keys = select(page.c.account_id, page.c.project_id, page.c.chat_id).distinct().subquery()
+    ranked = (
+        select(
+            Conversation.account_id,
+            Conversation.project_id,
+            Conversation.chat_id,
+            ReplyTask.id.label("task_id"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    Conversation.account_id,
+                    Conversation.project_id,
+                    Conversation.chat_id,
+                ),
+                order_by=(ReplyTask.created_at.desc(), ReplyTask.id.desc()),
+            )
+            .label("task_rank"),
+        )
+        .select_from(Conversation)
+        .join(
+            keys,
+            and_(
+                keys.c.account_id == Conversation.account_id,
+                keys.c.project_id == Conversation.project_id,
+                keys.c.chat_id == Conversation.chat_id,
+            ),
+        )
+        .join(
+            ReplyTask,
+            and_(
+                ReplyTask.conversation_id == Conversation.id,
+                ReplyTask.account_id == Conversation.account_id,
+                ReplyTask.project_id == Conversation.project_id,
+            ),
+        )
+        .subquery()
+    )
+    # Avoid re-running the window for every message under a nested-loop plan.
+    return (
+        select(ranked)
+        .where(ranked.c.task_rank == 1)
+        .cte("answered_latest")
+        .prefix_with("MATERIALIZED", dialect="postgresql")
+    )
+
+
+def _owner_telegram_ids_subquery(accounts: _ScopeIds) -> Subquery:
     owner_names = select(Account.owner).where(Account.id.in_(accounts))
     return union_all(
         select(cast(Account.telegram_user_id, String).label("owner_id")).where(
