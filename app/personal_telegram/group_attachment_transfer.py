@@ -17,7 +17,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from pydantic import ValidationError
 
-from app.api.personal_product_mcp import MCP_RESOURCE
+from app.personal_telegram.product_contract import MCP_RESOURCE
 from app.personal_telegram.ru_group_attachment import (
     ATTACHMENT_PATH,
     ATTACHMENT_PROTECTION_MESSAGES,

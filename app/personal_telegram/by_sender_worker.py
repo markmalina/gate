@@ -21,9 +21,9 @@ from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import ValidationError
 
-from app.api.mcp_results import read_mcp_payload
 from app.application.personal_telegram_transport import PersonalTelegramTransportError
 from app.core.config import Settings
+from app.core.http_payload import read_mcp_payload
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram import mtproto_large

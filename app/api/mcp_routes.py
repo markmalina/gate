@@ -45,6 +45,7 @@ from app.api.mcp_results import jsonrpc_error as _jsonrpc_error
 from app.api.mcp_results import jsonrpc_result as _jsonrpc_result
 from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
+from app.api.mcp_registry import ToolCall, ToolSpec, include_scopes, registry
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
 from app.api.ru_group_attachment import group_attachment_part_call
 from app.api.personal_event_mcp import EVENT_METHODS, event_mcp_call, events_available
@@ -185,8 +186,50 @@ READ_ONLY_TOOL_ANNOTATIONS: JsonObject = {
     "idempotentHint": True,
     "openWorldHint": False,
 }
+
+
+async def _status_result(call: ToolCall) -> JsonObject:
+    arguments = call.arguments
+    if "include_call_receipts" in arguments and (
+        type(arguments["include_call_receipts"]) is not bool
+        or set(arguments) != {"include_call_receipts"}
+    ):
+        return _jsonrpc_error(
+            request_id=call.request_id, code=-32602, message="Invalid params"
+        )
+    snapshot, calls_reasons = await build_status_snapshot(
+        session=call.session,
+        settings=call.settings,
+        principal=call.principal,
+        protocol_version=MCP_PROTOCOL_VERSION,
+        tool_names=MCP_LEGACY_STATUS_TOOL_NAMES,
+        include_call_receipts=arguments.get("include_call_receipts") is True,
+    )
+    return _tool_result(snapshot, format_status_text(snapshot, calls_reasons), call.request_id)
+
+
+STATUS_TOOLS = registry(
+    ToolSpec(
+        name="gate_get_status",
+        version=1,
+        title="Get Gate status",
+        description="Return a scoped read-only Gate status snapshot.",
+        input_schema={
+            "type": "object",
+            "properties": {"include_call_receipts": {"type": "boolean", "default": False}},
+            "additionalProperties": False,
+        },
+        output_schema=MCP_TOOL_OUTPUT_SCHEMAS["gate_get_status"],
+        visibility=lambda settings: True,
+        enabled=lambda settings: True,
+        scopes=("gate:status:read",),
+        annotations=READ_ONLY_TOOL_ANNOTATIONS,
+        resource_uri=None,
+        handler=_status_result,
+    )
+)
 MCP_TOOL_NAMES = [
-    "gate_get_status",
+    *STATUS_TOOLS,
     "gate_list_unanswered",
     "gate_get_reply_context",
     OWNER_REPLY_READINESS_TOOL_NAME,
@@ -212,15 +255,19 @@ MCP_TOOL_NAMES = [
 # Preserve the closed status schema used by previously registered clients.
 # This is a supported core subset; tools/list is the exhaustive current catalog.
 MCP_LEGACY_STATUS_TOOL_NAMES = [
-    name for name in MCP_TOOL_NAMES if name not in {"gate_stop_reply_sequence", OWNER_REPLY_READINESS_TOOL_NAME, "gate_prepare_reply_media", "gate_preview_reply_media"}
+    name for name in MCP_TOOL_NAMES
+    if (name not in STATUS_TOOLS or name == "gate_get_status")
+    and name not in {
+        "gate_stop_reply_sequence", OWNER_REPLY_READINESS_TOOL_NAME,
+        "gate_prepare_reply_media", "gate_preview_reply_media",
+    }
 ]
 MCP_AUTH_MODE_TEMPORARY_BEARER = "temporary_bearer"
 MCP_AUTH_MODE_OAUTH = "oauth"
-MCP_TOOL_SCOPES = {
+MCP_TOOL_SCOPES = include_scopes({
     owner_tasks.NAME: owner_tasks.SCOPE,
     owner_bonus.NAME: owner_tasks.SCOPE,
     **dict.fromkeys(emoji_tools.TOOLS, emoji_tools.OWNER_SCOPE),
-    "gate_get_status": "gate:status:read",
     "gate_list_unanswered": "gate:inbox:read",
     "gate_get_reply_context": "gate:inbox:read",
     WATCH_WORK_TOOL_NAME: WATCH_WORK_SCOPE,
@@ -243,7 +290,7 @@ MCP_TOOL_SCOPES = {
     "gate_alpha_verify_review_replay": "gate:status:read",
     "gate_beta_export_space_checkpoint": "gate:agents:manage",
     "gate_beta_get_provider_probe": "gate:agents:manage",
-}
+}, STATUS_TOOLS)
 
 
 # 24 MiB of image bytes expand to 32 MiB as base64. The remaining space
@@ -421,23 +468,13 @@ async def mcp_endpoint(
             return await owner_routes.work(
                 request_id, arguments, principal, settings, session, telegram
             )
-        if tool_name == "gate_get_status":
-            if "include_call_receipts" in arguments and (
-                type(arguments["include_call_receipts"]) is not bool
-                or set(arguments) != {"include_call_receipts"}
-            ):
+        spec = STATUS_TOOLS.get(tool_name)
+        if spec is not None:
+            if not spec.enabled(settings):
                 return _jsonrpc_error(
-                    request_id=request_id, code=-32602, message="Invalid params"
+                    request_id=request_id, code=-32601, message=f"Unknown tool: {tool_name}"
                 )
-            snapshot, calls_reasons = await build_status_snapshot(
-                session=session,
-                settings=settings,
-                principal=principal,
-                protocol_version=MCP_PROTOCOL_VERSION,
-                tool_names=MCP_LEGACY_STATUS_TOOL_NAMES,
-                include_call_receipts=arguments.get("include_call_receipts") is True,
-            )
-            return _tool_result(snapshot, format_status_text(snapshot, calls_reasons), request_id)
+            return await spec.handler(ToolCall(request_id, arguments, principal, settings, session))
         if tool_name == "gate_alpha_list_installations":
             return await _alpha_list_installations_tool_result(
                 request_id=request_id,
@@ -915,7 +952,8 @@ async def _alpha_model_preflight_tool_result(
 def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
     """Build the descriptors advertised by tools/list for the given settings."""
     return [
-        _gate_status_tool(settings),
+        *(_registered_tool(settings, spec) for spec in STATUS_TOOLS.values()
+          if spec.visibility(settings)),
         _gate_list_unanswered_tool(settings),
         _gate_get_reply_context_tool(settings),
         *(
@@ -961,20 +999,15 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
     ]
 
 
+def _registered_tool(settings: Settings, spec: ToolSpec) -> JsonObject:
+    tool = _with_security_scheme(tool=spec.descriptor(), settings=settings, scope=spec.scopes[0])
+    if spec.resource_uri is not None:
+        tool.setdefault("_meta", {})["ui"] = {"resourceUri": spec.resource_uri}
+    return tool
+
+
 def _gate_status_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_get_status",
-        "title": "Get Gate status",
-        "description": "Return a scoped read-only Gate status snapshot.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"include_call_receipts": {"type": "boolean", "default": False}},
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_get_status"],
-        "annotations": READ_ONLY_TOOL_ANNOTATIONS,
-    }
-    return _with_security_scheme(tool=tool, settings=settings, scope="gate:status:read")
+    return _registered_tool(settings, STATUS_TOOLS["gate_get_status"])
 
 
 def _gate_beta_export_space_checkpoint_tool(settings: Settings) -> JsonObject:

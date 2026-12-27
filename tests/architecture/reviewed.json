@@ -8,11 +8,7 @@
     "app.infrastructure.watch_voice_early_cards -> app.worker.dropbox_calls": "F4 · metadata lookup and worker error translation",
     "app.infrastructure.watch_voice_early_cards -> app.worker.watch_voice": "F4 · source limit, path and timestamps",
     "app.infrastructure.watch_voice_post_payment -> app.worker.watch_voice": "F4 · continue delivery after payment",
-    "app.infrastructure.watch_voice_recovery -> app.worker.watch_voice": "F4 · recovery of interrupted Watch items",
-    "app.personal_telegram.by_sender_worker -> app.api.mcp_results": "F2 · #1021 d13504de · bounded BY payload reader added after the initial inventory",
-    "app.personal_telegram.group_attachment_transfer -> app.api.personal_product_mcp": "F2 · registered attachment resource URL",
-    "app.personal_telegram.product_bridge -> app.api.mcp_results": "F2 · bounded RU payload reader",
-    "app.personal_telegram.product_bridge -> app.api.personal_product_mcp": "F2 · bridge header and public route constants"
+    "app.infrastructure.watch_voice_recovery -> app.worker.watch_voice": "F4 · recovery of interrupted Watch items"
   },
   "type_reverse": [],
   "cycle": [
