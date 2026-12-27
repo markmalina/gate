@@ -5,11 +5,11 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
-from app.application.mcp_inbox import get_reply_context
 from app.application.reply_drafts import SaveReplyDraftService
 from app.application.reply_sends import ReplySendError
 from app.infrastructure import reply_sends
 from app.infrastructure.dialog_snapshots import lock_dialog_ingress
+from app.infrastructure.mcp_inbox import get_reply_context
 from app.infrastructure.reply_drafts import SqlReplyDraftWriter
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.models.domain import Account, SendAttempt

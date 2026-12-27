@@ -15,9 +15,9 @@ from app.api.communication_feed_mcp import (
 )
 from app.api.mcp_reply_context import _format_reply_context_text
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS, REPLY_DETAILS_SCHEMA
-from app.application.mcp_inbox import get_reply_context
 from app.application.telegram_replies import extract_scoped_telegram_reply
 from app.core.mcp_security import AccessScope
+from app.infrastructure.mcp_inbox import get_reply_context
 from jsonschema import Draft202012Validator
 
 
@@ -256,16 +256,16 @@ def stub_dialog_snapshot_for_chronology_unit_tests(monkeypatch):
 
     async def revision(*args, **kwargs):
         return "a" * 64
-    monkeypatch.setattr("app.application.mcp_inbox.dialog_event_revision", revision)
-    monkeypatch.setattr("app.application.mcp_inbox.dialog_snapshot", snapshot)
-    monkeypatch.setattr("app.application.mcp_inbox.recent_dialog_events", events)
+    monkeypatch.setattr("app.infrastructure.mcp_inbox.dialog_event_revision", revision)
+    monkeypatch.setattr("app.infrastructure.mcp_inbox.dialog_snapshot", snapshot)
+    monkeypatch.setattr("app.infrastructure.mcp_inbox.recent_dialog_events", events)
 
 
 @pytest.fixture(autouse=True)
 def stub_readset_issue_for_chronology_units(monkeypatch):
     async def issue(*args, **kwargs):
         return None
-    monkeypatch.setattr("app.application.mcp_inbox.dialog_read_issue", issue)
+    monkeypatch.setattr("app.infrastructure.mcp_inbox.dialog_read_issue", issue)
 
     async def no_sequences(*args, **kwargs):
         return []

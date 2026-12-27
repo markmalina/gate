@@ -748,8 +748,8 @@ async def test_shared_execution_budget_charges_plain_control_and_preserves_media
         _, command = await prepared(sessions, seed)
         telegram = MediaTelegram()
         assert (await deliver(sessions, telegram, command)).sent
-        from app.application.mcp_inbox import get_reply_context
         from app.application.reply_drafts import SaveReplyDraftService
+        from app.infrastructure.mcp_inbox import get_reply_context
         from app.infrastructure.reply_drafts import SqlReplyDraftWriter
 
         from test_reply_sends_postgres import _save_draft_command

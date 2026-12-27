@@ -106,9 +106,9 @@ from app.application.alpha_owner_control import (
     alpha_installation_payload,
     control_alpha_installation,
 )
-from app.application.mcp_inbox import (
+from app.application.inbox_projection import counterparty as _counterparty
+from app.infrastructure.mcp_inbox import (
     build_unanswered_list,
-    counterparty as _counterparty,
     get_reply_context,
 )
 from app.application.mcp_status import serialize_connection_health as _serialize_connection_health

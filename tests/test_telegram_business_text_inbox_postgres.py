@@ -6,12 +6,12 @@ from uuid import uuid4
 
 import pytest
 from app.application.canonical_messaging import CanonicalMessageDirection, WorkRoute
-from app.application.mcp_inbox import build_unanswered_list
 from app.application.telegram_business_text_inbox import (
     TelegramBusinessTextInboxCommand,
 )
 from app.core.config import get_settings
 from app.core.mcp_security import AccessScope
+from app.infrastructure.mcp_inbox import build_unanswered_list
 from app.infrastructure.telegram_business_text_inbox import (
     SqlTelegramBusinessTextInboxProjector,
     TelegramBusinessTextInboxConflictError,

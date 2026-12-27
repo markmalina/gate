@@ -9,9 +9,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from app.application.mcp_inbox import get_reply_context
 from app.application.reply_sends import ReplySendError
 from app.infrastructure import reply_sends, reply_sequence_state
+from app.infrastructure.mcp_inbox import get_reply_context
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.reply_sequence_state import scoped_sequence_status
 from app.infrastructure.reply_sequences import SqlReplySequenceWriter

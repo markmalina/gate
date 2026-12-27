@@ -10,12 +10,12 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from app.api import telegram_ingress
-from app.application.mcp_inbox import get_reply_context
 from app.application.reply_drafts import ReplyDraftError, SaveReplyDraftService
 from app.application.reply_sends import ReplySendError
 from app.application.telegram_processing import AcceptTelegramReceiptCommand, TelegramReceiptError
 from app.core.telegram_connectors import TelegramConnectorKey
 from app.infrastructure.dialog_snapshots import dialog_snapshot, mark_ingress_unavailable
+from app.infrastructure.mcp_inbox import get_reply_context
 from app.infrastructure.reply_drafts import SqlReplyDraftWriter
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.reply_sequences import SqlReplySequenceWriter

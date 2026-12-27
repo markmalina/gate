@@ -23,11 +23,11 @@ from app.api.mcp_telegram_voice import (
     _parse_latest_voice_transcript_selector,
     _voice_reply_context_tool_result,
 )
-from app.application.mcp_inbox import find_ru_business_reply_task, get_reply_context
 from app.application.telegram_ingress_identity import TELEGRAM_SAFE_PROVIDER_ID_MAX
 from app.application.telegram_replies import format_telegram_reply
 from app.core.config import Settings
 from app.core.mcp_security import Principal
+from app.infrastructure.mcp_inbox import find_ru_business_reply_task, get_reply_context
 from app.models.domain import MessageDirection
 
 _RU_BUSINESS_CHAT_SELECTOR_PREFIX = "ru:chat:"

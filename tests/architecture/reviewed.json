@@ -1,8 +1,5 @@
 {
-  "reverse": {
-    "app.application.mcp_inbox -> app.infrastructure.dialog_snapshots": "F3 · current dialog revision and history snapshot",
-    "app.application.mcp_inbox -> app.infrastructure.reply_sequence_state": "F3 · scoped sequence status inside inbox context"
-  },
+  "reverse": {},
   "type_reverse": [],
   "cycle": [
     "app.api.alpha_telegram_ingress -> app.api.telegram_ingress",
@@ -42,7 +39,6 @@
     "app.api.sprint18b_draft_ux_routes:ignore_errors",
     "app.api.sprint18b_draft_ux_routes:ruff: noqa",
     "app.api.sprint9_routes:ignore_errors",
-    "app.application.mcp_inbox:ignore_errors",
     "app.main:ruff: noqa",
     "app.services.telegram_webhook:ruff: noqa: i001,e501",
     "mypy:app.api.routes",
