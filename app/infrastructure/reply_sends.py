@@ -23,6 +23,7 @@ from app.application.reply_sends import (
     ReplySendResult,
     SendApprovedReplyCommand,
 )
+from app.application.telegram_ack import clean_success, matches_route, text_receipt_matches
 from app.application.telegram_emoji import match_emoji
 from app.application.telegram_formatting import (
     CAPTION_FORMAT_KEY,
@@ -40,7 +41,7 @@ from app.infrastructure.dialog_snapshots import (
     require_saved_dialog_snapshot,
 )
 from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer, stop_sequences
-from app.infrastructure.sequence_notice import failed_attempt, text_receipt_matches
+from app.infrastructure.sequence_notice import failed_attempt
 from app.models.domain import (
     Account,
     AuditLog,
@@ -339,7 +340,7 @@ class SqlTelegramReplySender:
                     text=context.draft_text,
                     business_connection_id=reservation.business_connection_id,
                 )
-            if telegram_result.get("ok") is not True:
+            if not clean_success(telegram_result):
                 raise RuntimeError("Telegram API did not confirm delivery")
             if context.media is None and _provider_message_id(telegram_result) is None:
                 raise RuntimeError("Telegram API did not return a confirmed message id")
@@ -352,6 +353,8 @@ class SqlTelegramReplySender:
                     chat_id=context.target_chat_id,
                     business_connection_id=reservation.business_connection_id,
                     text=context.formatting.text if context.formatting else context.draft_text,
+                    sender_id=context.account_telegram_user_id,
+                    entities=context.formatting.entities if context.formatting else (),
                 )
             ):
                 raise RuntimeError("telegram_text_ack_mismatch")
@@ -2483,7 +2486,10 @@ def _validate_rich_provider_result(
         type(message.get("message_id")) is not int
         or message["message_id"] < 1
         or not isinstance(chat, dict)
-        or str(chat.get("id")) != context.target_chat_id
+        or not matches_route(
+            message, chat_id=context.target_chat_id, business_connection_id=business_connection_id,
+            sender_id=context.account_telegram_user_id if "from" in message else None,
+        )
         or not isinstance(rich, dict)
         or not isinstance(rich.get("blocks"), list)
         or not rich["blocks"]
@@ -2511,7 +2517,10 @@ def _validate_document_provider_result(
     document = message.get("document")
     if (
         not isinstance(chat, dict)
-        or str(chat.get("id")) != context.target_chat_id
+        or not matches_route(
+            message, chat_id=context.target_chat_id, business_connection_id=business_connection_id,
+            sender_id=context.account_telegram_user_id if "from" in message else None,
+        )
         or not isinstance(document, dict)
         or not isinstance(document.get("file_id"), str)
         or not document.get("file_id")
@@ -2584,7 +2593,7 @@ def _assess_media_provider_result(
     seen: set[int] = set()
     expected_count = media["expected_message_count"]
     cardinality_matches = len(raw_messages) == expected_count
-    complete = result.get("ok") is True and cardinality_matches
+    complete = clean_success(result) and cardinality_matches
     group_ids: set[str] = set()
     ordered_ids: list[int] = []
     for index, message in enumerate(raw_messages):
@@ -2597,7 +2606,11 @@ def _assess_media_provider_result(
             type(message_id) is int
             and message_id > 0
             and isinstance(chat, dict)
-            and str(chat.get("id")) == context.target_chat_id
+            and matches_route(
+                message, chat_id=context.target_chat_id,
+                business_connection_id=business_connection_id,
+                sender_id=context.account_telegram_user_id,
+            )
             and message.get("business_connection_id") == business_connection_id
         )
         if not valid_route or message_id in seen:

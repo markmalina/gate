@@ -4,7 +4,9 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tomllib
 from importlib import import_module, metadata, util
@@ -85,6 +87,19 @@ def check_dependencies(profile, source):
         raise RuntimeError("Missing media tools")
 
 
+def check_postgres(major):
+    for tool in ("postgres", "pg_dump", "pg_restore", "initdb", "pg_ctl"):
+        location = shutil.which(tool)
+        if not location:
+            raise RuntimeError(f"Missing PostgreSQL {major} {tool}")
+        # Debian client commands may resolve to pg_wrapper. Probe the actual PATH.
+        result = subprocess.run(
+            [location, "--version"], capture_output=True, text=True, timeout=5, check=True
+        )
+        if not re.match(rf"^{tool} \(PostgreSQL\) {major}(?:\.|\s|$)", result.stdout):
+            raise RuntimeError(f"Unexpected PostgreSQL version for {tool}, expected {major}")
+
+
 async def probe(profile, root, source):
     recovery = profile.startswith("recovery-")
     if source or profile != "contact":
@@ -93,11 +108,7 @@ async def probe(profile, root, source):
     if recovery:
         load("run:main")
         if not source:
-            major = profile.split("-")[1]
-            for tool in ("postgres", "pg_dump", "pg_restore", "initdb", "pg_ctl"):
-                location = shutil.which(tool)
-                if not location or f"/postgresql/{major}/" not in str(Path(location).resolve()):
-                    raise RuntimeError(f"Missing PostgreSQL {major} {tool}")
+            check_postgres(profile.split("-")[1])
         return ["run:main"]
     if profile == "personal-s2":
         for module in ENROLLMENT:

@@ -26,6 +26,7 @@ from app.application.acceptance_plan import (
     require,
 )
 from app.application.acceptance_trial import render_trial, validate_trial
+from app.application.telegram_ack import clean_success, text_receipt_matches
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.infrastructure import acceptance_ledger as ledger
@@ -145,7 +146,7 @@ class Notice:
     owner: int
 
     def confirmed(self, response: object) -> bool:
-        if not isinstance(response, dict) or response.get("ok") is not True:
+        if not isinstance(response, dict) or not clean_success(response):
             return False
         msg = response.get("result")
         if not isinstance(msg, dict) or not isinstance(msg.get("chat"), dict):
@@ -158,6 +159,9 @@ class Notice:
             and type(chat.get("id")) is int
             and chat["id"] == self.owner
             and msg.get("text") == NOTICE
+            and text_receipt_matches(
+                msg, chat_id=str(self.owner), business_connection_id=None, text=NOTICE,
+            )
             and "business_connection_id" not in msg
         )
 
