@@ -225,13 +225,18 @@ jobs:
       - name: Alembic downgrade
         run: alembic downgrade base
       - name: Docker build
-        run: docker build -t gate:ci .
+        run: git archive HEAD | docker build -t gate:ci -
       - name: Assert web container runs unprivileged
         run: docker run --rm --entrypoint sh gate:ci -c 'test "$(id -u)" -ne 0'
       - name: Contact sync Docker build
-        run: docker build -f Dockerfile.contact-sync -t gate-contact-sync:ci .
+        run: git archive HEAD | docker build -f Dockerfile.contact-sync -t gate-contact-sync:ci -
       - name: Assert contact sync container runs unprivileged
         run: docker run --rm --entrypoint sh gate-contact-sync:ci -c 'test "$(id -u)" -ne 0'
+
+      - name: Gate offline startup checks for web, contact, personal S2 and recovery
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/check_gate_images.sh
 
   windows-enrollment:
     runs-on: windows-latest
