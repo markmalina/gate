@@ -17,8 +17,14 @@ from sqlalchemy import case, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.watch_source import PATH, SOURCE_LIMIT, timestamp
 from app.core.config import Settings
 from app.core.watch_diary import diary_issue_number, diary_issue_url
+from app.infrastructure.dropbox_audio import (
+    DropboxCallWorkerError,
+    _refresh_access_token,
+    _verify_account_id,
+)
 from app.infrastructure.watch_voice_github import MarkInboxClient, WatchVoiceError, marker
 from app.infrastructure.watch_voice_recovery import _utc
 from app.models.watch_voice import (
@@ -27,12 +33,6 @@ from app.models.watch_voice import (
     WatchEarlyRejection,
     WatchVoiceNote,
 )
-from app.worker.dropbox_calls import (
-    DropboxCallWorkerError,
-    _refresh_access_token,
-    _verify_account_id,
-)
-from app.worker.watch_voice import PATH, SOURCE_LIMIT, timestamp
 
 _EXTENSIONS = {".m4a", ".mp4", ".mp3", ".wav", ".ogg", ".webm", ".flac"}
 

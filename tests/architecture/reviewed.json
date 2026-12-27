@@ -1,14 +1,7 @@
 {
   "reverse": {
     "app.application.mcp_inbox -> app.infrastructure.dialog_snapshots": "F3 · current dialog revision and history snapshot",
-    "app.application.mcp_inbox -> app.infrastructure.reply_sequence_state": "F3 · scoped sequence status inside inbox context",
-    "app.infrastructure.audio_original -> app.worker.dropbox_calls": "F4 · verify account and refresh access before reading an original",
-    "app.infrastructure.watch_voice_actions -> app.worker.dropbox_calls": "F4 · shared account and refresh checks",
-    "app.infrastructure.watch_voice_actions -> app.worker.watch_voice": "F4 · Watch processing helpers",
-    "app.infrastructure.watch_voice_early_cards -> app.worker.dropbox_calls": "F4 · metadata lookup and worker error translation",
-    "app.infrastructure.watch_voice_early_cards -> app.worker.watch_voice": "F4 · source limit, path and timestamps",
-    "app.infrastructure.watch_voice_post_payment -> app.worker.watch_voice": "F4 · continue delivery after payment",
-    "app.infrastructure.watch_voice_recovery -> app.worker.watch_voice": "F4 · recovery of interrupted Watch items"
+    "app.application.mcp_inbox -> app.infrastructure.reply_sequence_state": "F3 · scoped sequence status inside inbox context"
   },
   "type_reverse": [],
   "cycle": [
@@ -571,10 +564,6 @@
     "app.services.telegram.TelegramClient.send_rich_message:blocks:nested",
     "app.services.telegram.TelegramClient.send_rich_message:return:nested",
     "app.worker.audio_inventory.inventory:return:nested",
-    "app.worker.watch_voice.note_scope:return:nested",
-    "app.worker.watch_voice.operational_status:return:nested",
-    "app.worker.watch_voice.source_entry:return:nested",
-    "app.worker.watch_voice.store_entry:entry:nested",
     "app.worker.watch_voice_observe.observe:return:nested",
     "app.worker.watch_voice_scheduler.read_status:return:nested"
   ]

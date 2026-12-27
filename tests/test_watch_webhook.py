@@ -12,6 +12,7 @@ from app.api.deps import get_db_session
 from app.api.dropbox_call_routes import router
 from app.core.config import get_settings
 from app.infrastructure import watch_voice_early_cards as early
+from app.infrastructure import watch_voice_operations as watch_voice
 from app.infrastructure.watch_app_auth import WatchAppInstallation
 from app.infrastructure.watch_voice_github import GithubReceipt, WatchVoiceError
 from app.models.domain import DropboxCallInboxState
@@ -21,7 +22,7 @@ from app.models.watch_voice import (
     WatchEarlyRejection,
     WatchVoiceNote,
 )
-from app.worker import watch_voice, watch_webhook, watch_webhook_archive
+from app.worker import watch_webhook, watch_webhook_archive
 from app.worker.dropbox_calls import DropboxCallWorkerError
 from fastapi import FastAPI
 from pydantic import SecretStr

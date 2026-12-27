@@ -3,12 +3,12 @@ from datetime import UTC, datetime, timedelta
 from json import dumps
 
 from app.core.config import Settings
+from app.infrastructure import watch_voice_operations as watch_voice
 from app.infrastructure.openai_transcription import (
     WATCH_BENCHMARK_MAX_SECONDS,
     WATCH_BENCHMARK_SHA256,
 )
 from app.models.watch_voice import WatchVoiceNote
-from app.worker import watch_voice
 from app.worker import watch_webhook_transcription as worker
 from pydantic import SecretStr
 from sqlalchemy import event, update

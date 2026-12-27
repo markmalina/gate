@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
+from app.infrastructure import watch_voice_operations as commands
 from app.infrastructure.watch_voice_github import WatchVoiceError
 from app.models.billing import BillingBudgetReservationModel, BillingEntitlementModel
 from app.models.canonical import Workspace
@@ -22,7 +23,6 @@ from app.models.watch_voice import (
     WatchVoiceRecoveryClaim,
     WatchWorkText,
 )
-from app.worker import watch_voice as worker
 
 RECOVERY_ERRORS = {
     "openai_transcription_rate_limited",  # legacy429; actual quota proven separately
@@ -67,19 +67,19 @@ async def recover_note(
         async with factory() as session, session.begin():
             note: WatchVoiceNote | None = await session.scalar(
                 select(WatchVoiceNote)
-                .where(WatchVoiceNote.id == binding["event_id"], *worker.note_scope(settings))
+                .where(WatchVoiceNote.id == binding["event_id"], *commands.note_scope(settings))
                 .with_for_update()
             )
             if (
                 note is None
                 or note.sha256 != binding["expected_audio_sha256"]
-                or not 0 < note.size_bytes <= worker.RECOVERY_SOURCE_LIMIT
+                or not 0 < note.size_bytes <= commands.RECOVERY_SOURCE_LIMIT
                 or note.data is None
                 or len(note.data) != note.size_bytes
                 or hashlib.sha256(note.data).hexdigest() != note.sha256
-                or not note.source_path.casefold().startswith(worker.PATH.casefold() + "/")
+                or not note.source_path.casefold().startswith(commands.PATH.casefold() + "/")
                 or note.duration_seconds is None
-                or not 0 < note.duration_seconds <= worker.MAX_DURATION
+                or not 0 < note.duration_seconds <= commands.MAX_DURATION
             ):
                 raise WatchVoiceError("watch_voice_recovery_source_mismatch")
             if await session.get(WatchWorkText, note.id) is not None:
@@ -125,7 +125,7 @@ async def recover_note(
                         update(WatchVoiceNote)
                         .where(
                             WatchVoiceNote.id == note.id,
-                            *worker.note_scope(settings),
+                            *commands.note_scope(settings),
                             WatchVoiceNote.sha256 == binding["expected_audio_sha256"],
                             WatchVoiceNote.transcription_state == "transcribed",
                             WatchVoiceNote.delivery_state == "sending",
@@ -225,7 +225,7 @@ async def recover_note(
             winner = await session.get(WatchVoiceRecoveryClaim, binding["event_id"])
             note = await session.scalar(
                 select(WatchVoiceNote).where(
-                    WatchVoiceNote.id == binding["event_id"], *worker.note_scope(settings)
+                    WatchVoiceNote.id == binding["event_id"], *commands.note_scope(settings)
                 )
             )
         if (
@@ -236,7 +236,7 @@ async def recover_note(
         ):
             raise WatchVoiceError("watch_voice_recovery_claim_unavailable") from None
         return note
-    await worker.transcribe_claimed_note(settings, factory, http, note, recovery=True)
+    await commands.transcribe_claimed_note(settings, factory, http, note, recovery=True)
     async with factory() as session, session.begin():
         current = await session.get(WatchVoiceNote, note.id)
         claim = await session.get(WatchVoiceRecoveryClaim, note.id)

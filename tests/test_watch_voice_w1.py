@@ -456,7 +456,7 @@ def test_repeat_jti_and_concurrent_fresh_runs_keep_cas_barriers(tmp_path, monkey
 def test_expiry_after_admitted_stt_does_not_start_publication(tmp_path, monkeypatch):
     async def run():
         async with setup(tmp_path, monkeypatch) as env:
-            original = actions.worker.TelegramVoiceTranscriptionService
+            original = actions.commands.TelegramVoiceTranscriptionService
 
             class Clock(datetime):
                 @classmethod
@@ -469,7 +469,7 @@ def test_expiry_after_admitted_stt_does_not_start_publication(tmp_path, monkeypa
                     monkeypatch.setattr(w1, "datetime", Clock)
                     return result
 
-            monkeypatch.setattr(actions.worker, "TelegramVoiceTranscriptionService", Delayed)
+            monkeypatch.setattr(actions.commands, "TelegramVoiceTranscriptionService", Delayed)
             assert (await invoke(env))["result"] == "deferred"
             assert env.world.provider_calls == 1 and env.world.posts == 0
             assert (
@@ -594,7 +594,7 @@ def test_w1_retains_private_mark_preflight(tmp_path, monkeypatch, attribute):
 def test_started_claim_is_committed_before_synthetic_stt(tmp_path, monkeypatch):
     async def run():
         async with setup(tmp_path, monkeypatch) as env:
-            original = actions.worker.TelegramVoiceTranscriptionService
+            original = actions.commands.TelegramVoiceTranscriptionService
 
             class Observed(original):
                 async def transcribe(self, command):
@@ -604,7 +604,7 @@ def test_started_claim_is_committed_before_synthetic_stt(tmp_path, monkeypatch):
                         assert note.attempted_at is not None
                     return await super().transcribe(command)
 
-            monkeypatch.setattr(actions.worker, "TelegramVoiceTranscriptionService", Observed)
+            monkeypatch.setattr(actions.commands, "TelegramVoiceTranscriptionService", Observed)
             assert (await invoke(env))["delivered"] == 1
             assert env.world.provider_calls == env.world.posts == 1
             no_dropbox(env)

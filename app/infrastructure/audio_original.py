@@ -9,9 +9,9 @@ import httpx
 
 from app.application.telegram_voice_transcription import MAX_SOURCE_AUDIO_BYTES
 from app.core.config import DROPBOX_CALL_INBOX_PATH, Settings
+from app.infrastructure.dropbox_audio import _refresh_access_token, _verify_account_id
 from app.models.domain import PhoneCallRecording, TelegramVoiceArchive
 from app.models.watch_voice import WatchVoiceNote
-from app.worker.dropbox_calls import _refresh_access_token, _verify_account_id
 
 Archive = PhoneCallRecording | TelegramVoiceArchive | WatchVoiceNote
 API = "https://api.dropboxapi.com/2/files/"

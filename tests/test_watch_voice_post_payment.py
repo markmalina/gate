@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from app.infrastructure import watch_voice_operations as worker
 from app.infrastructure.watch_voice_actions import bound_settings, validate_binding
 from app.infrastructure.watch_voice_github import WatchVoiceError
 from app.infrastructure.watch_voice_post_payment import (
@@ -21,7 +22,6 @@ from app.models.watch_voice import (
     WatchVoicePostPaymentClaim,
     WatchVoiceRecoveryClaim,
 )
-from app.worker import watch_voice as worker
 from sqlalchemy import select
 
 from test_watch_voice import database

@@ -19,6 +19,7 @@ from app.application.telegram_voice_transcription import (
     TelegramVoiceOutcome,
 )
 from app.core.config import Settings
+from app.infrastructure import watch_voice_operations as worker
 from app.infrastructure.watch_voice_github import (
     MarkInboxClient,
     WatchVoiceError,
@@ -30,7 +31,6 @@ from app.models.watch_voice import (
     WatchVoiceCursor,
     WatchVoiceNote,
 )
-from app.worker import watch_voice as worker
 from app.worker.dropbox_calls import DropboxCallWorkerError
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
