@@ -29,21 +29,24 @@ def anyio_backend():
 
 
 @pytest.fixture
-async def prepared(trial):  # noqa: F811
+async def prepared(trial, request):  # noqa: F811
     sessions, _, _, payload = trial
     async with sessions.begin() as s:
         task = (await s.scalars(select(ReplyTask))).one()
         await s.execute(update(Conversation).values(last_inbound_at=datetime.now(UTC)))
-        draft = await SaveReplyDraftService(SqlReplyDraftWriter(s)).execute(
-            SaveReplyDraftCommand(
-                principal=OWNER,
-                task_id=task.id,
-                text=synthetic_text(TASK, 1),
-                expected_context_snapshot="77",
+        ids = []
+        for pos in range(1, getattr(request, "param", 1) + 1):
+            draft = await SaveReplyDraftService(SqlReplyDraftWriter(s)).execute(
+                SaveReplyDraftCommand(
+                    principal=OWNER,
+                    task_id=task.id,
+                    text=synthetic_text(TASK, pos),
+                    expected_context_snapshot="77",
+                )
             )
-        )
+            ids.append(draft.draft_id)
     async with sessions.begin() as s:
-        execution, preview = await run.prepare(s, OWNER, (draft.draft_id,))
+        execution, preview = await run.prepare(s, OWNER, tuple(ids))
     assert execution.plan.fingerprint() in preview
 
     async def ingress(number, command, identity=10101):

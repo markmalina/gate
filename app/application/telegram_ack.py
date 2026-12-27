@@ -1,6 +1,6 @@
 """Contradictory Bot API evidence must never authorize success or a second dispatch."""
 
-from typing import Any
+from collections.abc import Mapping
 
 _AUTO = {"mention", "hashtag", "cashtag", "bot_command", "url", "email", "phone_number"}
 _OTHER_CONTENT = {
@@ -36,7 +36,7 @@ def clean_success(response: object) -> bool:
 
 
 def matches_route(
-    message: dict[str, Any],
+    message: Mapping[str, object],
     *,
     chat_id: str,
     business_connection_id: str | None,
@@ -69,7 +69,7 @@ def text_receipt_matches(
     business_connection_id: str | None,
     text: str,
     sender_id: int | None = None,
-    entities: tuple[dict[str, Any], ...] = (),
+    entities: tuple[Mapping[str, object], ...] = (),
 ) -> bool:
     if (
         not isinstance(message, dict)

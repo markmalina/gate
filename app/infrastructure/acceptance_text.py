@@ -34,6 +34,8 @@ from app.infrastructure.dialog_snapshots import (
     require_dialog_snapshot,
 )
 from app.infrastructure.reply_sends import SqlTelegramReplySender, _runtime_send_enabled
+from app.models.alpha import AgentInstallationModel
+from app.models.canonical import Dialog, TransportConnector, Workspace
 from app.models.domain import (
     DEFAULT_PROJECT_ID,
     TELEGRAM_MARK_RU_ACCOUNT_ID,
@@ -107,6 +109,21 @@ async def _pair(session: AsyncSession) -> dict[UUID, _Owner]:
         and len({owner.connection for owner in result.values()}) == 2,
         "owner_pair_unavailable",
     )
+    # Check both sides. A Business send may also arrive on the owner's
+    # other connection. Never opt a bound dialog into a synthetic run.
+    binding = await session.scalar(
+        select(AgentInstallationModel.id)
+        .join(Dialog, Dialog.id == AgentInstallationModel.dialog_id)
+        .join(TransportConnector, TransportConnector.id == Dialog.connector_id)
+        .join(Workspace, Workspace.id == Dialog.workspace_id)
+        .where(
+            Workspace.key == _SCOPE.workspace_id,
+            Dialog.provider_dialog_id.in_([str(o.identity) for o in result.values()]),
+            TransportConnector.connector_kind == "telegram_business",
+            AgentInstallationModel.state == "active",
+        ).limit(1)
+    )
+    require(binding is None, "agent_bound")
     return result
 
 
