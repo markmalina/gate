@@ -166,6 +166,22 @@ def _bound_media(
     package = context.media
     if not package or not isinstance(media, dict):
         return None
+    if "attempt_id" not in media:
+        # Before dialog snapshots the receipt was an empty, package-bound
+        # template plus a single provider ID, without positional assignments.
+        # The authoritative SENT attempt must corroborate that exact ID.
+        provider = attempt.provider_message_id
+        if (
+            "context_snapshot" not in package["snapshot"]
+            and attempt.status == SendAttemptStatus.SENT.value
+            and isinstance(provider, str)
+            and provider.isascii() and provider.isdecimal() and not provider.startswith("0")
+        ):
+            historical = empty_media_receipt(package, attempt.status)
+            historical["provider_message_ids"] = [provider]
+            if media == historical:
+                return historical
+        return None
     ids = media.get("provider_message_ids")
     count = media.get("confirmed_message_count")
     items = media.get("items")

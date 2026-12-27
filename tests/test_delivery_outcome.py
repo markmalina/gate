@@ -93,3 +93,23 @@ def test_short_album_ack_is_partial_without_guessing_positions():
         replay = sender._attempt_result(attempt=attempt, context=context, idempotent_replay=True)
         assert replay.media == empty_media_receipt(context.media, "unknown")
         assert not replay.sent and replay.status == "unknown"
+
+
+def test_historical_id_needs_the_exact_legacy_shape_and_the_durable_sent_attempt():
+    from app.application.reply_receipt import _bound_media
+
+    context = _media_context()
+    attempt = _attempt(context, "sent")
+    historical = empty_media_receipt(context.media, "sent")
+    historical["provider_message_ids"] = ["17"]
+    assert _bound_media(attempt, context, historical) == historical
+    for changes in (
+        {"attempt_id": None}, {"attempt_id": "unrelated"},
+        {"provider_message_ids": ["18"]}, {"provider_message_ids": ["17", "18"]},
+        {"package_id": "other"}, {"package_sha256": "other"}, {"confirmed_message_count": 1},
+    ):
+        assert _bound_media(attempt, context, historical | changes) is None
+    for status in ("unknown", "failed", "sending", "reserved"):
+        assert _bound_media(replace(attempt, status=status), context, historical) is None
+    context.media["snapshot"]["context_snapshot"] = "modern"
+    assert _bound_media(attempt, context, historical) is None
