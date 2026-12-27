@@ -292,6 +292,7 @@ async def get_reply_context(
     limit: int,
     cursor: str | None = None,
     dialog_events_cursor: str | None = None,
+    principal_subject: str | None = None,
 ) -> JsonObject | None:
     """Return a scoped text+voice chronology with stable keyset pagination."""
 
@@ -741,7 +742,9 @@ async def get_reply_context(
         )
     from app.infrastructure.reply_sequence_state import scoped_sequence_status
 
-    content["reply_sequences"] = await scoped_sequence_status(session, scope=scope, task_id=task.id)
+    content["reply_sequences"] = await scoped_sequence_status(
+        session, scope=scope, task_id=task.id, principal_subject=principal_subject,
+    )
     content.update(
         {
             "context_snapshot": final_snapshot if context_ready else None,

@@ -2581,6 +2581,7 @@ async def _dialog_context_error_result(
         if task_id is not None:
             current_context = await get_reply_context(
                 session=session, scope=principal.access_scope, task_id=task_id, limit=30,
+                principal_subject=principal.subject,
             )
     except Exception:
         # A failed context read cannot turn a refusal into a send or leak DB details.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
@@ -15,6 +15,20 @@ QUEUE_SEQUENCE_SCOPE = "gate:messages:send"
 SEQUENCE_INTERVAL_SECONDS = 60
 MIN_SEQUENCE_DRAFTS = 2
 MAX_SEQUENCE_DRAFTS = 50
+
+
+def next_sequence_time(
+    scheduled_at: datetime, *, previous_finished_at: datetime | None = None,
+    continuation_at: datetime | None = None, interval_seconds: int = SEQUENCE_INTERVAL_SECONDS,
+) -> datetime:
+    """Combine the appointment, inherited deadline and confirmed predecessor."""
+    earliest = scheduled_at
+    if previous_finished_at is not None:
+        gap = timedelta(seconds=max(SEQUENCE_INTERVAL_SECONDS, interval_seconds))
+        earliest = max(earliest, previous_finished_at + gap)
+    if continuation_at is not None:
+        earliest = max(earliest, continuation_at)
+    return earliest
 
 
 class ReplySequenceError(Exception):

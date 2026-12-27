@@ -28,6 +28,7 @@ from app.api.routes import router
 from app.api.sprint12_routes import router as sprint12_router
 from app.api.telegram_ingress import include_telegram_ingress
 from app.application.worker_health import (
+    REPLY_SEQUENCE_NOTICE,
     REPLY_SEQUENCE_WORKER,
     TELEGRAM_WORKER,
     WorkerHealthRegistry,
@@ -43,6 +44,7 @@ from app.infrastructure.beta_space import reconcile_beta_katya_space_binding
 from app.infrastructure.database import DatabaseRuntime, database_runtime_lifespan
 from app.infrastructure.openai_project_budget import ProjectBudget, bind_project_budget
 from app.infrastructure.readiness import build_readiness_service
+from app.infrastructure.sequence_notice import generation as notice_generation
 from app.services.telegram import TelegramClient, build_telegram_http_client
 from app.services.telegram_alpha_webhook import (
     reconcile_alpha_telegram_webhook_with_retries,
@@ -288,6 +290,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     worker_health.register(
         REPLY_SEQUENCE_WORKER,
         enabled=reply_sequence_worker_enabled,
+    )
+    worker_health.register(
+        REPLY_SEQUENCE_NOTICE,
+        enabled=reply_sequence_worker_enabled and notice_generation() is not None,
     )
     _app.state.worker_health_registry = worker_health
     async with database_runtime_lifespan(settings.database_url) as database_runtime:

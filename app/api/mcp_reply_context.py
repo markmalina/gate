@@ -201,6 +201,7 @@ async def _get_reply_context_tool_result(
         context = await get_reply_context(
             session=session,
             scope=principal.access_scope,
+            principal_subject=principal.subject,
             task_id=task_id,
             limit=_bounded_limit(arguments.get("limit"), default=20, maximum=100),
             cursor=raw_cursor,

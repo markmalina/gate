@@ -212,8 +212,8 @@ def _row(
 ) -> _SequenceRow:
     return _SequenceRow(
         draft_id=uuid4(),
-        task_id=uuid4(),
-        conversation_id=uuid4(),
+        task_id=UUID(int=101),
+        conversation_id=UUID(int=102),
         sequence_id=sequence_id,
         position=position,
         state="scheduled",

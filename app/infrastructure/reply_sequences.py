@@ -18,6 +18,7 @@ from app.application.reply_sequences import (
     QueuedReplySequence,
     QueuedReplySequenceItem,
     ReplySequenceError,
+    next_sequence_time,
     validate_sequence_draft_ids,
     validate_sequence_payload_digests,
 )
@@ -246,7 +247,7 @@ class SqlReplySequenceWriter:
                 command, sequence_id=sequence_id, drafts=[draft for draft, *_ in ordered],
             )
         queued_at = self._now or datetime.now(UTC)
-        first_due = max(queued_at, deadline) if deadline else queued_at
+        first_due = next_sequence_time(queued_at, continuation_at=deadline)
         items: list[QueuedReplySequenceItem] = []
         for position, (draft, *_rest) in enumerate(ordered):
             scheduled_at = first_due + timedelta(seconds=position * command.interval_seconds)

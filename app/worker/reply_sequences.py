@@ -6,11 +6,11 @@ import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.reply_sends import (
@@ -18,14 +18,19 @@ from app.application.reply_sends import (
     SendApprovedReplyCommand,
     SendApprovedReplyService,
 )
-from app.application.worker_health import REPLY_SEQUENCE_WORKER, WorkerHealthReporter
+from app.application.reply_sequences import next_sequence_time
+from app.application.worker_health import (
+    REPLY_SEQUENCE_NOTICE,
+    REPLY_SEQUENCE_WORKER,
+    WorkerHealthReporter,
+)
 from app.core.config import Settings
 from app.core.mcp_security import AccessScope, Principal
 from app.infrastructure.dialog_snapshots import dialog_snapshot
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer
 from app.infrastructure.reply_sequences import SEQUENCE_CONTEXT_KEY
-from app.infrastructure.sequence_notice import dispatch_notice, record_stop
+from app.infrastructure.sequence_notice import dispatch_notice, generation, record_stop
 from app.models.domain import (
     AuditLog,
     Conversation,
@@ -190,8 +195,14 @@ async def _discover_sequence_rows(
     async with session_factory() as session:
         # Select whole journals, never a page of individual positions.
         meta = ReplyDraft.prompt_context[SEQUENCE_CONTEXT_KEY]
-        sequence_id = meta["id"].as_string()
-        active = select(sequence_id).where(
+        # A UUID collision in a different approval must neither hide a ready
+        # item nor pull a closed or unrelated journal into this selection.
+        journal = (
+            ReplyDraft.account_id, ReplyDraft.project_id, ReplyDraft.conversation_id,
+            ReplyDraft.reply_task_id, meta["workspace_id"].as_string(),
+            meta["principal_subject"].as_string(), meta["id"].as_string(),
+        )
+        active = select(*journal).where(
             meta["state"].as_string() == "scheduled",
             meta["dispatch_mode"].as_string().is_distinct_from("work"),
         )
@@ -207,7 +218,7 @@ async def _discover_sequence_rows(
                 SendAttempt.finished_at.label("attempt_finished_at"),
             )
             .outerjoin(SendAttempt, SendAttempt.reply_draft_id == ReplyDraft.id)
-            .where(sequence_id.in_(active))
+            .where(tuple_(*journal).in_(active))
             .order_by(ReplyDraft.created_at, ReplyDraft.id)
         )
         for raw in result.mappings():
@@ -285,13 +296,19 @@ def _due_items(
     *,
     now: datetime,
 ) -> tuple[_DueSequenceItem, ...]:
-    groups: dict[str, list[_SequenceRow]] = {}
+    groups: dict[tuple[UUID, UUID, UUID, UUID, str, str, str], list[_SequenceRow]] = {}
     for row in rows:
-        groups.setdefault(row.sequence_id, []).append(row)
+        journal = (
+            row.account_id, row.project_id, row.conversation_id, row.task_id,
+            row.workspace_id, row.principal_subject, row.sequence_id,
+        )
+        groups.setdefault(journal, []).append(row)
 
     candidates: list[tuple[datetime, _SequenceRow]] = []
     for sequence_rows in groups.values():
         ordered = sorted(sequence_rows, key=lambda row: row.position)
+        if any(row.position != index for index, row in enumerate(ordered)):
+            continue
         candidate: _SequenceRow | None = None
         previous_finished_at: datetime | None = None
         blocked = False
@@ -312,12 +329,10 @@ def _due_items(
             break
         if blocked or candidate is None:
             continue
-        earliest = candidate.scheduled_at
-        if previous_finished_at is not None:
-            earliest = max(
-                earliest,
-                previous_finished_at + timedelta(seconds=candidate.interval_seconds),
-            )
+        earliest = next_sequence_time(
+            candidate.scheduled_at, previous_finished_at=previous_finished_at,
+            interval_seconds=candidate.interval_seconds,
+        )
         if now < earliest:
             continue
         candidates.append((earliest, candidate))
@@ -390,14 +405,28 @@ async def _record_sequence_outcome(
             workspace_id=item.workspace_id, account_ids=frozenset({item.account_id}),
             project_ids=frozenset({item.project_id}),
         ), conversation=conversation, lock=True)
+        meta = ReplyDraft.prompt_context[SEQUENCE_CONTEXT_KEY]
         result = await session.execute(
             select(ReplyDraft).where(
                 ReplyDraft.account_id == item.account_id,
-                ReplyDraft.prompt_context[SEQUENCE_CONTEXT_KEY]["id"].as_string()
-                == item.sequence_id,
+                ReplyDraft.project_id == item.project_id,
+                ReplyDraft.conversation_id == item.conversation_id,
+                ReplyDraft.reply_task_id == item.task_id,
+                meta["workspace_id"].as_string() == item.workspace_id,
+                meta["principal_subject"].as_string() == item.principal_subject,
+                meta["id"].as_string() == item.sequence_id,
+                meta["expected_account"].as_string() == item.expected_account,
+                meta["expected_recipient_chat_id"].as_string() == item.expected_recipient_chat_id,
+                meta["dispatch_mode"].as_string().is_distinct_from("work"),
             ).order_by(ReplyDraft.id).with_for_update()
         )
         drafts = result.scalars().all()
+        if not any(
+            row.id == item.draft_id
+            and row.prompt_context[SEQUENCE_CONTEXT_KEY].get("position") == item.position
+            for row in drafts
+        ):
+            return
         for draft in drafts:
             context = dict(draft.prompt_context or {})
             metadata = context.get(SEQUENCE_CONTEXT_KEY)
@@ -453,6 +482,7 @@ async def run_reply_sequence_worker_loop(
 ) -> None:
     """Poll durable schedules; cancellation is owned by the application lifespan."""
 
+    monitor_notice = generation() is not None
     while settings.gate_reply_sequence_worker_enabled:
         try:
             sent = await run_reply_sequence_once(
@@ -480,5 +510,15 @@ async def run_reply_sequence_worker_loop(
         try:
             await dispatch_notice(session_factory, telegram, settings)
         except Exception:
+            if monitor_notice and health_reporter is not None:
+                health_reporter.record_failure(
+                    REPLY_SEQUENCE_NOTICE, error_code="sequence_notice_dispatch_failed",
+                    observed_at=datetime.now(UTC),
+                )
             logger.warning("Sequence notice unavailable, preserving the delivery latch")
+        else:
+            if monitor_notice and health_reporter is not None:
+                # The dispatcher completed a poll. Delivery is proven only by
+                # the durable item receipt, never by this heartbeat.
+                health_reporter.record_success(REPLY_SEQUENCE_NOTICE, observed_at=datetime.now(UTC))
         await asyncio.sleep(settings.gate_reply_sequence_poll_seconds)

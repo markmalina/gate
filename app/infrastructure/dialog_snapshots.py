@@ -263,7 +263,7 @@ async def require_saved_dialog_snapshot(
 ) -> None:
     context: dict[str, Any] = draft.prompt_context or {}
     sequence = context.get("reply_sequence")
-    own_messages, own_receipts = None, None
+    own_messages, own_receipts, predecessor = None, None, None
     if isinstance(sequence, dict):
         from app.infrastructure.reply_sequence_state import sequence_progress
 
@@ -275,7 +275,7 @@ async def require_saved_dialog_snapshot(
             context = draft.prompt_context or {}
         if await known_dialog_gap(session, scope=scope, conversation=conversation):
             raise ReplySendError(code="context_unavailable", message="known_ingress_gap")
-        own_messages, own_receipts = await sequence_progress(
+        own_messages, own_receipts, predecessor = await sequence_progress(
             session, draft=draft, current_attempt_id=current_attempt_id,
         )
     await require_dialog_snapshot(
@@ -290,7 +290,7 @@ async def require_saved_dialog_snapshot(
     if isinstance(sequence, dict):
         from app.infrastructure.reply_sequence_state import require_continuation_due
 
-        await require_continuation_due(session, draft)
+        await require_continuation_due(session, draft, previous_finished_at=predecessor)
 
 
 async def recent_dialog_events(

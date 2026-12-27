@@ -10,6 +10,7 @@ from typing import Literal, Protocol
 
 TELEGRAM_WORKER = "telegram"
 REPLY_SEQUENCE_WORKER = "reply_sequence"
+REPLY_SEQUENCE_NOTICE = "reply_sequence_notice"
 
 
 class WorkerRuntimeState(StrEnum):

@@ -177,6 +177,7 @@ class _Reservation:
     attempt: _AttemptSnapshot
     business_connection_id: str
     covered_task_ids: tuple[UUID, ...]
+    sequence_id: str | None = None
 
 
 class SqlTelegramReplySender:
@@ -191,6 +192,7 @@ class SqlTelegramReplySender:
         scheduled: ScheduledBinding | None = None,
     ) -> None:
         self._scheduled = scheduled
+        self._deferrable: _Reservation | None = None
         self._session = session
         self._telegram = telegram
         self._settings = settings
@@ -217,8 +219,9 @@ class SqlTelegramReplySender:
         if isinstance(reservation, ReplySendResult):
             return reservation
 
-        # A receipt can commit after reservation. Recheck again at dispatch;
-        # a proven refusal before HTTP is FAILED, never UNKNOWN or SENT.
+        # Only the creator of this fresh reservation may unwind a transient
+        # calendar refusal here. This branch is unreachable after transport
+        # entry, including a lost ACK, replay or cancellation.
         try:
             await self._admit_dispatch(command=command, reservation=reservation)
         except (ReplySendError, SQLAlchemyError, OSError, TimeoutError) as exc:
@@ -226,6 +229,20 @@ class SqlTelegramReplySender:
                 code="context_unavailable", message="authoritative_version_unavailable",
             )
             await self._session.rollback()
+            if refusal.code == "sequence_not_due":
+                self._deferrable = reservation
+                try:
+                    released = await self._defer_unstarted_sequence(command, reservation)
+                except (SQLAlchemyError, OSError, TimeoutError):
+                    await self._session.rollback()
+                    released = False
+                finally:
+                    self._deferrable = None
+                if not released:
+                    raise ReplySendError(
+                        code="context_unavailable", message="Check the reservation outcome",
+                    ) from exc
+                raise refusal from exc
             try:
                 await self._finalize_failure(
                     command=command, reservation=reservation,
@@ -399,6 +416,79 @@ class SqlTelegramReplySender:
                 provider_message_id=_provider_message_id(telegram_result),
                 media_evidence=assessment if reservation.context.media else None,
             )
+
+    async def _defer_unstarted_sequence(
+        self, command: SendApprovedReplyCommand, reservation: _Reservation,
+    ) -> bool:
+        """Undo only this call's pre-dispatch slot. Retain both audit events."""
+        from app.models.reply_media import ReplyMediaBudgetReservation, ReplyMediaExecutionBudget
+
+        # A durable SENDING row alone is never permission to re-open a draft.
+        # Consume the in-memory proof before the first await.
+        if self._deferrable is not reservation or not reservation.sequence_id:
+            return False
+        self._deferrable = None
+        context = reservation.context
+        if (context.media or context.document_sha256 or isinstance(context.formatting, RichPreview)
+                or command.draft_id != context.draft_id):
+            return False
+        async with self._session.begin():
+            await lock_dialog_ingress(self._session)
+            attempt = await self._session.scalar(
+                select(SendAttempt).where(SendAttempt.id == reservation.attempt.id)
+                .with_for_update().execution_options(populate_existing=True)
+            )
+            if (attempt is None or attempt.status != SendAttemptStatus.SENDING.value
+                    or attempt.provider_message_id is not None or attempt.finished_at is not None
+                    or attempt.error_code is not None or attempt.error_detail is not None
+                    or attempt.business_connection_id != reservation.business_connection_id
+                    or attempt.principal_subject != command.principal.subject
+                    or _snapshot_attempt(attempt) != reservation.attempt):
+                return False
+            self._validate_attempt_binding(attempt, context)
+            draft = await self._session.get(ReplyDraft, context.draft_id, populate_existing=True)
+            meta = draft.prompt_context.get("reply_sequence") if draft else None
+            if (not isinstance(meta, dict) or meta.get("state") != "scheduled"
+                    or meta.get("id") != reservation.sequence_id
+                    or meta.get("stop_reason")
+                    or meta.get("principal_subject") != command.principal.subject
+                    or meta.get("workspace_id") != command.principal.access_scope.workspace_id
+                    or meta.get("expected_account") != context.account_label
+                    or meta.get("expected_recipient_chat_id") != context.target_chat_id
+                    or (command.sequence_id and meta.get("id") != str(command.sequence_id))):
+                return False
+            if self._scheduled is not None and draft is not None:
+                self._scheduled.require_match(draft, command.principal)
+            if command.execution_id is not None:
+                row = (await self._session.execute(
+                    select(ReplyMediaBudgetReservation, ReplyMediaExecutionBudget)
+                    .join(ReplyMediaExecutionBudget)
+                    .where(
+                        ReplyMediaBudgetReservation.send_attempt_id == attempt.id,
+                        ReplyMediaBudgetReservation.expected_messages == 1,
+                        ReplyMediaExecutionBudget.execution_id == command.execution_id,
+                        ReplyMediaExecutionBudget.workspace_id
+                        == command.principal.access_scope.workspace_id,
+                        ReplyMediaExecutionBudget.principal_subject == command.principal.subject,
+                        ReplyMediaExecutionBudget.writes_reserved >= 1,
+                        ReplyMediaExecutionBudget.messages_reserved >= 1,
+                    ).with_for_update().execution_options(populate_existing=True)
+                )).one_or_none()
+                if row is None:
+                    return False
+                slot, budget = row
+                budget.writes_reserved -= 1
+                budget.messages_reserved -= 1
+                await self._session.delete(slot)
+                await self._session.flush()
+            self._session.add(AuditLog(
+                actor="gate", action="reply_sequence_pre_dispatch_deferred", bot_id=context.bot_id,
+                account_id=context.account_id, project_id=context.project_id,
+                metadata_={"attempt_id": str(attempt.id), "draft_id": str(context.draft_id),
+                           "sequence_id": meta["id"], "reason": "sequence_not_due"},
+            ))
+            await self._session.delete(attempt)
+        return True
 
     async def _require_no_pause(self, bot_id: UUID) -> None:
         # Keep retry_after across processes. Only a provider refusal can add
@@ -952,6 +1042,7 @@ class SqlTelegramReplySender:
             attempt=_snapshot_attempt(attempt),
             business_connection_id=probe.business_connection_id,
             covered_task_ids=covered_task_ids,
+            sequence_id=sequence.get("id") if isinstance(sequence, dict) else None,
         )
 
     async def _load_concurrent_replay(
