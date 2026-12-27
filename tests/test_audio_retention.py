@@ -847,7 +847,9 @@ async def _wait_for_wal_fixture(factory, *, seconds=5):
     be vacuuming catalogs after earlier test schemas were created and dropped.
     A concurrent writer is tested separately and deliberately does not wait.
     """
-    deadline = asyncio.get_running_loop().time() + seconds
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    quiet_since = None
     while True:
         async with factory() as s:
             # One transaction per observation. pg_stat_activity is snapshot based.
@@ -859,9 +861,15 @@ async def _wait_for_wal_fixture(factory, *, seconds=5):
                        EXISTS (SELECT FROM pg_stat_activity WHERE pid <> pg_backend_pid()
                                AND backend_xid IS NOT NULL)
             """))).one())
-        if not any(observed):
+        # A single gap between maintenance transactions is not a quiet window.
+        now = loop.time()
+        if any(observed):
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = now
+        elif now - quiet_since >= 0.25 and now <= deadline:
             return
-        if asyncio.get_running_loop().time() >= deadline:
+        if now >= deadline:
             raise TimeoutError(f"busy WAL fixture (backup,vacuum,cluster,index,writer): {observed}")
         await asyncio.sleep(0.05)
 
