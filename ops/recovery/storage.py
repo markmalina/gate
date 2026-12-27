@@ -206,14 +206,20 @@ class Dropbox:
             verify_parent(meta, binding)
             verify_stream(reply, dict(size=size, sha256=sha), None)
 
-    def inventory(self):
+    def inventory(self, *, sizes=False):
+        """Return revisions for retention, or file sizes for the read-only check."""
         items = {}
         page = self.rpc("files/list_folder", dict(path=self.root, recursive=False))
         while True:
             for entry in page["entries"]:
                 match = NAME.fullmatch(entry["name"])
                 if match and entry[".tag"] == "file":
-                    items.setdefault(match[1], {})[match[2]] = entry["rev"]
+                    group = items.setdefault(match[1], {})
+                    if sizes:
+                        require(match[2] not in group, "ambiguous object")
+                        group[match[2]] = entry.get("size")
+                    else:
+                        group[match[2]] = entry["rev"]
             if not page["has_more"]:
                 return items
             page = self.rpc("files/list_folder/continue", {"cursor": page["cursor"]})
@@ -282,12 +288,40 @@ def rotation_plan(inventory, now):
     return sorted(k for k in complete if k not in keep and now - complete[k] > timedelta(weeks=4))
 
 
-def freshness(inventory, now):
-    # External liveness signal only. Never use a filename to assert recovery.
-    stamps = [
-        datetime.strptime(k[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-        for k, entries in inventory.items()
-        if set(entries) == {"dump", "manifest", "verified"}
-    ]
-    require(stamps and timedelta(0) <= now - max(stamps) <= timedelta(days=7, hours=2), "stale")
-    return int((now - max(stamps)).total_seconds())
+def freshness(inventory, now, *, scope=None):
+    """Liveness only. Scheduled checks use sizes. The offline drill uses revisions."""
+    now = now.astimezone(UTC)
+    grace = timedelta(hours=2)
+    window = None
+    if scope is not None:
+        require(scope in ("main", "ru"), "scope")
+        hour, minute = (0, 15) if scope == "main" else (1, 45)
+        sunday = now - timedelta(days=(now.weekday() + 1) % 7)
+        window = sunday.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if now < window:
+            window -= timedelta(weeks=1)
+
+    complete = []
+    incomplete = []
+    for key, entries in inventory.items():
+        stamp = datetime.strptime(key[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        require(stamp <= now, "future object")
+        if set(entries) == {"dump", "manifest", "verified"}:
+            if scope is None or all(type(size) is int and size > 0 for size in entries.values()):
+                complete.append(stamp)
+                continue
+        incomplete.append(stamp)
+
+    require(complete, "stale")
+    latest = max(complete)
+    age = now - latest
+    require(age <= timedelta(weeks=1) + grace, "stale")
+    if window is not None and now >= window + grace:
+        require(any(window <= stamp < window + grace for stamp in complete), "missed cycle")
+    # A previous success must not hide a newer failed attempt. Allow an upload
+    # still in progress only during the scheduled grace period.
+    for stamp in incomplete:
+        if window is not None and window <= stamp <= now < window + grace:
+            continue
+        require(stamp < latest, "incomplete snapshot")
+    return int(age.total_seconds())

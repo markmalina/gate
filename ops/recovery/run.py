@@ -148,7 +148,8 @@ def main():
         originals=args.scope == "main" and args.action in ("backup", "recover"),
     )
     if args.action == "check":
-        print(json.dumps({"age_seconds": freshness(store.inventory(), datetime.now(UTC))}))
+        age = freshness(store.inventory(sizes=True), datetime.now(UTC), scope=args.scope)
+        print(json.dumps({"age_seconds": age}))
     elif args.action == "retention":
         print(json.dumps({"review_only": rotation_plan(store.inventory(), datetime.now(UTC))}))
     elif args.action == "backup":
