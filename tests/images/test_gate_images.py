@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from scripts.gate_image_probe import ENROLLMENT, FACTORIES, WEB_WORKERS
+from scripts.gate_image_probe import ENROLLMENT, FACTORIES, WEB_WORKERS, check_postgres
 from scripts.repository_sensitive_data_guard import scan_text
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -189,3 +189,25 @@ def test_i4_reuses_isolated_workflow():
     assert "docker build --file Dockerfile.i4" in workflow
     assert "BECOME_LIVE_ENABLED=false" in workflow
     assert "127.0.0.1:18080/healthz" in workflow
+
+
+@pytest.mark.parametrize("version", ["17.12", "18.7", "170.1"])
+def test_verify_postgres_behind_wrapper(tmp_path, monkeypatch, version):
+    wrapper = tmp_path / "pg_wrapper"
+    wrapper.write_text(
+        '#!/bin/sh\n[ "$1" = "--version" ] || exit 1\n'
+        'version=17.12\ncase "$0" in */pg_dump) version=' + version + ";; esac\n"
+        'echo "${0##*/} (PostgreSQL) $version (Debian)"\n'
+    )
+    wrapper.chmod(0o700)
+    for name in ("postgres", "pg_dump", "pg_restore", "initdb", "pg_ctl"):
+        (tmp_path / name).symlink_to(wrapper)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    if version == "17.12":
+        check_postgres("17")
+        (tmp_path / "pg_restore").unlink()
+        with pytest.raises(RuntimeError, match="Missing PostgreSQL 17 pg_restore"):
+            check_postgres("17")
+    else:
+        with pytest.raises(RuntimeError, match="Unexpected PostgreSQL version for pg_dump"):
+            check_postgres("17")
