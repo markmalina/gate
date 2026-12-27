@@ -490,3 +490,23 @@ async def test_archive_twins_after_main_window_have_independent_references():
     assert all(isinstance(r, functions.messages.GetDialogsRequest) for r in telegram.requests)
     assert [(item.folder, tokens().decode(item.peer_ref)["peer"])
             for item in first.items + second.items] == [("archive", 20400), ("archive", 20401)]
+
+
+@pytest.mark.anyio
+async def test_catalog_bounds_only_when_unseen_rows_remain_in_current_folder():
+    telegram = Telegram(
+        catalog_segment(0, 3, 5, -1), catalog_segment(3, 2, 5, -1, final=True),
+        catalog_segment(5, 2, 2, -1, final=True),
+    )
+    page = await read(telegram, folder="all", continue_scan=True, page_size=3)
+    assert tokens().decode(page.next_cursor)["folder_expected"] == 5
+    main = await read(telegram, cursor=page.next_cursor, page_size=1)
+    transition = tokens().decode(main.next_cursor)
+    assert transition["folder"] == "archive" and "folder_expected" not in transition
+    pending = await read(telegram, cursor=main.next_cursor, page_size=1)
+    archive = await read(telegram, cursor=pending.next_cursor, page_size=1)
+    assert archive.items[0].folder == "archive"
+    assert "folder_expected" not in tokens().decode(archive.next_cursor)
+    last = await read(telegram, cursor=archive.next_cursor, page_size=1)
+    assert last.coverage == "complete" and last.scanned_total == 7
+    assert len(telegram.requests) == 3
