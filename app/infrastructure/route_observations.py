@@ -1,7 +1,6 @@
 """One bounded read-only observation. Nothing from a payload leaves PostgreSQL."""
 
 import asyncio
-from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -57,9 +56,12 @@ FROM ingress CROSS JOIN outbound CROSS JOIN notices
 """
 
 
-async def read_routes(factory: async_sessionmaker[AsyncSession]) -> dict[str, Any]:
+async def read_routes(factory: async_sessionmaker[AsyncSession]) -> dict[str, int | bool | None]:
     async with asyncio.timeout(3), factory() as session:
         await session.execute(text("SET TRANSACTION READ ONLY"))
         await session.execute(text("SET LOCAL statement_timeout = '1500ms'"))
         result = await session.execute(text(_ROUTES))
-        return dict(result.mappings().one())
+        row = dict(result.mappings().one())
+        if any(value is not None and type(value) not in (int, bool) for value in row.values()):
+            raise ValueError("unexpected_metric_type")
+        return row
