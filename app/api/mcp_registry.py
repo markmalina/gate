@@ -25,6 +25,7 @@ class ToolCall:
     session: AsyncSession
     request: Request | None = None
     telegram: TelegramClient | None = None
+    trial_scope_hint: str | None = None
 
 
 def _freeze(value: object) -> object:

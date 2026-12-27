@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.owner_tasks as owner_tasks
 from app.api import owner_tasks as owner_routes
 from app.api import owner_bonus, acceptance_entry
+from app.api.acceptance_scope import TrialScopeCheck
 from app.application.dialog_snapshots import (
     CONTEXT_CHANGED_REPLY_TEXT,
     REVISION_PATTERN,
@@ -200,7 +201,10 @@ async def _status_result(call: ToolCall) -> JsonObject:
         tool_names=MCP_LEGACY_STATUS_TOOL_NAMES,
         include_call_receipts=arguments.get("include_call_receipts") is True,
     )
-    return _tool_result(snapshot, format_status_text(snapshot, calls_reasons), call.request_id)
+    text = format_status_text(snapshot, calls_reasons)
+    if call.trial_scope_hint is not None:
+        text += f"\n- owner_trial_scope: {call.trial_scope_hint}"
+    return _tool_result(snapshot, text, call.request_id)
 
 
 STATUS_TOOLS = registry(
@@ -560,12 +564,18 @@ async def mcp_endpoint(
                 code=-32601,
                 message=f"Unknown tool: {tool_name}",
             )
+        check = (
+            TrialScopeCheck()
+            if tool_name == "gate_get_status" and acceptance_entry.configured(settings)
+            else None
+        )
         try:
             principal = await _require_mcp_principal(
                 authorization=authorization,
                 settings=settings,
                 required_scope=MCP_TOOL_SCOPES[tool_name],
                 session=session,
+                **({"trial_check": check} if check is not None else {}),
             )
         except McpOAuthError as exc:
             return _oauth_required_tool_result(
@@ -592,7 +602,8 @@ async def mcp_endpoint(
                     request_id=request_id, code=-32601, message=f"Unknown tool: {tool_name}"
                 )
             return await spec.handler(ToolCall(
-                request_id, arguments, principal, settings, session, request, telegram
+                request_id, arguments, principal, settings, session, request, telegram,
+                trial_scope_hint=check.reason if check is not None else None,
             ))
         if tool_name == "gate_alpha_list_installations":
             return await _alpha_list_installations_tool_result(
@@ -720,6 +731,7 @@ async def _require_mcp_principal(
     settings: Settings,
     required_scope: str,
     session: AsyncSession | None = None,
+    trial_check: TrialScopeCheck | None = None,
 ) -> Principal:
     if settings.mcp_auth_mode == MCP_AUTH_MODE_OAUTH:
         principal = await authenticate_mcp_oauth(
@@ -732,10 +744,10 @@ async def _require_mcp_principal(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="MCP workspace access resolver requires a database session",
             )
-        return await _resolve_workspace_principal(
-            session=session,
-            principal=principal,
-        )
+        effective = await _resolve_workspace_principal(session=session, principal=principal)
+        if trial_check is not None:
+            trial_check.observe(settings, principal, effective)
+        return effective
     if settings.mcp_auth_mode != MCP_AUTH_MODE_TEMPORARY_BEARER:
         raise HTTPException(status_code=503, detail="Unsupported MCP authentication mode")
     if not bearer_token_matches(authorization, settings.mcp_read_bearer_token):
