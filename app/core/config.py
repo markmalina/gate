@@ -6,7 +6,7 @@ name only and must never be committed.
 
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.telegram_connectors import (
@@ -768,6 +768,21 @@ class Settings(BaseSettings):
         le=100,
         validation_alias="GATE_REPLY_SEND_RECOVERY_LIMIT",
     )
+
+    @field_validator("gate_document_send_enabled", "gate_rich_send_enabled", mode="before")
+    @classmethod
+    def _optional_send_switch(cls, value: object) -> bool:
+        """A malformed optional permission disables only that delivery mode."""
+        if type(value) is bool:
+            return value
+        if type(value) is int:
+            return value == 1
+        if isinstance(value, bytes):
+            try:
+                value = value.decode("ascii")
+            except UnicodeDecodeError:
+                return False
+        return isinstance(value, str) and value.lower() in {"1", "on", "t", "true", "y", "yes"}
 
     @property
     def telegram_connectors(self) -> TelegramConnectorRegistry:
