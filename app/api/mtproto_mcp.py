@@ -19,7 +19,8 @@ from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
 from app.personal_telegram.dialog_catalog import DialogCard, DialogPage
 from app.personal_telegram.group_directory import GroupDirectoryPage
-from app.personal_telegram.mtproto_contract import INPUTS, PATH, READS, TOOLS
+from app.personal_telegram.mtproto_contract import INPUTS, PATH, READS
+from app.personal_telegram.mtproto_contract import TOOLS as TOOLS
 from app.personal_telegram.mtproto_parts import WorkPart, describe_ranges, validated_part
 from app.personal_telegram.ru_channels import ChannelPage
 from app.personal_telegram.ru_group_attachment import GroupAttachment, GroupAttachmentPart

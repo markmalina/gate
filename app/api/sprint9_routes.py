@@ -1,4 +1,3 @@
-# mypy: ignore-errors
 """Sprint 9 Telegram admin routes for approved draft sending."""
 
 import hmac
@@ -335,13 +334,13 @@ def _extract_send_draft_ref(text: str) -> str | None:
     return None
 
 
-def _telegram_result(*, text: str) -> JsonObject:
+def _telegram_result(*, text: str, send_status: str = "sent") -> JsonObject:
     return {
         "ok": True,
         "event_type": "message",
         "auto_reply": text,
         "duplicate": False,
-        "send_status": "sent",
+        "send_status": send_status,
     }
 
 

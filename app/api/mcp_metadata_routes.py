@@ -1,4 +1,3 @@
-# ruff: noqa
 """MCP protected-resource metadata and provider-neutral OAuth discovery."""
 
 from typing import Any
@@ -117,10 +116,13 @@ async def mcp_metadata(
             ),
             "authorization_servers": _authorization_servers(settings),
             "scopes_supported": _resource_scopes(settings),
-            "current_read_only_scopes": MCP_READ_ONLY_SCOPES + (
+            "current_read_only_scopes": MCP_READ_ONLY_SCOPES
+            + (
                 ["gate:personal:jobs:read"]
-                if settings.gate_personal_command_tools_enabled or product_available(settings) else []
-            ) + (PRODUCT_READ_SCOPES if product_available(settings) else []),
+                if settings.gate_personal_command_tools_enabled or product_available(settings)
+                else []
+            )
+            + (PRODUCT_READ_SCOPES if product_available(settings) else []),
         },
         "tools": {**tools, "send_requires_explicit_confirmation": True},
         "personal_commands": personal_commands,
@@ -193,7 +195,16 @@ def _reply_formats(settings: Settings) -> JsonObject:
     return {
         "text_modes": ["plain", "markdown", "rich"],
         "legacy_omission": "literal",
-        "media": {"schema_version": "gate.rich.v2", "modes": ["photo", "album", "rich_photo", "rich_slideshow", "rich_collage"], "upload": "structured_base64", "preview": "actual_images", "max_file_bytes": 8388608, "max_package_bytes": 25165824, "max_items": 10, "retention_hours": 24},
+        "media": {
+            "schema_version": "gate.rich.v2",
+            "modes": ["photo", "album", "rich_photo", "rich_slideshow", "rich_collage"],
+            "upload": "structured_base64",
+            "preview": "actual_images",
+            "max_file_bytes": 8388608,
+            "max_package_bytes": 25165824,
+            "max_items": 10,
+            "retention_hours": 24,
+        },
         "rich": {
             "schema_version": "gate.rich.v1",
             "converter_version": "gate.telegram-rich.v1",

@@ -1,5 +1,3 @@
-# mypy: ignore-errors
-# ruff: noqa
 """Sprint 16 Telegram raw update diagnostics."""
 
 from datetime import UTC, datetime
@@ -16,7 +14,7 @@ from app.api.deps import get_db_session
 from app.api.routes import get_telegram_client
 from app.api.scoped_admin import resolve_telegram_admin_context
 from app.core.config import Settings, get_settings
-from app.models.domain import AuditLog, Message, TelegramUpdate
+from app.models.domain import AuditLog, TelegramUpdate
 from app.services.telegram import TelegramClient
 
 router = APIRouter()
@@ -273,8 +271,13 @@ def _raw_payload_metadata(payload: JsonObject) -> dict[str, str | None]:
         business_connection_id = message.get("business_connection_id")
         chat = message.get("chat")
         sender = message.get("from")
-        chat_id = str(chat.get("id")) if isinstance(chat, dict) and chat.get("id") is not None else None
-        sender_id = str(sender.get("id")) if isinstance(sender, dict) and sender.get("id") is not None else None
+        chat_id = (
+            str(chat.get("id")) if isinstance(chat, dict) and chat.get("id") is not None else None
+        )
+        sender_id = (
+            str(sender.get("id"))
+            if isinstance(sender, dict) and sender.get("id") is not None else None
+        )
         text = message.get("text") or message.get("caption")
     if isinstance(business_connection, dict):
         business_connection_id = business_connection_id or business_connection.get("id")
@@ -283,7 +286,9 @@ def _raw_payload_metadata(payload: JsonObject) -> dict[str, str | None]:
             chat_id = chat_id or str(user_chat_id)
             sender_id = sender_id or str(user_chat_id)
     if isinstance(deleted_messages, dict):
-        business_connection_id = business_connection_id or deleted_messages.get("business_connection_id")
+        business_connection_id = business_connection_id or deleted_messages.get(
+            "business_connection_id"
+        )
         chat = deleted_messages.get("chat")
         if isinstance(chat, dict) and chat.get("id") is not None:
             chat_id = chat_id or str(chat.get("id"))

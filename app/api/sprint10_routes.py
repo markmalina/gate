@@ -1,4 +1,3 @@
-# mypy: ignore-errors
 """Sprint 10 Telegram admin routes for external draft editing."""
 
 import hashlib
@@ -16,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api import routes as legacy
 from app.api import sprint9_routes as sprint9
 from app.api.deps import get_db_session
+from app.application.telegram_formatting import CAPTION_FORMAT_KEY, FORMAT_KEY
+from app.application.telegram_rich_media import is_media_draft
 from app.core.config import Settings, get_settings
 from app.models.domain import (
     AuditLog,
@@ -28,8 +29,6 @@ from app.models.domain import (
     ReplyTask,
     ReplyTaskStatus,
 )
-from app.application.telegram_formatting import CAPTION_FORMAT_KEY, FORMAT_KEY
-from app.application.telegram_rich_media import is_media_draft
 from app.services.telegram import TelegramClient
 
 router = APIRouter()
@@ -146,8 +145,10 @@ async def edit_draft_form(
             status_code=status.HTTP_409_CONFLICT,
             detail="Prepare a new Gate media package and confirm its exact preview",
         )
-    if "dialog_snapshot" in (draft.prompt_context or {}) or FORMAT_KEY in (draft.prompt_context or {}) or CAPTION_FORMAT_KEY in (
-        draft.prompt_context or {}
+    if (
+        "dialog_snapshot" in (draft.prompt_context or {})
+        or FORMAT_KEY in (draft.prompt_context or {})
+        or CAPTION_FORMAT_KEY in (draft.prompt_context or {})
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -174,8 +175,10 @@ async def save_draft_form(
             status_code=status.HTTP_409_CONFLICT,
             detail="Prepare a new Gate media package and confirm its exact preview",
         )
-    if "dialog_snapshot" in (draft.prompt_context or {}) or FORMAT_KEY in (draft.prompt_context or {}) or CAPTION_FORMAT_KEY in (
-        draft.prompt_context or {}
+    if (
+        "dialog_snapshot" in (draft.prompt_context or {})
+        or FORMAT_KEY in (draft.prompt_context or {})
+        or CAPTION_FORMAT_KEY in (draft.prompt_context or {})
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -317,7 +320,7 @@ async def _find_latest_draft_card_message(
         .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(1)
     )
-    return cast(Message | None, result.scalar_one_or_none())
+    return result.scalar_one_or_none()
 
 
 def _extract_telegram_message_id(payload: JsonObject | None) -> int | None:

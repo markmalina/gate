@@ -23,8 +23,8 @@ class ToolCall:
     principal: Principal
     settings: Settings
     session: AsyncSession
-    request: Request | None = None
-    telegram: TelegramClient | None = None
+    request: Request | None
+    telegram: TelegramClient
     trial_scope_hint: str | None = None
 
 

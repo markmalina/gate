@@ -60,9 +60,7 @@ src = ["app", "tests"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
-"app/api/sprint10_routes.py" = ["E501", "F401", "I001"]
 "tests/test_sprint10_draft_edit.py" = ["I001"]
-"app/api/sprint11b_routes.py" = ["E501", "I001"]
 "tests/test_sprint11b_inline_actions.py" = ["E501", "I001"]
 "alembic/versions/0005_multi_account_routing.py" = ["E501"]
 "src/become_w1/transport_store.py" = ["E501"]
@@ -72,7 +70,6 @@ select = ["E", "F", "I", "UP", "B"]
 "src/become_w6/learner_delivery.py" = ["E501"]
 "src/become_w7/stars_test_order.py" = ["E501"]
 "src/become_w8/referral_delivery.py" = ["E501"]
-"app/api/mcp_transcription_routes.py" = ["I001"]
 "app/application/alpha_transcription_product.py" = ["E501"]
 "app/api/beta_telegram_ingress.py" = ["I001"]
 "app/infrastructure/beta_checkpoint_dispatch_drain.py" = ["I001"]
@@ -93,26 +90,6 @@ select = ["E", "F", "I", "UP", "B"]
 python_version = "3.12"
 strict = true
 packages = ["app"]
-
-[[tool.mypy.overrides]]
-module = "app.api.routes"
-ignore_errors = true
-
-[[tool.mypy.overrides]]
-module = "app.api.sprint9_routes"
-ignore_errors = true
-
-[[tool.mypy.overrides]]
-module = "app.api.sprint14_routes"
-ignore_errors = true
-
-[[tool.mypy.overrides]]
-module = "app.main"
-ignore_errors = true
-
-[[tool.mypy.overrides]]
-module = "app.services.telegram"
-ignore_errors = true
 
 [tool.pytest.ini_options]
 # The CLI and python -m pytest must resolve the same checkout, even for one test.

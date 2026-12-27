@@ -1,4 +1,3 @@
-# mypy: ignore-errors
 """Sprint 11b Telegram inline actions for draft editing and sending."""
 
 from dataclasses import dataclass
@@ -125,7 +124,7 @@ async def sprint11b_telegram_webhook(
             admin_business_connection_id=callback_action.normalized.business_connection_id,
             draft_ref=callback_action.draft_ref,
         )
-        send_status = "edit_link_sent"
+        send_status = "edit_link_sent" if result_text.startswith("Edit draft:") else "rejected"
     else:
         await _lock_draft_and_task_by_ref(
             session=session,

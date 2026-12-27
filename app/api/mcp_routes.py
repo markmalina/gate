@@ -1,14 +1,10 @@
-# mypy: ignore-errors
-# ruff: noqa
 """Scoped Gate MCP endpoint for inbox, drafts and explicit reply sending."""
 
 from dataclasses import replace
 from typing import Annotated, Any
-
-import httpx
-import json
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy import (
     select,
@@ -17,51 +13,71 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.owner_tasks as owner_tasks
+from app.api import acceptance_entry, emoji_tools, mtproto_mcp, owner_bonus
+from app.api import mcp_reply_specs as reply_specs
 from app.api import owner_tasks as owner_routes
-from app.api import owner_bonus, acceptance_entry
 from app.api.acceptance_scope import TrialScopeCheck
-from app.application.dialog_snapshots import (
-    CONTEXT_CHANGED_REPLY_TEXT,
-    REVISION_PATTERN,
-    SNAPSHOT_PATTERN,
-)
 from app.api.deps import get_db_session
+from app.api.emoji_catalog import for_markdown, is_owner
+from app.api.health_routes import _get_worker_health_registry
 from app.api.mcp_agent_reads import (
+    _alpha_get_test_group_presence_tool_result,
+    _alpha_get_webhook_status_tool_result,
+    _alpha_list_installations_tool_result,
+    _alpha_list_shadow_reviews_tool_result,
+    _alpha_verify_review_replay_tool_result,
     _beta_export_space_checkpoint_tool_result,
     _beta_get_provider_probe_tool_result,
-    _alpha_list_installations_tool_result,
-    _alpha_get_webhook_status_tool_result,
-    _alpha_list_shadow_reviews_tool_result,
-    _alpha_get_test_group_presence_tool_result,
-    _alpha_verify_review_replay_tool_result,
+)
+from app.api.mcp_dialog_errors import _dialog_context_error_result
+from app.api.mcp_media import PREPARE_INPUT_SCHEMA as PREPARE_INPUT_SCHEMA
+from app.api.mcp_media import PREVIEW_INPUT_SCHEMA as PREVIEW_INPUT_SCHEMA
+from app.api.mcp_media import media_tool_result
+from app.api.mcp_registry import ToolCall, ToolSpec, include_scopes, registry
+from app.api.mcp_reply_context import (
+    RU_BUSINESS_CHAT_SELECTOR_PATTERN as RU_BUSINESS_CHAT_SELECTOR_PATTERN,
 )
 from app.api.mcp_reply_context import (
-    RU_BUSINESS_CHAT_SELECTOR_PATTERN,
-    _get_reply_context_tool_result,
-    _format_reply_context_text,
+    _format_reply_context_text as _format_reply_context_text,
 )
+from app.api.mcp_reply_context import (
+    _get_reply_context_tool_result,
+)
+from app.api.mcp_reply_specs import READ_ONLY_TOOL_ANNOTATIONS
+from app.api.mcp_results import JSONRPC_VERSION as JSONRPC_VERSION
+from app.api.mcp_results import MCP_PROTOCOL_VERSION, read_mcp_payload
 from app.api.mcp_results import bounded_limit as _bounded_limit
-from app.api.mcp_results import JSONRPC_VERSION, MCP_PROTOCOL_VERSION, read_mcp_payload
 from app.api.mcp_results import jsonrpc_error as _jsonrpc_error
 from app.api.mcp_results import jsonrpc_result as _jsonrpc_result
 from app.api.mcp_results import tool_error_result as _tool_error_result
 from app.api.mcp_results import tool_result as _tool_result
-from app.api.mcp_dialog_errors import _dialog_context_error_result
-from app.api import mcp_reply_specs as reply_specs
-from app.api.mcp_reply_specs import READ_ONLY_TOOL_ANNOTATIONS
-from app.api.mcp_registry import ToolCall, ToolSpec, include_scopes, registry
 from app.api.mcp_schemas import MCP_TOOL_OUTPUT_SCHEMAS
-from app.api.ru_group_attachment import group_attachment_part_call
+from app.api.mcp_status import build_status_snapshot, format_status_text
+from app.api.mcp_watch_voice_work import (
+    SCOPE as WATCH_WORK_SCOPE,
+)
+from app.api.mcp_watch_voice_work import (
+    TOOL_NAME as WATCH_WORK_TOOL_NAME,
+)
+from app.api.mcp_watch_voice_work import (
+    submit_work_transcript,
+    work_submit_tool,
+)
+from app.api.personal_command_mcp import (
+    PERSONAL_COMMAND_SCOPES,
+    personal_command_call,
+    personal_command_tools,
+)
 from app.api.personal_event_mcp import EVENT_METHODS, event_mcp_call, events_available
 from app.api.personal_product_mcp import (
     OWNER_MEDIA_UI_LEGACY_URIS,
     OWNER_MEDIA_UI_URI,
     PRODUCT_SCOPES,
     RX_MEDIA_UI_URI,
-    dialog_product_call,
     SAVED_MEDIA_CHUNK_TOOL,
     SAVED_MEDIA_PATH,
     SAVED_MEDIA_UI_URI,
+    dialog_product_call,
     download_saved_media,
     product_available,
     product_call,
@@ -70,37 +86,9 @@ from app.api.personal_product_mcp import (
     saved_media_html,
     saved_media_ui,
 )
-from app.personal_telegram.rx_contract import RX_INPUTS
-from app.personal_telegram.by_contract import BY_INPUTS
-from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
-from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
-from app.personal_telegram.ru_channels import CHANNEL_INPUTS
-from app.personal_telegram.ru_group_attachment import ATTACHMENT_PART_TOOL, ATTACHMENT_TOOL
-from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
-from app.personal_telegram.ru_text_contract import TEXT_INPUTS
-from app.personal_telegram.group_contract import GROUP_INPUTS
-from app.personal_telegram.owner_media_contract import OWNER_MEDIA_INPUTS
-from app.api.personal_command_mcp import (
-    PERSONAL_COMMAND_SCOPES,
-    personal_command_call,
-    personal_command_tools,
-)
-from app.api import emoji_tools, mtproto_mcp
-from app.api.emoji_catalog import for_markdown, is_owner
-from app.application.telegram_emoji import HINT as EMOJI_HINT
 from app.api.personal_sender_mcp import sender_call, sender_tools
-from app.personal_telegram.by_reader_contract import BY_READER_INPUTS
-from app.personal_telegram.sender_contract import SENDER_INPUTS
-from app.api.mcp_status import build_status_snapshot, format_status_text
-from app.api.mcp_watch_voice_work import (
-    SCOPE as WATCH_WORK_SCOPE,
-    TOOL_NAME as WATCH_WORK_TOOL_NAME,
-    submit_work_transcript,
-    work_submit_tool,
-)
-from app.api.mcp_media import PREPARE_INPUT_SCHEMA, PREVIEW_INPUT_SCHEMA, media_tool_result
-from app.api.health_routes import _get_worker_health_registry
 from app.api.routes import get_telegram_client
+from app.api.ru_group_attachment import group_attachment_part_call
 from app.application.alpha_group import AlphaInstallationState
 from app.application.alpha_lifecycle import AlphaLifecycleError, AlphaLifecycleService
 from app.application.alpha_owner_control import (
@@ -110,29 +98,39 @@ from app.application.alpha_owner_control import (
     alpha_installation_payload,
     control_alpha_installation,
 )
-from app.application.inbox_projection import counterparty as _counterparty
-from app.infrastructure.mcp_inbox import (
-    build_unanswered_list,
-    get_reply_context as get_reply_context,
+from app.application.dialog_snapshots import (
+    CONTEXT_CHANGED_REPLY_TEXT,
 )
-from app.application.mcp_status import serialize_connection_health as _serialize_connection_health
-from app.application.telegram_rich import rich_content_schema
-from app.application.reply_drafts import (
-    ReplyDraftError,
-    SaveReplyDraftCommand,
-    SaveReplyDraftService,
+from app.application.dialog_snapshots import (
+    REVISION_PATTERN as REVISION_PATTERN,
+)
+from app.application.dialog_snapshots import (
+    SNAPSHOT_PATTERN as SNAPSHOT_PATTERN,
+)
+from app.application.document_formats import DOCUMENT_MIME_TYPES as DOCUMENT_MIME_TYPES
+from app.application.inbox_projection import counterparty as _legacy_counterparty
+from app.application.mcp_status import (
+    serialize_connection_health as _legacy_serialize_connection_health,
 )
 from app.application.owner_reply_readiness import (
-    OWNER_REPLY_READINESS_INPUT_SCHEMA,
-    OWNER_REPLY_READINESS_SCOPE,
+    OWNER_REPLY_READINESS_INPUT_SCHEMA as OWNER_REPLY_READINESS_INPUT_SCHEMA,
+)
+from app.application.owner_reply_readiness import (
+    OWNER_REPLY_READINESS_SCOPE as OWNER_REPLY_READINESS_SCOPE,
+)
+from app.application.owner_reply_readiness import (
     OWNER_REPLY_READINESS_TOOL_NAME,
     OwnerReplyReadinessError,
     build_owner_reply_readiness,
 )
-from app.application.document_formats import DOCUMENT_MIME_TYPES
 from app.application.reply_documents import (
     PrepareReplyDocumentCommand,
     PrepareReplyDocumentService,
+)
+from app.application.reply_drafts import (
+    ReplyDraftError,
+    SaveReplyDraftCommand,
+    SaveReplyDraftService,
 )
 from app.application.reply_sends import (
     ReplySendError,
@@ -140,12 +138,18 @@ from app.application.reply_sends import (
     SendApprovedReplyService,
 )
 from app.application.reply_sequences import (
-    MAX_SEQUENCE_DRAFTS,
-    MIN_SEQUENCE_DRAFTS,
+    MAX_SEQUENCE_DRAFTS as MAX_SEQUENCE_DRAFTS,
+)
+from app.application.reply_sequences import (
+    MIN_SEQUENCE_DRAFTS as MIN_SEQUENCE_DRAFTS,
+)
+from app.application.reply_sequences import (
     QueueApprovedReplySequenceCommand,
     QueueApprovedReplySequenceService,
     ReplySequenceError,
 )
+from app.application.telegram_emoji import HINT as _legacy_HINT
+from app.application.telegram_rich import rich_content_schema as rich_content_schema
 from app.core.config import Settings, get_settings
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
 from app.core.mcp_security import (
@@ -163,8 +167,14 @@ from app.infrastructure.alpha_owner_test_runtime import (
     AlphaOwnerTestRuntimeError,
     send_owner_test_review,
 )
-from app.infrastructure.reply_drafts import SqlReplyDraftWriter
+from app.infrastructure.mcp_inbox import (
+    build_unanswered_list,
+)
+from app.infrastructure.mcp_inbox import (
+    get_reply_context as get_reply_context,
+)
 from app.infrastructure.reply_documents import SqlReplyDocumentWriter
+from app.infrastructure.reply_drafts import SqlReplyDraftWriter
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.reply_sequences import SqlReplySequenceWriter
 from app.models.domain import (
@@ -175,8 +185,23 @@ from app.models.domain import (
     ReplyTask,
     SendAttemptStatus,
 )
+from app.personal_telegram.by_contract import BY_INPUTS
+from app.personal_telegram.by_reader_contract import BY_READER_INPUTS
+from app.personal_telegram.dialog_catalog import DIALOGS_TOOL
+from app.personal_telegram.group_contract import GROUP_INPUTS
+from app.personal_telegram.group_directory import GROUP_DIRECTORY_INPUTS
+from app.personal_telegram.owner_media_contract import OWNER_MEDIA_INPUTS
+from app.personal_telegram.ru_channels import CHANNEL_INPUTS
+from app.personal_telegram.ru_group_attachment import ATTACHMENT_PART_TOOL, ATTACHMENT_TOOL
+from app.personal_telegram.ru_history import HISTORY_TOOL, INBOX_TOOL
+from app.personal_telegram.ru_text_contract import TEXT_INPUTS
+from app.personal_telegram.rx_contract import RX_INPUTS
+from app.personal_telegram.sender_contract import SENDER_INPUTS
 from app.services.telegram import TelegramClient
 
+EMOJI_HINT = _legacy_HINT
+_counterparty = _legacy_counterparty
+_serialize_connection_health = _legacy_serialize_connection_health
 router = APIRouter()
 settings_dependency = Depends(get_settings)
 db_session_dependency = Depends(get_db_session)
@@ -423,7 +448,9 @@ async def _read_mcp_request(request: Request) -> JsonObject:
 saved_media_router = APIRouter()
 
 
-@saved_media_router.get(SAVED_MEDIA_PATH + "/{message_id}/{attachment_ref}", include_in_schema=False)
+@saved_media_router.get(
+    SAVED_MEDIA_PATH + "/{message_id}/{attachment_ref}", include_in_schema=False
+)
 async def mcp_saved_media_download(
     message_id: int,
     attachment_ref: str,
@@ -442,10 +469,29 @@ async def mcp_saved_media_download(
 router.include_router(saved_media_router)
 
 
-@router.post("/mcp")
+@router.post("/mcp", name="mcp_endpoint")
+async def _http_endpoint(
+    request: Request,
+    payload: Annotated[JsonObject, Depends(_read_mcp_request)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    settings: Settings = settings_dependency,
+    session: AsyncSession = db_session_dependency,
+    telegram: TelegramClient = telegram_client_dependency,
+) -> JsonObject:
+    """Require the ASGI request on HTTP, including when delegating to another family."""
+    return await mcp_endpoint(
+        payload=payload,
+        request=request,
+        authorization=authorization,
+        settings=settings,
+        session=session,
+        telegram=telegram,
+    )
+
+
 async def mcp_endpoint(
     payload: Annotated[JsonObject, Depends(_read_mcp_request)],
-    request: Request = None,
+    request: Request | None = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     settings: Settings = settings_dependency,
     session: AsyncSession = db_session_dependency,
@@ -512,7 +558,9 @@ async def mcp_endpoint(
         owner = uri in owner_uris
         resource = saved_media_ui(rx=rx, owner=owner)
         content: dict[str, Any] = {
-            "uri": uri, "mimeType": resource["mimeType"], "text": saved_media_html(rx=rx, owner=owner),
+            "uri": uri,
+            "mimeType": resource["mimeType"],
+            "text": saved_media_html(rx=rx, owner=owner),
         }
         if owner:
             content["_meta"] = {"openai/widgetCSP": {"redirect_domains": [
@@ -530,7 +578,12 @@ async def mcp_endpoint(
         arguments = params.get("arguments", {})
         if tool_name == acceptance_entry.NAME and acceptance_entry.configured(settings):
             return await acceptance_entry.call(
-                request, request_id, settings, authorization, arguments, _resolve_workspace_principal
+                request,
+                request_id,
+                settings,
+                authorization,
+                arguments,
+                _resolve_workspace_principal,
             )
         if isinstance(tool_name, str) and tool_name in mtproto_mcp.TOOLS:
             return await mtproto_mcp.call(
@@ -551,7 +604,9 @@ async def mcp_endpoint(
             or tool_name in TEXT_INPUTS
             or tool_name in GROUP_DIRECTORY_INPUTS or tool_name in CHANNEL_INPUTS
         ):
-            return await dialog_product_call(settings, request_id, tool_name, arguments, authorization)
+            return await dialog_product_call(
+                settings, request_id, tool_name, arguments, authorization
+            )
         if isinstance(tool_name, str) and tool_name in PRODUCT_SCOPES:
             return await product_call(settings, request_id, tool_name, arguments, authorization)
         if isinstance(tool_name, str) and tool_name in PERSONAL_COMMAND_SCOPES:
@@ -691,7 +746,8 @@ async def mcp_endpoint(
             return await submit_work_transcript(
                 request_id=request_id, arguments=arguments, principal=principal,
                 session=session, settings=settings,
-                publish_wake=getattr(request.app.state, "watch_update_wake", None),
+                publish_wake=getattr(request.app.state, "watch_update_wake", None)
+                if request is not None else None,
             )
     if method == "notifications/initialized":
         if not oauth_discovery:
@@ -961,7 +1017,7 @@ async def _alpha_control_installation_tool_result(
             code=code,
             message=code,
         )
-    payload = {
+    payload: JsonObject = {
         "action": action.value,
         "installation": alpha_installation_payload(installation),
     }
@@ -1504,7 +1560,8 @@ async def _owner_reply_readiness_tool_result(
         return _tool_error_result(request_id=request_id, code=exc.code, message=exc.message)
     return _tool_result(
         content,
-        "Exact owner reply metadata observed. No content read, provider call or mutation performed.",
+        "Exact owner reply metadata observed. No content read, "
+        "provider call or mutation performed.",
         request_id,
     )
 
@@ -1674,7 +1731,8 @@ async def _save_reply_draft_tool_result(
             f"Draft saved: {content['draft_ref']}\n"
             f"Account: {saved.account_label}\n"
             f"Recipient chat: {saved.recipient_chat_id}\n"
-            + ("Not sent. Show exact text and formatting preview; confirm its hash, account and recipient."
+            + ("Not sent. Show exact text and formatting preview; "
+               "confirm its hash, account and recipient."
                if saved.formatting else
                "Not sent. Show exact text, account and recipient before confirmation.")
         ),
@@ -1707,12 +1765,18 @@ async def _send_approved_reply_tool_result(
         )
     expected_payload_sha256 = arguments.get("expected_payload_sha256")
     if "expected_payload_sha256" in arguments and not isinstance(expected_payload_sha256, str):
-        return _tool_error_result(request_id=request_id, code="invalid_arguments", message="expected_payload_sha256 must be a SHA-256 string")
+        return _tool_error_result(
+            request_id=request_id,
+            code="invalid_arguments",
+            message="expected_payload_sha256 must be a SHA-256 string",
+        )
     expected_media_package_sha256 = arguments.get("expected_media_package_sha256")
     execution_id = arguments.get("execution_id")
     for key in ("expected_media_package_sha256", "execution_id", "sequence_id"):
         if key in arguments and not isinstance(arguments[key], str):
-            return _tool_error_result(request_id=request_id, code="invalid_arguments", message=f"{key} must be a string")
+            return _tool_error_result(
+                request_id=request_id, code="invalid_arguments", message=f"{key} must be a string"
+            )
     raw_draft_id = arguments.get("draft_id")
     confirmed = arguments.get("confirmed")
     expected_account = arguments.get("expected_account")
@@ -1800,8 +1864,12 @@ async def _send_approved_reply_tool_result(
     }
     if sent.media is not None:
         content["media"] = sent.media
-        content.update(delivery_mode=sent.delivery_mode, draft_revision=sent.draft_revision,
-                       runtime_revision=sent.runtime_revision, reservation_time=sent.reservation_time)
+        content.update(
+            delivery_mode=sent.delivery_mode,
+            draft_revision=sent.draft_revision,
+            runtime_revision=sent.runtime_revision,
+            reservation_time=sent.reservation_time,
+        )
     if sent.sent:
         text = (
             f"Reply sent through {sent.account_label} to chat "
@@ -1865,7 +1933,11 @@ async def _prepare_reply_document_tool_result(
             code="rich_surface_unsupported",
             message="Rich document captions are unsupported in sprint 1",
         )
-    if not isinstance(caption, str) or type(follow_up) is not bool or ("caption_format" in arguments and caption_format not in ("plain", "markdown")):
+    if (
+        not isinstance(caption, str)
+        or type(follow_up) is not bool
+        or ("caption_format" in arguments and caption_format not in ("plain", "markdown"))
+    ):
         return _tool_error_result(
             request_id=request_id,
             code="invalid_arguments",
@@ -1923,7 +1995,8 @@ async def _prepare_reply_document_tool_result(
         (
             f"Document prepared; not sent. Account {prepared.account_label}; "
             f"recipient {prepared.recipient_chat_id}; file {prepared.filename}; "
-            f"mode document (original file); MIME {prepared.media_type}; size {prepared.size_bytes}; "
+            f"mode document (original file); MIME {prepared.media_type}; "
+            f"size {prepared.size_bytes}; "
             f"SHA-256 {prepared.sha256}; caption {prepared.caption!r}. "
             "Show these exact values to Mark for confirmation."
         ),
@@ -1957,7 +2030,11 @@ async def _send_approved_document_tool_result(
         )
     expected_payload_sha256 = arguments.get("expected_payload_sha256")
     if "expected_payload_sha256" in arguments and not isinstance(expected_payload_sha256, str):
-        return _tool_error_result(request_id=request_id, code="invalid_arguments", message="expected_payload_sha256 must be a SHA-256 string")
+        return _tool_error_result(
+            request_id=request_id,
+            code="invalid_arguments",
+            message="expected_payload_sha256 must be a SHA-256 string",
+        )
     names = (
         "draft_id", "expected_account", "expected_recipient_chat_id",
         "expected_document_filename", "expected_document_sha256",
@@ -2060,8 +2137,14 @@ async def _queue_approved_reply_sequence_tool_result(
             message="Unknown arguments are not supported",
         )
     raw_hashes = arguments.get("expected_payload_sha256s")
-    if "expected_payload_sha256s" in arguments and (not isinstance(raw_hashes, list) or not all(isinstance(item, str) for item in raw_hashes)):
-        return _tool_error_result(request_id=request_id, code="invalid_arguments", message="expected_payload_sha256s must contain ordered SHA-256 strings")
+    if "expected_payload_sha256s" in arguments and (
+        not isinstance(raw_hashes, list) or not all(isinstance(item, str) for item in raw_hashes)
+    ):
+        return _tool_error_result(
+            request_id=request_id,
+            code="invalid_arguments",
+            message="expected_payload_sha256s must contain ordered SHA-256 strings",
+        )
     raw_draft_ids = arguments.get("draft_ids")
     confirmed = arguments.get("confirmed")
     expected_account = arguments.get("expected_account")

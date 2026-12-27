@@ -1,4 +1,3 @@
-# ruff: noqa
 """Owner-scoped unified communication feed projection for Gate MCP."""
 
 from __future__ import annotations
@@ -22,9 +21,13 @@ from app.api.deps import get_db_session
 from app.api.mcp_results import tool_error_result, tool_result
 from app.api.mcp_schemas import (
     FEED_ITEM_SCHEMA as FEED_ITEM_SCHEMA,
+)
+from app.api.mcp_schemas import (
     FEED_REPLY_CONTEXT_OUTPUT_SCHEMA,
-    FEED_SUCCESS_SCHEMA as FEED_SUCCESS_SCHEMA,
     OWNER_FEED_TIMEZONE,
+)
+from app.api.mcp_schemas import (
+    FEED_SUCCESS_SCHEMA as FEED_SUCCESS_SCHEMA,
 )
 from app.api.routes import get_telegram_client
 from app.application.telegram_contacts import extract_scoped_telegram_contact
@@ -36,8 +39,8 @@ from app.models.domain import (
     Message,
     Person,
     PhoneCallRecording,
-    TelegramVoiceArchive,
     TelegramUpdate,
+    TelegramVoiceArchive,
 )
 from app.services.telegram import TelegramClient
 

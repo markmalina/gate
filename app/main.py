@@ -1,4 +1,3 @@
-# ruff: noqa
 """Application factory for the Gate backend."""
 
 import asyncio
@@ -8,22 +7,22 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from functools import partial
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
-import httpx
 
-from app.bootstrap.routing import install_routes
 from app.api import acceptance_entry
-from app.infrastructure.acceptance_supervisor import TrialSupervisor
 from app.application.worker_health import WorkerHealthRegistry
 from app.bootstrap.audio import build_watch_signals
 from app.bootstrap.resources import reserve_lifespan
+from app.bootstrap.routing import install_routes
 from app.bootstrap.telegram import build_worker_health
 from app.bootstrap.workers import WorkerTasks
 from app.core.config import Settings, get_settings
+from app.infrastructure.acceptance_supervisor import TrialSupervisor
 from app.infrastructure.beta_space import reconcile_beta_katya_space_binding
 from app.infrastructure.database import DatabaseRuntime, database_runtime_lifespan
 from app.infrastructure.openai_project_budget import ProjectBudget, bind_project_budget
@@ -33,25 +32,25 @@ from app.services.telegram import TelegramClient, build_telegram_http_client
 from app.services.telegram_alpha_webhook import (
     reconcile_alpha_telegram_webhook_with_retries,
 )
-from app.services.telegram_beta_webhook import (
-    reconcile_beta_telegram_webhook_with_retries,
-)
 from app.services.telegram_become_webhook import (
     reconcile_become_telegram_webhook_with_retries,
 )
+from app.services.telegram_beta_webhook import (
+    reconcile_beta_telegram_webhook_with_retries,
+)
 from app.services.telegram_webhook import reconcile_telegram_webhook_with_retries
 from app.worker.alpha_transcriptions import run_alpha_transcription_worker_loop
-from app.worker.openai_recovery import run_batch
-from app.worker.reply_sequences import run_reply_sequence_worker_loop
-from app.worker.reply_documents import run_reply_document_cleanup_loop
 from app.worker.dropbox_calls import run_dropbox_call_worker_loop
-from app.worker.watch_webhook import run_watch_mark_loop, run_watch_webhook_loop
-from app.worker.watch_webhook_archive import run_watch_archive_loop
-from app.worker.watch_webhook_transcription import run_watch_transcription_loop
-from app.worker.watch_voice import run_watch_voice_worker_loop
+from app.worker.openai_recovery import run_batch
+from app.worker.reply_documents import run_reply_document_cleanup_loop
+from app.worker.reply_sequences import run_reply_sequence_worker_loop
 from app.worker.telegram_processing import (
     run_telegram_worker_managed_loop,
 )
+from app.worker.watch_voice import run_watch_voice_worker_loop
+from app.worker.watch_webhook import run_watch_mark_loop, run_watch_webhook_loop
+from app.worker.watch_webhook_archive import run_watch_archive_loop
+from app.worker.watch_webhook_transcription import run_watch_transcription_loop
 
 logger = logging.getLogger(__name__)
 
@@ -369,7 +368,9 @@ async def _running_lifespan(_app: FastAPI) -> AsyncIterator[None]:
                     if production_budget and getattr(settings, "gate_archive_990_grant", ""):
                         tasks.start(
                             "archive990",
-                            partial(run_batch, settings, database_runtime.session_factory, http_client)
+                            partial(
+                                run_batch, settings, database_runtime.session_factory, http_client
+                            ),
                         )
                     if acceptance_entry.configured(settings) and api_base_url == "https://api.telegram.org":
                         _app.state.owner_trial = TrialSupervisor(
@@ -404,10 +405,12 @@ async def _running_lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 async def telegram_http_exception_handler(
     request: Request,
-    exc: StarletteHTTPException,
+    exc: Exception,
 ) -> Response:
     """Acknowledge valid but unsupported Telegram updates instead of retrying forever."""
 
+    if not isinstance(exc, StarletteHTTPException):
+        raise exc
     is_unsupported_telegram_update = (
         request.url.path == "/telegram/webhook"
         and exc.status_code == 400
@@ -479,12 +482,13 @@ async def telegram_unhandled_exception_handler(
 
 async def _safe_request_json(request: Request) -> object | None:
     try:
-        return await request.json()
+        body: object = await request.json()
+        return body
     except Exception:
         return None
 
 
-def _telegram_update_types(payload: dict) -> list[str]:
+def _telegram_update_types(payload: dict[str, object]) -> list[str]:
     return sorted(str(key) for key in payload if key != "update_id")
 
 
