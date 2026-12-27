@@ -60,6 +60,8 @@ from app.personal_telegram.s2_session_vault import (
     RECOVERY_GENERATION,
     SESSION_REF,
     VAULT,
+    BySessionLease,
+    by_session_lock,
     read_s2_session,
     read_session_envelope,
     require_s2_mount,
@@ -247,6 +249,22 @@ async def verify_saved_session(config: Config, run_id: str) -> None:
         LOG.warning("%s_probe_invalid_run", event)
         return
 
+    if config.account != "BY":
+        await _probe_saved_session(config, run_id, event, None)
+        return
+    try:
+        with by_session_lock(config.vault) as lease:
+            if lease is None:
+                LOG.warning("%s_probe_unavailable", event)
+                return
+            await _probe_saved_session(config, run_id, event, lease)
+    except OSError:
+        LOG.warning("%s_probe_unavailable", event)
+
+
+async def _probe_saved_session(
+    config: Config, run_id: str, event: str, lease: BySessionLease | None,
+) -> None:
     try:
         if config.account == "BY":
             snapshot = read_session_envelope(
@@ -291,6 +309,8 @@ async def verify_saved_session(config: Config, run_id: str) -> None:
         )
         owner_id = snapshot.owner_user_id
         del snapshot
+        if lease is not None:
+            lease.disconnect_pending = True
         async with asyncio.timeout(20):
             await client.connect()
             verified = verify_owner(
@@ -303,8 +323,10 @@ async def verify_saved_session(config: Config, run_id: str) -> None:
         if client is not None:
             try:
                 await asyncio.wait_for(client.disconnect(), timeout=7)
-                if config.account == "BY" and client.is_connected():
-                    raise CommandRuntimeError("session_disconnect_unconfirmed")
+                if lease is not None:
+                    if client.is_connected() is not False:
+                        raise CommandRuntimeError("session_disconnect_unconfirmed")
+                    lease.disconnect_pending = False
             except Exception:
                 LOG.warning("%s_probe_disconnect_failed", event)
                 verified = False
