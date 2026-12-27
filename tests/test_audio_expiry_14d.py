@@ -21,14 +21,34 @@ def test_installation() -> None:
         policy._statement("messages")
 
 
+def _test_database():
+    from sqlalchemy.engine import make_url
+
+    target = os.getenv("PERSONAL_COMMAND_TEST_DATABASE_URL")
+    if not target:
+        if os.getenv("GATE_ENV") == "ci":
+            # The synthetic merge runs the same isolated service under DATABASE_URL.
+            target = os.getenv("DATABASE_URL")
+            if not target:
+                pytest.fail("missing isolated PostgreSQL")
+        else:
+            pytest.skip("CI PostgreSQL required")
+    url = make_url(target)
+    if (
+        url.drivername != "postgresql+asyncpg"
+        or url.host not in ("localhost", "127.0.0.1")
+        or url.query
+        or url.database != "gate"
+    ):
+        pytest.fail("local PostgreSQL required for audio integrity checks")
+    return url.set(host="127.0.0.1")
+
+
 def test_postgres_expiry_boundaries() -> None:
-    url = os.getenv("PERSONAL_COMMAND_TEST_DATABASE_URL", "")
-    if not url.startswith("postgresql+asyncpg://"):
-        pytest.skip("CI PostgreSQL required")
-    asyncio.run(_check(url))
+    asyncio.run(_check(_test_database()))
 
 
-async def _check(url: str) -> None:
+async def _check(url) -> None:
     engine = create_async_engine(url)
     try:
         async with engine.begin() as db:
@@ -79,28 +99,14 @@ async def _check(url: str) -> None:
 @pytest.mark.parametrize("damaged", [1, 2, 5])
 def test_corrupt_head_does_not_hide_valid_successor(damage, damaged, monkeypatch, caplog):
     """Run the real worker transaction only against session-local test tables."""
-    from sqlalchemy.engine import make_url
-
-    target = os.getenv("PERSONAL_COMMAND_TEST_DATABASE_URL")
-    if not target:
-        if os.getenv("GATE_ENV") == "ci":
-            pytest.fail("missing isolated PostgreSQL")
-        pytest.skip("CI PostgreSQL required")
-    url = make_url(target)
-    if (
-        url.drivername != "postgresql+asyncpg"
-        or url.host not in ("localhost", "127.0.0.1")
-        or url.query
-        or url.database != "gate"
-    ):
-        pytest.fail("local PostgreSQL required for audio integrity checks")
+    url = _test_database()
     original_text = policy.text
 
     def temporary(sql):
         return original_text(sql.replace("public.", "pg_temp."))
 
     monkeypatch.setattr(policy, "text", temporary)
-    asyncio.run(_check_successor(url.set(host="127.0.0.1"), damage, damaged))
+    asyncio.run(_check_successor(url, damage, damaged))
     observed = [r.message for r in caplog.records if "audio_expiry_14d integrity" in r.message]
     assert observed == [
         f"audio_expiry_14d integrity mismatch table={name}"
@@ -170,3 +176,21 @@ async def _check_successor(url, damage, damaged):
                 await db.execute(text(f"TRUNCATE pg_temp.{table}"))
     finally:
         await engine.dispose()
+
+
+def test_database_scope(monkeypatch):
+    monkeypatch.setenv("GATE_ENV", "ci")
+    monkeypatch.delenv("PERSONAL_COMMAND_TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(pytest.fail.Exception, match="missing isolated"):
+        _test_database()
+    prefix = "postgresql+asyncpg://"
+    for target in ("fixture.invalid/gate", "127.0.0.1/other", "localhost/gate?host=fixture"):
+        monkeypatch.setenv("DATABASE_URL", prefix + target)
+        with pytest.raises(pytest.fail.Exception, match="local PostgreSQL"):
+            _test_database()
+    monkeypatch.setenv("DATABASE_URL", prefix + "localhost/gate")
+    assert _test_database().host == "127.0.0.1"
+    monkeypatch.setenv("PERSONAL_COMMAND_TEST_DATABASE_URL", prefix + "fixture.invalid/gate")
+    with pytest.raises(pytest.fail.Exception, match="local PostgreSQL"):
+        _test_database()
