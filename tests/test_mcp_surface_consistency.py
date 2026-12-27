@@ -249,7 +249,8 @@ async def test_every_mcp_projection_matches_the_twenty_one_tool_contract() -> No
 
     endpoint_tree = ast.parse(textwrap.dedent(inspect.getsource(mcp_routes.mcp_endpoint)))
     direct = _handled_tool_names(endpoint_tree)
-    registered = set(mcp_routes.STATUS_TOOLS) | set(mcp_routes.REPLY_TOOLS)
+    registered = set(mcp_routes.CORE_TOOLS)
+    assert registered == set(expected_names)
     assert direct.isdisjoint(registered)
     assert direct | registered == set(expected_names) | {
         "gate_watch_voice_submit", "gate_owner_api_task", "gate_owner_bonus_sync",

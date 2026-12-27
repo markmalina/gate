@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.owner_tasks as owner_tasks
 from app.api import acceptance_entry, emoji_tools, mtproto_mcp, owner_bonus
+from app.api import mcp_agent_specs as agent_specs
 from app.api import mcp_reply_specs as reply_specs
 from app.api import owner_tasks as owner_routes
 from app.api.acceptance_scope import TrialScopeCheck
@@ -391,20 +392,117 @@ REPLY_TOOLS = registry(
         for spec in family.values()
     )
 )
-MCP_TOOL_NAMES = [
-    *STATUS_TOOLS,
-    *REPLY_TOOLS,
-    "gate_alpha_list_installations",
-    "gate_alpha_get_webhook_status",
-    "gate_alpha_control_installation",
-    "gate_alpha_run_model_preflight",
-    "gate_alpha_list_shadow_reviews",
-    "gate_alpha_get_test_group_presence",
-    "gate_alpha_send_review",
-    "gate_alpha_verify_review_replay",
-    "gate_beta_export_space_checkpoint",
-    "gate_beta_get_provider_probe",
-]
+
+
+async def _call_alpha_list_installations(call: ToolCall) -> JsonObject:
+    return await _alpha_list_installations_tool_result(
+        request_id=call.request_id,
+        principal=call.principal,
+        session=call.session,
+    )
+
+
+async def _call_alpha_get_webhook_status(call: ToolCall) -> JsonObject:
+    return await _alpha_get_webhook_status_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        settings=call.settings,
+    )
+
+
+async def _call_alpha_control_installation(call: ToolCall) -> JsonObject:
+    return await _alpha_control_installation_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+    )
+
+
+async def _call_alpha_run_model_preflight(call: ToolCall) -> JsonObject:
+    return await _alpha_model_preflight_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        settings=call.settings,
+    )
+
+
+async def _call_alpha_list_shadow_reviews(call: ToolCall) -> JsonObject:
+    return await _alpha_list_shadow_reviews_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+    )
+
+
+async def _call_alpha_get_test_group_presence(call: ToolCall) -> JsonObject:
+    return await _alpha_get_test_group_presence_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        settings=call.settings,
+    )
+
+
+async def _call_alpha_send_review(call: ToolCall) -> JsonObject:
+    return await _alpha_send_review_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        settings=call.settings,
+        request=call.request,
+    )
+
+
+async def _call_alpha_verify_review_replay(call: ToolCall) -> JsonObject:
+    return await _alpha_verify_review_replay_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+    )
+
+
+async def _call_beta_export_space_checkpoint(call: ToolCall) -> JsonObject:
+    return await _beta_export_space_checkpoint_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+    )
+
+
+async def _call_beta_get_provider_probe(call: ToolCall) -> JsonObject:
+    return await _beta_get_provider_probe_tool_result(
+        request_id=call.request_id,
+        arguments=call.arguments,
+        principal=call.principal,
+        session=call.session,
+        settings=call.settings,
+    )
+
+
+AGENT_TOOLS = agent_specs.family(
+    alpha_list_installations=_call_alpha_list_installations,
+    alpha_get_webhook_status=_call_alpha_get_webhook_status,
+    alpha_control_installation=_call_alpha_control_installation,
+    alpha_run_model_preflight=_call_alpha_run_model_preflight,
+    alpha_list_shadow_reviews=_call_alpha_list_shadow_reviews,
+    alpha_get_test_group_presence=_call_alpha_get_test_group_presence,
+    alpha_send_review=_call_alpha_send_review,
+    alpha_verify_review_replay=_call_alpha_verify_review_replay,
+    beta_export_space_checkpoint=_call_beta_export_space_checkpoint,
+    beta_get_provider_probe=_call_beta_get_provider_probe,
+)
+CORE_TOOLS = registry(*STATUS_TOOLS.values(), *REPLY_TOOLS.values(), *AGENT_TOOLS.values())
+MCP_TOOL_NAMES = list(CORE_TOOLS)
 # Preserve the closed status schema used by previously registered clients.
 # This is a supported core subset; tools/list is the exhaustive current catalog.
 MCP_LEGACY_STATUS_TOOL_NAMES = [
@@ -422,17 +520,7 @@ MCP_TOOL_SCOPES = include_scopes({
     owner_bonus.NAME: owner_tasks.SCOPE,
     **dict.fromkeys(emoji_tools.TOOLS, emoji_tools.OWNER_SCOPE),
     WATCH_WORK_TOOL_NAME: WATCH_WORK_SCOPE,
-    "gate_alpha_list_installations": "gate:status:read",
-    "gate_alpha_get_webhook_status": "gate:status:read",
-    "gate_alpha_control_installation": "gate:agents:manage",
-    "gate_alpha_run_model_preflight": "gate:agents:manage",
-    "gate_alpha_list_shadow_reviews": "gate:agents:manage",
-    "gate_alpha_get_test_group_presence": "gate:agents:manage",
-    "gate_alpha_send_review": "gate:messages:send",
-    "gate_alpha_verify_review_replay": "gate:status:read",
-    "gate_beta_export_space_checkpoint": "gate:agents:manage",
-    "gate_beta_get_provider_probe": "gate:agents:manage",
-}, registry(*STATUS_TOOLS.values(), *REPLY_TOOLS.values()))
+}, CORE_TOOLS)
 
 
 # 24 MiB of image bytes expand to 32 MiB as base64. The remaining space
@@ -657,7 +745,8 @@ async def mcp_endpoint(
             return await owner_routes.work(
                 request_id, arguments, principal, settings, session, telegram
             )
-        spec = STATUS_TOOLS.get(tool_name) or REPLY_TOOLS.get(tool_name)
+        spec = (STATUS_TOOLS.get(tool_name) or REPLY_TOOLS.get(tool_name)
+                or AGENT_TOOLS.get(tool_name))
         if spec is not None:
             if not spec.enabled(settings):
                 return _jsonrpc_error(
@@ -667,81 +756,6 @@ async def mcp_endpoint(
                 request_id, arguments, principal, settings, session, request, telegram,
                 trial_scope_hint=check.reason if check is not None else None,
             ))
-        if tool_name == "gate_alpha_list_installations":
-            return await _alpha_list_installations_tool_result(
-                request_id=request_id,
-                principal=principal,
-                session=session,
-            )
-        if tool_name == "gate_alpha_get_webhook_status":
-            return await _alpha_get_webhook_status_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                settings=settings,
-            )
-        if tool_name == "gate_alpha_list_shadow_reviews":
-            return await _alpha_list_shadow_reviews_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-            )
-        if tool_name == "gate_alpha_get_test_group_presence":
-            return await _alpha_get_test_group_presence_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                settings=settings,
-            )
-        if tool_name == "gate_alpha_send_review":
-            return await _alpha_send_review_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                settings=settings,
-                request=request,
-            )
-        if tool_name == "gate_alpha_verify_review_replay":
-            return await _alpha_verify_review_replay_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-            )
-        if tool_name == "gate_beta_export_space_checkpoint":
-            return await _beta_export_space_checkpoint_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-            )
-        if tool_name == "gate_beta_get_provider_probe":
-            return await _beta_get_provider_probe_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                settings=settings,
-            )
-        if tool_name == "gate_alpha_control_installation":
-            return await _alpha_control_installation_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-            )
-        if tool_name == "gate_alpha_run_model_preflight":
-            return await _alpha_model_preflight_tool_result(
-                request_id=request_id,
-                arguments=arguments,
-                principal=principal,
-                session=session,
-                settings=settings,
-            )
         if tool_name == WATCH_WORK_TOOL_NAME:
             return await submit_work_transcript(
                 request_id=request_id, arguments=arguments, principal=principal,
@@ -1099,16 +1113,8 @@ def mcp_tool_catalog(settings: Settings) -> list[JsonObject]:
           if spec.visibility(settings)),
         *(_registered_tool(settings, spec) for spec in DELIVERY_TOOLS.values()
           if spec.visibility(settings)),
-        _gate_alpha_list_installations_tool(settings),
-        _gate_alpha_get_webhook_status_tool(settings),
-        _gate_alpha_control_installation_tool(settings),
-        _gate_alpha_run_model_preflight_tool(settings),
-        _gate_alpha_list_shadow_reviews_tool(settings),
-        _gate_alpha_get_test_group_presence_tool(settings),
-        _gate_alpha_send_review_tool(settings),
-        _gate_alpha_verify_review_replay_tool(settings),
-        _gate_beta_export_space_checkpoint_tool(settings),
-        _gate_beta_get_provider_probe_tool(settings),
+        *(_registered_tool(settings, spec) for spec in AGENT_TOOLS.values()
+          if spec.visibility(settings)),
         *personal_command_tools(settings),
         *product_tools(settings),
         *sender_tools(settings),
@@ -1129,387 +1135,44 @@ def _gate_status_tool(settings: Settings) -> JsonObject:
     return _registered_tool(settings, STATUS_TOOLS["gate_get_status"])
 
 
-def _gate_beta_export_space_checkpoint_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_beta_export_space_checkpoint",
-        "title": "Export encrypted Beta Space checkpoint",
-        "description": (
-            "After exact owner confirmation, read one active Beta Space context "
-            "stream and return only its X25519/AES-256-GCM encrypted portable "
-            "checkpoint. It exposes no plaintext, Telegram IDs or identities "
-            "and does not advance the export cursor."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "installation_ref": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                },
-                "confirmed": {"type": "boolean", "const": True},
-            },
-            "required": ["installation_ref", "confirmed"],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_beta_export_space_checkpoint"
-        ],
-        "annotations": READ_ONLY_TOOL_ANNOTATIONS,
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:agents:manage",
-    )
-
-
-def _gate_beta_get_provider_probe_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_beta_get_provider_probe",
-        "title": "Probe the Beta provider",
-        "description": (
-            "After exact owner confirmation, read the configured Beta bot and "
-            "webhook state. New Wedding binding creation stays disabled until "
-            "immutable expected chat and owner identifiers exist; this tool returns "
-            "no Telegram identifiers or payloads, records no consent, and sends "
-            "no message."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "confirmed": {"type": "boolean", "const": True},
-            },
-            "required": ["confirmed"],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_beta_get_provider_probe"
-        ],
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:agents:manage",
-    )
-
-
 def _gate_alpha_list_installations_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_alpha_list_installations",
-        "title": "List Alpha groups",
-        "description": (
-            "List owner-visible Alpha installations by group label and opaque "
-            "reference; never exposes Telegram group IDs."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_alpha_list_installations"
-        ],
-        "annotations": READ_ONLY_TOOL_ANNOTATIONS,
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:status:read",
-    )
+    return _registered_tool(settings, AGENT_TOOLS["gate_alpha_list_installations"])
 
 
 def _gate_alpha_get_webhook_status_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_alpha_get_webhook_status",
-        "title": "Check Alpha webhook status",
-        "description": (
-            "After exact owner confirmation, call Telegram Bot API "
-            "getWebhookInfo once for the configured Alpha bot and return only "
-            "redacted webhook status. It cannot send messages, read history or "
-            "participants, or change the webhook or installation."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "installation_ref": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                },
-                "confirmed": {"type": "boolean", "const": True},
-            },
-            "required": ["installation_ref", "confirmed"],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_alpha_get_webhook_status"
-        ],
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:status:read",
-    )
-
-
-def _gate_alpha_list_shadow_reviews_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_alpha_list_shadow_reviews",
-        "title": "Review Alpha shadow proposals",
-        "description": (
-            "List model-backed Alpha proposals from approved groups for owner "
-            "review. It never exposes Telegram IDs and never delivers messages."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 50,
-                    "default": 20,
-                }
-            },
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_alpha_list_shadow_reviews"
-        ],
-        "annotations": READ_ONLY_TOOL_ANNOTATIONS,
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:agents:manage",
-    )
-
-
-def _gate_alpha_get_test_group_presence_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_alpha_get_test_group_presence",
-        "title": "Check owner-only Alpha test group",
-        "description": (
-            "After owner confirmation, inspect only the aggregate member count for "
-            "one approved Alpha test-group installation. It never exposes identities "
-            "and pauses the installation unless the group remains owner-only."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "installation_ref": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                },
-                "confirmed": {"type": "boolean", "const": True},
-            },
-            "required": ["installation_ref", "confirmed"],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_alpha_get_test_group_presence"
-        ],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:agents:manage",
-    )
-
-
-def _gate_alpha_send_review_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_alpha_send_review",
-        "title": "Send one exact Alpha review",
-        "description": (
-            "Send one exact model proposal only after rechecking that the approved "
-            "test group still contains only the owner and bot. The same confirmed "
-            "surface also admits the single bounded, idempotent AQUB General Cube "
-            "release replay selector."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "installation_ref": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                },
-                "turn_ref": {"type": "string", "format": "uuid"},
-                "expected_candidate_sha256": {
-                    "type": "string",
-                    "minLength": 64,
-                    "maxLength": 64,
-                },
-                "confirmed": {"type": "boolean", "const": True},
-            },
-            "required": [
-                "installation_ref",
-                "turn_ref",
-                "expected_candidate_sha256",
-                "confirmed",
-            ],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS["gate_alpha_send_review"],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:messages:send",
-    )
-
-
-def _gate_alpha_verify_review_replay_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_alpha_verify_review_replay",
-        "title": "Verify one stored Alpha replay",
-        "description": (
-            "Read one exact already-persisted terminal Alpha delivery receipt. "
-            "It cannot call Telegram or any provider, create delivery records, "
-            "or mutate installation state."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "installation_ref": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                },
-                "turn_ref": {"type": "string", "format": "uuid"},
-                "expected_candidate_sha256": {
-                    "type": "string",
-                    "minLength": 64,
-                    "maxLength": 64,
-                },
-            },
-            "required": [
-                "installation_ref",
-                "turn_ref",
-                "expected_candidate_sha256",
-            ],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_alpha_verify_review_replay"
-        ],
-        "annotations": READ_ONLY_TOOL_ANNOTATIONS,
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:status:read",
-    )
+    return _registered_tool(settings, AGENT_TOOLS["gate_alpha_get_webhook_status"])
 
 
 def _gate_alpha_control_installation_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_alpha_control_installation",
-        "title": "Approve, pause or resume Alpha group",
-        "description": (
-            "Apply one confirmed approve/pause/resume action to the exact "
-            "installation reference returned by Gate."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "installation_ref": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                },
-                "action": {
-                    "type": "string",
-                    "enum": ["approve", "pause", "resume"],
-                },
-                "expected_state": {
-                    "type": "string",
-                    "enum": ["pending_approval", "active", "paused"],
-                },
-                "confirmed": {"type": "boolean", "const": True},
-            },
-            "required": [
-                "installation_ref",
-                "action",
-                "expected_state",
-                "confirmed",
-            ],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_alpha_control_installation"
-        ],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:agents:manage",
-    )
+    return _registered_tool(settings, AGENT_TOOLS["gate_alpha_control_installation"])
 
 
 def _gate_alpha_run_model_preflight_tool(settings: Settings) -> JsonObject:
-    tool = {
-        "name": "gate_alpha_run_model_preflight",
-        "title": "Run Alpha provider preflight",
-        "description": (
-            "Run the one-shot synthetic OpenAI preflight only after billing is "
-            "confirmed ready. It never sends group content or Telegram messages."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "confirmed": {"type": "boolean", "const": True},
-            },
-            "required": ["confirmed"],
-            "additionalProperties": False,
-        },
-        "outputSchema": MCP_TOOL_OUTPUT_SCHEMAS[
-            "gate_alpha_run_model_preflight"
-        ],
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-    }
-    return _with_security_scheme(
-        tool=tool,
-        settings=settings,
-        scope="gate:agents:manage",
-    )
+    return _registered_tool(settings, AGENT_TOOLS["gate_alpha_run_model_preflight"])
+
+
+def _gate_alpha_list_shadow_reviews_tool(settings: Settings) -> JsonObject:
+    return _registered_tool(settings, AGENT_TOOLS["gate_alpha_list_shadow_reviews"])
+
+
+def _gate_alpha_get_test_group_presence_tool(settings: Settings) -> JsonObject:
+    return _registered_tool(settings, AGENT_TOOLS["gate_alpha_get_test_group_presence"])
+
+
+def _gate_alpha_send_review_tool(settings: Settings) -> JsonObject:
+    return _registered_tool(settings, AGENT_TOOLS["gate_alpha_send_review"])
+
+
+def _gate_alpha_verify_review_replay_tool(settings: Settings) -> JsonObject:
+    return _registered_tool(settings, AGENT_TOOLS["gate_alpha_verify_review_replay"])
+
+
+def _gate_beta_export_space_checkpoint_tool(settings: Settings) -> JsonObject:
+    return _registered_tool(settings, AGENT_TOOLS["gate_beta_export_space_checkpoint"])
+
+
+def _gate_beta_get_provider_probe_tool(settings: Settings) -> JsonObject:
+    return _registered_tool(settings, AGENT_TOOLS["gate_beta_get_provider_probe"])
 
 
 def _gate_list_unanswered_tool(settings: Settings) -> JsonObject:
