@@ -462,11 +462,19 @@ async def _scan(
         if any(not isinstance(item, types.Dialog) or item.pinned for item in overflow):
             state["coverage"], state["exhausted"] = "telegram_changed", True
             return
+        # A later terminal page can shrink silently after a deletion or move.
+        # Keep the largest observed lower bound across windows, per folder.
+        expected = state["folder_count"] + len(response.dialogs)
+        if isinstance(response, types.messages.DialogsSlice):
+            expected = max(expected, response.count)
+        state["folder_expected"] = max(state.get("folder_expected", 0), expected)
         state["folder_count"] += min(len(response.dialogs), limit)
         more = bool(overflow) or (
             isinstance(response, types.messages.DialogsSlice)
             and (len(response.dialogs) >= limit or response.count > state["folder_count"])
         )
+        if not more and state["folder_count"] < state["folder_expected"]:
+            state["coverage"] = "telegram_changed"
         if more:
             next_offset = _offset_from_page(rows, response.messages, entities)
             if next_offset is None or next_offset == offset or not rows:
@@ -474,7 +482,7 @@ async def _scan(
             else:
                 state["offset"] = next_offset
         elif state["folder"] == "main" and filters["folder"] == "all":
-            state.update(folder="archive", offset=None, folder_count=0)
+            state.update(folder="archive", offset=None, folder_count=0, folder_expected=0)
         else:
             state["exhausted"] = True
         return

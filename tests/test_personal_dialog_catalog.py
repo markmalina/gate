@@ -409,3 +409,84 @@ async def test_large_catalog_windows_exactly_once(size, page_size):
         page = await read(telegram, cursor=cursor, page_size=page_size)
     assert page.coverage == "complete" and total == size + 1
     assert found == ["main", "archive"] and len(telegram.requests) == len(pages)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anomaly", ["missing", "moved", "wrong_folder", "unpinned", "none"])
+async def test_catalog_cross_folder_identity_and_mutation(anomaly):
+    main = catalog_segment(0, 0, 0, -1, final=True)
+    if anomaly in ("moved", "unpinned"):
+        main = catalog_segment(0, 1, 1, 0, final=True)
+        main.dialogs[0].pinned = anomaly == "unpinned"
+    archive = catalog_segment(0, 3, 3, 0, final=True)
+    for user in archive.users:
+        user.first_name = "needle"
+    for entry in archive.dialogs:
+        entry.folder_id = 1
+    if anomaly == "missing":
+        archive.users.pop(0)
+    if anomaly == "wrong_folder":
+        archive.dialogs[0].folder_id = 0
+    telegram = Telegram(main, archive)
+    page = await read(telegram, folder="all", query="needle", owner_view=True,
+                      continue_scan=True, page_size=1)
+    result = []
+    calls = []
+    while True:
+        calls.append(page.catalog_rpc_count)
+        for card in page.items:
+            result.append((tokens().decode(card.peer_ref)["peer"], card.folder))
+        if not page.next_cursor:
+            break
+        assert len(calls) < 5
+        page = await read(telegram, cursor=page.next_cursor, page_size=1)
+    first = [] if anomaly in ("missing", "wrong_folder") else [
+        (20000, "archive" if anomaly == "none" else "main"),
+    ]
+    assert result == first + [(20001, "archive"), (20002, "archive")]
+    assert calls == ([1, 1, 0, 0] if anomaly == "none" else [1, 1, 0])
+    assert page.coverage == ("complete" if anomaly == "none" else "telegram_changed")
+    assert [r.folder_id for r in telegram.requests] == [0, 1]
+    assert all(isinstance(r, functions.messages.GetDialogsRequest) for r in telegram.requests)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("final_slice", [True, False])
+async def test_disappearing_dialog_after_resume_cannot_claim_complete(final_slice):
+    telegram = Telegram(*(
+        catalog_segment(i, 50, 402, -1) for i in range(0, 400, 50)
+    ), catalog_segment(400, 1, 401, 400, final=not final_slice))
+    page = await read(telegram, folder="main", query="needle", continue_scan=True)
+    for _ in range(7):
+        assert page.next_cursor and not page.items
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.resume_cursor and page.scanned_total == 400
+    result = await read(telegram, cursor=page.resume_cursor)
+    assert len(result.items) == 1 and result.scanned_total == 401
+    assert not result.resume_cursor and not result.next_cursor
+    assert len(telegram.requests) == 9
+    assert result.coverage == "telegram_changed"
+
+
+@pytest.mark.anyio
+async def test_archive_twins_after_main_window_have_independent_references():
+    archive = catalog_segment(400, 2, 2, 400, final=True)
+    archive.users[1].first_name = "needle"
+    telegram = Telegram(*(
+        catalog_segment(i, 50, 400, -1, final=i == 350) for i in range(0, 400, 50)
+    ), archive)
+    page = await read(telegram, folder="all", query="needle", continue_scan=True,
+                      owner_view=True, page_size=1)
+    for _ in range(7):
+        assert page.next_cursor and not page.items
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.scanned_total == 400 and page.resume_cursor
+    first = await read(telegram, cursor=page.resume_cursor, page_size=1)
+    assert first.next_cursor and first.coverage == "more" and first.catalog_rpc_count == 1
+    second = await read(telegram, cursor=first.next_cursor, page_size=1)
+    assert second.coverage == "complete" and second.catalog_rpc_count == 0
+    assert second.scanned_total == 402 and not second.next_cursor
+    assert [r.folder_id for r in telegram.requests] == [0] * 8 + [1]
+    assert all(isinstance(r, functions.messages.GetDialogsRequest) for r in telegram.requests)
+    assert [(item.folder, tokens().decode(item.peer_ref)["peer"])
+            for item in first.items + second.items] == [("archive", 20400), ("archive", 20401)]
