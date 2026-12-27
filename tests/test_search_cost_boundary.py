@@ -302,7 +302,7 @@ async def test_voice_without_text_and_page_replay(search):
     assert search.rpc == {"GetHistoryRequest": 4}
 
 
-async def test_archive_inbox_and_saved_voice(search):
+async def test_archive_inbox_and_saved_voice(search, monkeypatch):
     search.provider = catalog.Telegram(
         catalog.catalog_segment(0, 0, 0, -1, final=True),
         catalog.catalog_segment(0, 1, 1, 0, final=True),
@@ -321,6 +321,8 @@ async def test_archive_inbox_and_saved_voice(search):
     )
     assert [item["message_id"] for item in inbox["items"]] == [1]
     search.provider = SyntheticHistory([entry(3, media=voice(), peer=history.OWNER)]).invoke
+    # Compare complete signed projections at the same issuance time.
+    monkeypatch.setattr("app.personal_telegram.saved_messages_history.utc_now", lambda: history.NOW)
     listed = await search.call("saved_list", limit=1)
     exact = await search.call("saved_get", message_id=3)
     assert listed["messages"] == exact["messages"] and len(exact["messages"]) == 1

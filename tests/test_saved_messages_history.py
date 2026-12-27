@@ -2,13 +2,14 @@
 
 import base64
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 from app.personal_telegram.command_scope import CommandRuntimeError
 from app.personal_telegram.saved_messages_history import (
     MEDIA_BLOCK,
+    MEDIA_REF_TTL,
     SavedGet,
     SavedHistoryResult,
     SavedList,
@@ -186,3 +187,20 @@ async def test_large_original_uses_bounded_parts_without_caption_or_bulk_downloa
     with pytest.raises(CommandRuntimeError, match="saved_media_download_incomplete"):
         await history.read(part)
     assert history.closed == 2
+
+
+@pytest.mark.anyio
+async def test_saved_reference_expires_before_any_lookup_or_download(monkeypatch):
+    now = STAMP
+    monkeypatch.setattr("app.personal_telegram.saved_messages_history.utc_now", lambda: now)
+    data = b"synthetic"
+    history = SyntheticHistory([entry(3, media=document(data=data))], data)
+    item = (await history.read(SavedGet(message_id=3))).messages[0]
+    query = SavedMediaRequest(message_id=3, attachment_ref=item.attachment.attachment_ref)
+    now = STAMP + timedelta(seconds=MEDIA_REF_TTL - 1)
+    assert (await history.read(query)).validate_for(query) == data
+    counts = len(history.history_requests), len(history.downloads)
+    now += timedelta(seconds=1)
+    with pytest.raises(CommandRuntimeError, match="saved_media_reference_expired"):
+        await history.read(query)
+    assert (len(history.history_requests), len(history.downloads)) == counts
