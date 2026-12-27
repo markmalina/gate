@@ -105,7 +105,7 @@ async def test_dispatch(prepared, mode):  # noqa: F811
         count = 7 if mode == "ok" else 1
         assert waits == [60] * (6 if mode == "ok" else 0 if mode == "lost" else 1)
         if mode == "ok":
-            assert len(checks) == 8
+            assert len(checks) == 16  # Before and after each pair of network probes.
         assert await send() == "blocked"
         expected = [
             dict(chat_id="20202", business_connection_id=connection, text=synthetic_text(TASK, i))

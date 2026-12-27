@@ -61,13 +61,20 @@ async def dispatch(
                     step.draft,
                     probe=probe,
                     deliver=deliver,
+                    refresh=current,
                 )
             if state != "sent":
-                return "unknown"
+                return state if state == "sent_projection_pending" else "unknown"
         principal = await current()
         async with factory() as session:
             return await execute_notice(
-                session, execution, principal, settings, probe=probe, deliver=notify
+                session,
+                execution,
+                principal,
+                settings,
+                probe=probe,
+                deliver=notify,
+                refresh=current,
             )
     except AdmissionDenied:
         return "blocked"

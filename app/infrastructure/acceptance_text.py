@@ -25,6 +25,7 @@ from app.application.acceptance_plan import (
 from app.application.acceptance_trial import synthetic_text, validate_trial
 from app.application.dialog_snapshots import REVISION_KEY, SNAPSHOT_KEY
 from app.application.reply_sends import ReplySendError
+from app.application.telegram_ack import clean_success
 from app.application.telegram_formatting import FORMAT_KEY, FormattingError, stored_preview
 from app.core.mcp_security import AccessScope, Principal
 from app.infrastructure import acceptance_ledger as ledger
@@ -121,7 +122,8 @@ async def _pair(session: AsyncSession) -> dict[UUID, _Owner]:
             Dialog.provider_dialog_id.in_([str(o.identity) for o in result.values()]),
             TransportConnector.connector_kind == "telegram_business",
             AgentInstallationModel.state == "active",
-        ).limit(1)
+        )
+        .limit(1)
     )
     require(binding is None, "agent_bound")
     return result
@@ -311,7 +313,7 @@ async def observe_text(session: AsyncSession, principal: Principal, draft_id: UU
 def _check_live(owner: _Owner, response: object) -> None:
     require(
         isinstance(response, dict)
-        and response.get("ok") is True
+        and clean_success(response)
         and isinstance(response.get("result"), dict),
         "probe_unavailable",
     )
@@ -621,9 +623,22 @@ async def _finish(
         attempt.status = outcome
         attempt.finished_at = (await session.execute(select(func.clock_timestamp()))).scalar_one()
         attempt.provider_message_id = message_id
-        if message_id is not None:
-            # Represent our own exact send in the normal dialog revision even
-            # without a Telegram echo. Do not mark unrelated open tasks replied.
+        if message_id is None:
+            return outcome
+        finished = attempt.finished_at
+        # Commit the validated ACK before writing the dialog projection. The
+        # marker also blocks the notice on process loss between transactions.
+        session.add(
+            ledger._event(
+                ledger._id("projection", step.draft),
+                "projection_pending",
+                attempt=str(token.attempt),
+            )
+        )
+    try:
+        async with session.begin():
+            await lock_dialog_ingress(session)
+            # Do not mark unrelated open tasks replied.
             session.add(
                 Message(
                     bot_id=snapshot.bot,
@@ -639,10 +654,18 @@ async def _finish(
                     text=content,
                     business_connection_id=step.connection,
                     payload={"_gate_send_attempt_id": str(token.attempt)},
-                    sent_at=attempt.finished_at,
+                    sent_at=finished,
                 )
             )
-        return outcome
+            session.add(
+                ledger._event(
+                    ledger._id("projected", step.draft), "projected", attempt=str(token.attempt)
+                )
+            )
+    except Exception:
+        # Even a lost local commit acknowledgement cannot retract the first receipt.
+        return "sent_projection_pending"
+    return outcome
 
 
 async def execute_text(
@@ -654,6 +677,7 @@ async def execute_text(
     *,
     probe: Callable[[str], Awaitable[object]],
     deliver: Callable[[str, str, str], Awaitable[object]],
+    refresh: Callable[[], Awaitable[Principal]] | None = None,
 ) -> str:
     """One private worker step. The worker supplies trusted, single-call transport ports."""
     validate_trial(plan)
@@ -677,6 +701,9 @@ async def execute_text(
             async with session.begin():
                 sender._record_pause(snapshot.bot, exc.retry_after)
         raise AdmissionDenied("probe_unavailable") from None
+    # OAuth may have expired while Telegram checked the two connections.
+    if refresh is not None:
+        principal = await refresh()
     token = await _admit(sender, plan, principal, proof, pair, snapshot)
     owner = pair[step.sender]
     message_id = None

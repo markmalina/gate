@@ -38,7 +38,7 @@ from app.infrastructure.acceptance_owner import (
 )
 from app.infrastructure.acceptance_text import _check_live, _pair
 from app.infrastructure.dialog_snapshots import lock_dialog_ingress
-from app.models.domain import DEFAULT_PROJECT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID, AuditLog
+from app.models.domain import DEFAULT_PROJECT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID, AuditLog, Project
 
 
 @dataclass(frozen=True, repr=False)
@@ -160,7 +160,10 @@ class Notice:
             and chat["id"] == self.owner
             and msg.get("text") == NOTICE
             and text_receipt_matches(
-                msg, chat_id=str(self.owner), business_connection_id=None, text=NOTICE,
+                msg,
+                chat_id=str(self.owner),
+                business_connection_id=None,
+                text=NOTICE,
             )
             and "business_connection_id" not in msg
         )
@@ -180,6 +183,15 @@ async def reserve_notice(
     require(await session.get(AuditLog, ledger._id("revoke", TASK)) is None, "revoked")
     owner = await ledger._bindings(session, plan)
     require(digest(owner) == plan.notice_owner_sha256, "owner_changed")
+    require(
+        await session.scalar(
+            select(Project.id)
+            .where(Project.id == DEFAULT_PROJECT_ID, Project.is_active.is_(True))
+            .with_for_update()
+        )
+        == DEFAULT_PROJECT_ID,
+        "project_unavailable",
+    )
     for step in plan.actions:
         prior = await session.get(AuditLog, ledger._id("attempt", step.draft))
         result = await session.get(AuditLog, ledger._id("result", step.draft))
@@ -194,6 +206,18 @@ async def reserve_notice(
             and result.metadata_ == prior.metadata_,
             "not_complete",
         )
+        pending = await session.get(AuditLog, ledger._id("projection", step.draft))
+        if pending is not None:
+            projected = await session.get(AuditLog, ledger._id("projected", step.draft))
+            require(
+                projected is not None
+                and projected.actor == ledger._ACTOR
+                and projected.action == ledger._ACTOR + ".projected"
+                and projected.metadata_ == pending.metadata_
+                and prior is not None
+                and projected.metadata_ == {"attempt": prior.metadata_.get("attempt")},
+                "projection_unverified",
+            )
     key = ledger._id("notice", TASK)
     require(await session.get(AuditLog, key) is None, "notice_consumed")
     require(await _now(session) < plan.expires, "expired")
@@ -257,6 +281,7 @@ async def execute_notice(
     *,
     probe: Callable[[str], Awaitable[object]],
     deliver: Callable[[str, str], Awaitable[object]],
+    refresh: Callable[[], Awaitable[Principal]] | None = None,
 ) -> str:
     """Private, one-shot dispatcher. A failed or interrupted delivery consumes its slot."""
     execution.check(principal)
@@ -280,6 +305,8 @@ async def execute_notice(
         pair = await _pair(session)
     for endpoint in pair.values():
         _check_live(endpoint, await probe(endpoint.connection))
+    if refresh is not None:
+        principal = await refresh()
     async with session.begin():
         await lock_dialog_ingress(session)
         token = await reserve_notice(session, execution, principal)
