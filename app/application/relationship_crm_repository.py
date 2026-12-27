@@ -91,15 +91,16 @@ class RelationshipCrmCoreService:
     ) -> PersonRecord:
         if person.workspace_key != scope.workspace_key:
             raise RelationshipCrmDomainError("relationship_person_workspace_mismatch")
+        await self.require_space(scope)
         existing = await self._repository.get_person(
             workspace_key=scope.workspace_key,
             person_key=person.person_key,
         )
+        await self.require_space(scope)
         if existing is not None:
             if existing != person:
                 raise RelationshipCrmDomainError("relationship_person_conflict")
             return existing
-        await self.require_space(scope)
         return await self._repository.add_person(person)
 
     async def register_relationship(
@@ -119,10 +120,16 @@ class RelationshipCrmCoreService:
         )
         if person is None:
             raise RelationshipCrmDomainError("relationship_person_not_found")
+        if (
+            person.workspace_key != scope.workspace_key
+            or person.person_key != relationship.person_key
+        ):
+            raise RelationshipCrmDomainError("relationship_repository_scope_violation")
         existing = await self._repository.get_relationship(
             scope=scope,
             relationship_key=relationship.relationship_key,
         )
+        await self.require_space(scope)
         if existing is not None:
             if existing != relationship:
                 raise RelationshipCrmDomainError("relationship_record_conflict")
@@ -137,14 +144,10 @@ class RelationshipCrmCoreService:
             interaction.workspace_key,
             interaction.space_key,
         )
-        relationship = await self._repository.get_relationship(
-            scope=scope,
-            relationship_key=interaction.relationship_key,
-        )
-        if relationship is None:
-            raise RelationshipCrmDomainError("relationship_not_found")
+        relationship = await self._require_relationship(scope, interaction.relationship_key)
         if relationship.person_key != interaction.person_key:
             raise RelationshipCrmDomainError("relationship_interaction_person_mismatch")
+        await self.require_space(scope)
         return await self._repository.add_interaction(interaction)
 
     async def timeline(
@@ -156,19 +159,16 @@ class RelationshipCrmCoreService:
     ) -> tuple[RelationshipInteraction, ...]:
         if limit < 1 or limit > 200:
             raise RelationshipCrmDomainError("relationship_timeline_limit_invalid")
-        relationship = await self._repository.get_relationship(
-            scope=scope,
-            relationship_key=relationship_key,
-        )
-        if relationship is None:
-            raise RelationshipCrmDomainError("relationship_not_found")
+        relationship = await self._require_relationship(scope, relationship_key)
         records = await self._repository.list_interactions(
             scope=scope,
             relationship_key=relationship_key,
             limit=limit,
         )
+        await self.require_space(scope)
         if any(
-            item.workspace_key != scope.workspace_key
+            item.person_key != relationship.person_key
+            or item.workspace_key != scope.workspace_key
             or item.space_key != scope.space_key
             or item.relationship_key != relationship_key
             for item in records
@@ -176,14 +176,27 @@ class RelationshipCrmCoreService:
             raise RelationshipCrmDomainError("relationship_repository_scope_violation")
         return records
 
+    async def _require_relationship(
+        self, scope: RelationshipCrmScope, key: str
+    ) -> RelationshipRecord:
+        space = await self.require_space(scope)
+        record = await self._repository.get_relationship(scope=scope, relationship_key=key)
+        if record is None:
+            raise RelationshipCrmDomainError("relationship_not_found")
+        if (
+            record.workspace_key != scope.workspace_key
+            or record.space_key != scope.space_key
+            or record.space_kind is not space.kind
+            or record.relationship_key != key
+        ):
+            raise RelationshipCrmDomainError("relationship_repository_scope_violation")
+        return record
+
     async def require_space(self, scope: RelationshipCrmScope) -> RelationshipSpace:
         space = await self._repository.get_space(scope)
         if space is None:
             raise RelationshipCrmDomainError("relationship_space_not_found")
-        if (
-            space.workspace_key != scope.workspace_key
-            or space.space_key != scope.space_key
-        ):
+        if space.workspace_key != scope.workspace_key or space.space_key != scope.space_key:
             raise RelationshipCrmDomainError("relationship_repository_scope_violation")
         return space
 
