@@ -184,6 +184,17 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
         allowed.intersection(principal.access_scope.account_ids)
     ):
         return fail("mtproto_scope_denied")
+    # Keep the existing error for clients that reject unknown arguments. Only an
+    # authorized search may expose a more specific reason. No paid mode exists.
+    if params.get("paid") is True and op in {
+        "dialogs", "messages", "inbox", "saved", "saved_list", "saved_get",
+        "channel_posts", "channel_summary",
+    }:
+        reason = "paid_operation_not_enabled"
+        return tool_error_result(
+            request_id=request_id, code="invalid_arguments", message=reason,
+            details={"sent": False, "reason": reason},
+        )
     try:
         if (op == "text_prepare" and params.get("text_format") == "markdown"
                 and isinstance(params.get("text"), str) and NAME.search(params["text"])):

@@ -622,3 +622,62 @@ async def test_ordered_packet(account, fault, journal, tmp_path, monkeypatch):
         assert await run("media_execute", **params) == receipt
         assert len(tg.sent) == 1 and tg.sent[0].message == "Standalone"
         assert len(tg.albums) == int(fault not in {"text_lost", "changed"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("account", ["RU", "BY"])
+async def test_paid_search_is_explicit_only_inside_owner_scope(account, monkeypatch):
+    config = settings()
+    workspace = "mark-personal"
+    accounts = frozenset({TELEGRAM_MARK_RU_ACCOUNT_ID})
+
+    async def authorize(**kwargs):
+        assert kwargs["required_scope"] == OWNER_SCOPE
+        if not kwargs["authorization"]:
+            raise mtproto_mcp.McpOAuthError(error="invalid_token", description="fixture")
+        return Principal(
+            "fixture-owner", "oauth2", frozenset({OWNER_SCOPE}),
+            AccessScope(workspace, accounts, frozenset()),
+        )
+
+    def no_bridge(*args, **kwargs):
+        pytest.fail("disabled paid search must not reach a bridge")
+
+    monkeypatch.setattr(mtproto_mcp, "authenticate_mcp_oauth", authorize)
+    monkeypatch.setattr(mtproto_mcp.httpx, "AsyncClient", no_bridge)
+
+    async def reject(op, args, authorization="Bearer fixture"):
+        envelope = await mtproto_mcp.call(
+            config, 1, PREFIX + op, {"account": account, **args}, authorization,
+        )
+        result = envelope["result"]
+        assert result["isError"] and result["structuredContent"]["sent"] is False
+        return result
+
+    args = {"peer_ref": "fixture", "paid": True}
+    for op in ("dialogs", "messages", "inbox", "saved", "saved_get", "saved_list",
+               "channel_posts", "channel_summary"):
+        assert "paid" not in INPUTS[op].model_json_schema()["properties"]
+        denied = await reject(op, args)
+        assert denied["structuredContent"] == {
+            "error": "invalid_arguments", "reason": "paid_operation_not_enabled", "sent": False,
+        }
+        assert denied["content"] == [{"type": "text", "text": "paid_operation_not_enabled"}]
+
+    for value in (False, 1, "true", None):
+        invalid = await reject("messages", {"peer_ref": "fixture", "paid": value})
+        assert invalid["structuredContent"] == {"error": "invalid_arguments", "sent": False}
+    for op in ("text_prepare", "attachment"):
+        invalid = await reject(op, args)
+        assert invalid["structuredContent"] == {"error": "invalid_arguments", "sent": False}
+
+    for authorization, scope, permitted in (
+        (None, "mark-personal", accounts),
+        ("Bearer fixture", "other", accounts),
+        ("Bearer fixture", "mark-personal", frozenset()),
+    ):
+        workspace, accounts = scope, permitted
+        result = await reject("messages", args, authorization)
+        assert result == await reject("messages", {"peer_ref": "fixture"}, authorization)
+        code = "invalid_token" if not authorization else "mtproto_scope_denied"
+        assert result["structuredContent"]["error"] == code
