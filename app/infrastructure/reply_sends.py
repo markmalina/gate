@@ -1659,6 +1659,7 @@ class SqlTelegramReplySender:
         evidence: dict[str, Any] | None,
         error_code: str | None,
     ) -> None:
+        from app.infrastructure.reply_media import _metadata
         from app.models.reply_media import ReplyMediaItem, ReplyMediaPackage
 
         media = reservation.context.media
@@ -1713,7 +1714,19 @@ class SqlTelegramReplySender:
                 )
             ).all()
         )
-        for row, item_receipt in zip(rows, receipt["items"], strict=True):
+        # Provider order belongs to the approved snapshot. Concurrent edits
+        # must neither reassign an ACK by ordinal nor discard the package proof.
+        receipts = {item["media_ref"]: item for item in receipt["items"]}
+        for row in rows:
+            item_receipt = receipts.get(str(row.id))
+            if item_receipt is None:
+                continue
+            index = item_receipt["position"] - 1
+            original = media["snapshot"]["items"][index]
+            actual = _metadata(row).to_dict()
+            actual["ordinal"] = item_receipt["position"]
+            if actual != original or row.data != media["items"][index]["data"]:
+                continue
             row.receipt_json = deepcopy(item_receipt)
             row.provider_message_id = item_receipt.get("provider_message_id")
         # Retain only route-validated provider messages; one outward row per
