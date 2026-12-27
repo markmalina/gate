@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.alpha_transcription_product import (
@@ -52,7 +52,6 @@ async def run_alpha_transcription_worker_loop(
 
     if not _configured(settings):
         return
-    await reconcile_interrupted_transcriptions(session_factory)
     async with httpx.AsyncClient() as http:
         storage = DropboxTranscriptionStorage(settings=settings, http=http)
         while True:
@@ -75,38 +74,38 @@ async def run_alpha_transcription_worker_loop(
                 await asyncio.sleep(_IDLE_SECONDS)
 
 
-async def reconcile_interrupted_transcriptions(
-    session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """Make uncertain provider outcomes terminal before any new processing."""
+async def _lease_now(session: AsyncSession) -> datetime:
+    # One clock for all replicas. Read it after acquiring the job lock.
+    now: datetime = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+    return now
 
-    async with session_factory() as session:
-        running = list(
-            await session.scalars(
-                select(AlphaTranscriptionPartModel).where(
-                    AlphaTranscriptionPartModel.state == "running"
-                )
-            )
+
+async def _expire_running(session: AsyncSession, job: AlphaTranscriptionJobModel) -> bool:
+    """The job is already locked and due. A consumed attempt never earns a new lease."""
+    running = list(await session.scalars(
+        select(AlphaTranscriptionPartModel)
+        .where(
+            AlphaTranscriptionPartModel.job_id == job.id,
+            AlphaTranscriptionPartModel.state == "running",
         )
-        job_ids: set[uuid.UUID] = set()
-        for part in running:
-            part.state = "unknown"
-            part.error_code = "alpha_transcription_interrupted_outcome_unknown"
-            part.completed_at = datetime.now(UTC)
-            job_ids.add(part.job_id)
-        for job_id in job_ids:
-            job = await session.get(AlphaTranscriptionJobModel, job_id)
-            if job is not None:
-                job.state = "unknown"
-                job.error_code = "alpha_transcription_interrupted_outcome_unknown"
-                job.next_attempt_at = None
-        await session.commit()
+        .with_for_update()
+    ))
+    if not running:
+        return False
+    job.state = "unknown"
+    job.error_code = "alpha_transcription_interrupted_outcome_unknown"
+    job.next_attempt_at = None
+    now = await _lease_now(session)
+    for part in running:
+        part.state = "unknown"
+        part.error_code = job.error_code
+        part.completed_at = now
+    return True
 
 
 async def _claim_next_job(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> uuid.UUID | None:
-    now = datetime.now(UTC)
     async with session_factory() as session:
         async with session.begin():
             job = await session.scalar(
@@ -117,15 +116,17 @@ async def _claim_next_job(
                     ),
                     or_(
                         AlphaTranscriptionJobModel.next_attempt_at.is_(None),
-                        AlphaTranscriptionJobModel.next_attempt_at <= now,
+                        AlphaTranscriptionJobModel.next_attempt_at <= func.now(),
                     ),
                 )
                 .order_by(AlphaTranscriptionJobModel.created_at)
                 .with_for_update(skip_locked=True)
                 .limit(1)
             )
-            if job is None:
+            # Startup and every subsequent poll share exactly the same recovery gate.
+            if job is None or await _expire_running(session, job):
                 return None
+            now = await _lease_now(session)
             if job.state == "queued":
                 job.state = "preparing"
                 job.started_at = job.started_at or now
@@ -171,11 +172,12 @@ async def _process_job(
                 await storage.upload_file(permanent_source_path, source)
                 await _set_source_path(session_factory, job_id, permanent_source_path)
             prepared = await prepare_media_chunks(source, root / "chunks")
-            await _ensure_parts(
+            if not await _ensure_parts(
                 session_factory=session_factory,
                 job_id=job_id,
                 prepared=prepared,
-            )
+            ):
+                return
             complete = await _transcribe_parts(
                 session_factory=session_factory,
                 job_id=job_id,
@@ -278,12 +280,16 @@ async def _ensure_parts(
     session_factory: async_sessionmaker[AsyncSession],
     job_id: uuid.UUID,
     prepared: PreparedMedia,
-) -> None:
+) -> bool:
     async with session_factory() as session:
-        job = await session.get(AlphaTranscriptionJobModel, job_id)
+        job = await session.get(AlphaTranscriptionJobModel, job_id, with_for_update=True)
         if job is None:
             raise AlphaTranscriptionError("alpha_transcription_job_missing")
+        if job.state not in {"preparing", "transcribing", "assembling"}:
+            return False
         latest = await get_job_parts(session, job_id=job_id)
+        if any(part.state in {"running", "unknown"} for part in latest):
+            return False
         if latest:
             if len(latest) != len(prepared.chunks):
                 raise AlphaTranscriptionError(
@@ -318,8 +324,9 @@ async def _ensure_parts(
         job.duration_millis = prepared.duration_millis
         job.chunk_count = len(prepared.chunks)
         job.state = "transcribing"
-        job.next_attempt_at = datetime.now(UTC) + _LEASE
+        job.next_attempt_at = await _lease_now(session) + _LEASE
         await session.commit()
+        return True
 
 
 async def _transcribe_parts(
@@ -350,8 +357,9 @@ async def _transcribe_parts(
             continue
         if row.state in {"failed", "unknown", "running"}:
             return False
-        await _mark_part_running(session_factory, row.id, job_id)
         data = chunk.path.read_bytes()
+        if not await _mark_part_running(session_factory, row.id, job_id):
+            return False
         continuity = prior_texts[-1][-1_000:] if prior_texts else None
         try:
             result = await provider.transcribe_part(
@@ -369,6 +377,10 @@ async def _transcribe_parts(
                 unknown=exc.outcome_unknown,
             )
             return False
+        # No external upload after another process settled this attempt.
+        async with session_factory.begin() as session:
+            if await _running_attempt(session, job_id, row.id) is None:
+                return False
         transcript = result.text.strip().encode("utf-8")
         path = _part_transcript_path(
             job_id,
@@ -386,7 +398,7 @@ async def _transcribe_parts(
                 unknown=True,
             )
             return False
-        await _complete_part(
+        if not await _complete_part(
             session_factory=session_factory,
             part_id=row.id,
             job_id=job_id,
@@ -395,14 +407,15 @@ async def _transcribe_parts(
             provider_ref=result.provider_operation_ref,
             billed_quantity=result.billed_quantity,
             actual_microusd=result.actual_microusd,
-        )
+        ):
+            return False
         prior_texts.append(result.text.strip())
     async with session_factory() as session:
         current = await session.get(AlphaTranscriptionJobModel, job_id)
         if current is None:
             return False
         current.state = "assembling"
-        current.next_attempt_at = datetime.now(UTC)
+        current.next_attempt_at = await _lease_now(session) + _LEASE
         await session.commit()
     return True
 
@@ -419,29 +432,38 @@ async def _mark_part_running(
     session_factory: async_sessionmaker[AsyncSession],
     part_id: uuid.UUID,
     job_id: uuid.UUID,
-) -> None:
-    async with session_factory() as session:
-        async with session.begin():
-            part = await session.scalar(
-                select(AlphaTranscriptionPartModel)
-                .where(AlphaTranscriptionPartModel.id == part_id)
-                .with_for_update()
-            )
-            job = await session.get(AlphaTranscriptionJobModel, job_id)
-            if (
-                part is None
-                or job is None
-                or part.state != "queued"
-                or part.attempts != 0
-            ):
-                raise AlphaTranscriptionError(
-                    "alpha_transcription_part_not_claimable"
-                )
-            part.state = "running"
-            part.attempts = 1
-            part.started_at = datetime.now(UTC)
-            job.provider_attempts += 1
-            job.next_attempt_at = datetime.now(UTC) + _LEASE
+) -> bool:
+    async with session_factory.begin() as session:
+        job = await session.get(AlphaTranscriptionJobModel, job_id, with_for_update=True)
+        now = await _lease_now(session)
+        if (job is None or job.state != "transcribing" or job.next_attempt_at is None
+                or job.next_attempt_at <= now):
+            return False
+        part = await session.get(AlphaTranscriptionPartModel, part_id, with_for_update=True)
+        if part is None or part.job_id != job_id or part.state != "queued" or part.attempts:
+            return False
+        part.state = "running"
+        part.attempts = 1
+        part.started_at = now
+        job.provider_attempts += 1
+        job.next_attempt_at = part.started_at + _LEASE
+        return True
+
+
+async def _running_attempt(
+    session: AsyncSession, job_id: uuid.UUID, part_id: uuid.UUID,
+) -> tuple[AlphaTranscriptionJobModel, AlphaTranscriptionPartModel] | None:
+    # Each explicit retry has a new immutable part ID. Lock in recovery order.
+    job = await session.get(AlphaTranscriptionJobModel, job_id, with_for_update=True)
+    if job is None or job.state != "transcribing":
+        return None
+    part = await session.get(AlphaTranscriptionPartModel, part_id, with_for_update=True)
+    if part is None or part.job_id != job_id or part.state != "running" or part.attempts != 1:
+        return None
+    if job.next_attempt_at is None or job.next_attempt_at <= await _lease_now(session):
+        await _expire_running(session, job)
+        return None
+    return job, part
 
 
 async def _mark_part_provider_error(
@@ -452,18 +474,15 @@ async def _mark_part_provider_error(
     code: str,
     unknown: bool,
 ) -> None:
-    async with session_factory() as session:
-        part = await session.get(AlphaTranscriptionPartModel, part_id)
-        job = await session.get(AlphaTranscriptionJobModel, job_id)
-        if part is not None:
-            part.state = "unknown" if unknown else "failed"
-            part.error_code = code
-            part.completed_at = datetime.now(UTC)
-        if job is not None:
-            job.state = "unknown" if unknown else "failed"
-            job.error_code = code
-            job.next_attempt_at = None
-        await session.commit()
+    async with session_factory.begin() as session:
+        attempt = await _running_attempt(session, job_id, part_id)
+        if attempt is None:
+            return
+        job, part = attempt
+        part.state = job.state = "unknown" if unknown else "failed"
+        part.error_code = job.error_code = code
+        part.completed_at = await _lease_now(session)
+        job.next_attempt_at = None
 
 
 async def _complete_part(
@@ -476,14 +495,12 @@ async def _complete_part(
     provider_ref: str | None,
     billed_quantity: int,
     actual_microusd: int,
-) -> None:
-    async with session_factory() as session:
-        part = await session.get(AlphaTranscriptionPartModel, part_id)
-        job = await session.get(AlphaTranscriptionJobModel, job_id)
-        if part is None or job is None or part.state != "running":
-            raise AlphaTranscriptionError(
-                "alpha_transcription_part_completion_invalid"
-            )
+) -> bool:
+    async with session_factory.begin() as session:
+        attempt = await _running_attempt(session, job_id, part_id)
+        if attempt is None:
+            return False
+        job, part = attempt
         part.state = "completed"
         part.provider_operation_ref = provider_ref
         part.billed_quantity = billed_quantity
@@ -491,12 +508,12 @@ async def _complete_part(
         part.transcript_path = path
         part.transcript_sha256 = sha256_bytes(transcript)
         part.transcript_chars = len(transcript.decode("utf-8"))
-        part.completed_at = datetime.now(UTC)
+        part.completed_at = await _lease_now(session)
         job.completed_chunk_count += 1
         job.billed_quantity += billed_quantity
         job.actual_microusd += actual_microusd
-        job.next_attempt_at = datetime.now(UTC) + _LEASE
-        await session.commit()
+        job.next_attempt_at = part.completed_at + _LEASE
+        return True
 
 
 async def _assemble_artifacts(
@@ -615,7 +632,7 @@ async def _mark_job_error(
     retryable_assembly: bool,
 ) -> None:
     async with session_factory() as session:
-        job = await session.get(AlphaTranscriptionJobModel, job_id)
+        job = await session.get(AlphaTranscriptionJobModel, job_id, with_for_update=True)
         if job is None or job.state in {"completed", "duplicate", "unknown"}:
             return
         job.error_code = code
@@ -625,7 +642,7 @@ async def _mark_job_error(
             and job.chunk_count > 0
         ):
             job.state = "assembling"
-            job.next_attempt_at = datetime.now(UTC) + _RETRY_ASSEMBLY
+            job.next_attempt_at = await _lease_now(session) + _RETRY_ASSEMBLY
         else:
             job.state = "failed"
             job.next_attempt_at = None
