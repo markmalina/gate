@@ -9,6 +9,7 @@ from uuid import UUID
 from app.core.mcp_security import Principal
 
 SEND_MESSAGE_SCOPE = "gate:messages:send"
+ReplyMedia = dict[str, Any]
 
 
 class ReplySendError(Exception):
@@ -66,7 +67,7 @@ class ReplySendResult:
     draft_revision: int | None = None
     runtime_revision: str | None = None
     reservation_time: str | None = None
-    media: dict[str, Any] | None = None
+    media: ReplyMedia | None = None
 
 
 class ReplySendExecutor(Protocol):

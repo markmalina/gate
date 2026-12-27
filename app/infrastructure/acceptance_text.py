@@ -390,7 +390,7 @@ async def _guards(sender: SqlTelegramReplySender, snapshot: _Snapshot, owner: _O
         "runtime_send_disabled",
     )
     require(
-        await sender._load_attempt_model(draft_id=step.draft) is None,
+        await sender._attempts.by_draft(draft_id=step.draft) is None,
         "draft_already_used",
     )
     await sender._raise_if_task_send_blocked(
