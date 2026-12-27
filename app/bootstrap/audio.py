@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 
 from app.core.config import Settings
+from app.core.config_profiles import WatchWake
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,26 +17,12 @@ class WatchSignals:
 
 
 def build_watch_signals(settings: Settings) -> WatchSignals:
-    watch_wake_enabled = getattr(settings, "gate_watch_webhook_enabled", False)
-    watch_mark_wake = asyncio.Event()
-    watch_update_wake = (
-        watch_mark_wake if getattr(settings, "gate_watch_mark_updates_enabled", False) else None
-    )
-    watch_archive_wake = (
-        asyncio.Event()
-        if watch_wake_enabled and getattr(settings, "gate_watch_webhook_archive_enabled", False)
-        else None
-    )
-    watch_transcription_wake = (
-        asyncio.Event()
-        if watch_archive_wake is not None
-        and settings.gate_watch_webhook_transcription_admission.get_secret_value()
-        else None
-    )
+    profile = WatchWake.from_settings(settings)
+    mark = asyncio.Event()
     return WatchSignals(
-        watch_wake_enabled,
-        watch_mark_wake,
-        watch_update_wake,
-        watch_archive_wake,
-        watch_transcription_wake,
+        enabled=profile.webhook,
+        mark=mark,
+        update=mark if profile.updates else None,
+        archive=asyncio.Event() if profile.archive else None,
+        transcription=asyncio.Event() if profile.transcription else None,
     )

@@ -10,6 +10,7 @@ from app.api.mcp_results import JsonObject, tool_error_result, tool_result
 from app.application.acceptance_plan import PAIR, require
 from app.application.acceptance_trial import MAX_TEXTS
 from app.core.config import Settings
+from app.core.config_profiles import BusinessSwitches, TelegramWorkers
 from app.core.mcp_security import Principal
 from app.infrastructure.acceptance_identity import authenticate_trial
 from app.infrastructure.acceptance_supervisor import TrialSupervisor
@@ -22,18 +23,23 @@ class Resolver(Protocol):
 
 
 def configured(settings: Settings) -> bool:
+    if not isinstance(settings, Settings):
+        return False
+    business = BusinessSwitches.from_settings(settings)
+    workers = TelegramWorkers.from_settings(settings)
     return (
-        isinstance(settings, Settings)
-        and settings.mcp_auth_mode == "oauth"
+        settings.mcp_auth_mode == "oauth"
         and settings.gate_mcp_enabled
         and settings.gate_env == "production"
+        # A supplied platform environment can veto the preview, never enable it.
+        and settings.railway_environment_name in (None, "production")
         and settings.deployment_service == "gate"
         and settings.gate_workspace_id == "mark-personal"
-        and settings.gate_send_enabled
-        and settings.gate_account_ru_send_enabled
-        and settings.gate_account_by_send_enabled
-        and settings.gate_telegram_worker_enabled
-        and settings.gate_reply_sequence_worker_enabled
+        and business.enabled
+        and business.ru
+        and business.by
+        and workers.telegram
+        and workers.sequences
         and bool(settings.gate_watch_voice_work_owner_subject.get_secret_value().strip())
     )
 

@@ -145,6 +145,9 @@ class Settings(BaseSettings):
     mcp_read_project_ids: str = Field(default="", validation_alias="MCP_READ_PROJECT_IDS")
     deployment_sha: str = Field(default="unknown", validation_alias="RAILWAY_GIT_COMMIT_SHA")
     deployment_service: str = Field(default="gate", validation_alias="RAILWAY_SERVICE_NAME")
+    railway_environment_name: str | None = Field(
+        default=None, validation_alias="RAILWAY_ENVIRONMENT_NAME", repr=False
+    )
     gate_account_ru_business_connection_id: str = Field(
         default="", validation_alias="GATE_ACCOUNT_RU_BUSINESS_CONNECTION_ID"
     )
