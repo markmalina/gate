@@ -58,3 +58,29 @@ def test_partial_or_unmatched_ack_is_not_full_business_success():
         assert not read.sent and read.status == "unknown"
         assert read.media["items"][0]["provider_message_id"] == "17"
         assert read.media["items"][1]["outcome"] == "unknown"
+
+
+def test_short_album_ack_is_partial_without_guessing_positions():
+    from app.application.reply_receipt import _delivery
+
+    context = _media_context()
+    context.media["expected_message_count"] = 3
+    attempt = _attempt(context, "unknown")
+    proof = {
+        "attempt_id": str(attempt.id),
+        "package_id": str(context.media["package_id"]),
+        "package_sha256": context.media["package_sha256"],
+        "expected_message_count": 3,
+        "confirmed_message_count": 2,
+        "provider_message_ids": ["742", "744"],
+        "items": [{"outcome": "unknown"} for _ in range(3)],
+    }
+    assert _delivery(attempt, context, proof, False).effect is Effect.PARTIAL
+    assert [item["outcome"] for item in proof["items"]] == ["unknown"] * 3
+    for changes in (
+        {"attempt_id": "other"}, {"package_id": "other"}, {"package_sha256": "other"},
+        {"confirmed_message_count": True}, {"confirmed_message_count": 3},
+        {"provider_message_ids": ["742", "742"]}, {"provider_message_ids": ["742", "0"]},
+        {"expected_message_count": 4}, {"provider_message_ids": ["742"]},
+    ):
+        assert _delivery(attempt, context, proof | changes, False).effect is Effect.UNKNOWN

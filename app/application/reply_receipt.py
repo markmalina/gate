@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from app.application.delivery_outcome import Dispatch, Projection, Receipt, classify_delivery
+from app.application.delivery_outcome import (
+    Delivery,
+    Dispatch,
+    Projection,
+    Receipt,
+    classify_delivery,
+)
 from app.application.reply_sends import ReplyMedia, ReplySendResult
 from app.application.telegram_formatting import CAPTION_FORMAT_KEY, FORMAT_KEY, FormattingPreview
 from app.application.telegram_rich import RichPreview
@@ -151,6 +157,47 @@ def conversation_status(status: str, *, unanswered: bool) -> str | None:
     return ConversationStatus.OPEN.value if unanswered else ConversationStatus.REPLIED.value
 
 
+def _delivery(
+    attempt: AttemptSnapshot,
+    context: SendContextSnapshot,
+    media: ReplyMedia | None,
+    rich_ambiguous: bool,
+) -> Delivery:
+    receipt = Receipt.NONE
+    if attempt.status == SendAttemptStatus.SENT.value:
+        receipt = Receipt.ACCEPTED
+    elif (
+        attempt.status == SendAttemptStatus.UNKNOWN.value
+        and context.media is not None
+        and media is not None
+        and media.get("package_id") == str(context.media["package_id"])
+        and media.get("attempt_id") == str(attempt.id)
+        and media.get("package_sha256") == context.media["package_sha256"]
+    ):
+        # A short album response proves a subset of accepted messages without
+        # establishing which approved items they represent. Never guess positions.
+        ids = media.get("provider_message_ids")
+        count = media.get("confirmed_message_count")
+        expected = context.media["expected_message_count"]
+        if (
+            type(count) is int and 0 < count < expected
+            and media.get("expected_message_count") == expected
+            and isinstance(ids, list) and len(ids) == count
+            and all(isinstance(i, str) and i.isascii() and i.isdecimal()
+                    and not i.startswith("0") for i in ids)
+            and len(set(ids)) == count
+        ) or (
+            isinstance(media.get("items"), list) and any(
+                isinstance(item, dict) and item.get("outcome") == "sent" for item in media["items"]
+            )
+        ):
+            receipt = Receipt.PARTIAL
+    dispatch = Dispatch.POSSIBLE
+    if attempt.status == SendAttemptStatus.RESERVED.value and not rich_ambiguous:
+        dispatch = Dispatch.RESERVED
+    return classify_delivery(receipt, dispatch, Projection.UNOBSERVED)
+
+
 def project_receipt(
     *,
     attempt: AttemptSnapshot,
@@ -168,17 +215,7 @@ def project_receipt(
     # SENT is the durable, route-validated full acknowledgement. A bare ID
     # on an UNKNOWN attempt may instead be evidence for reconciliation.
     media = media_receipts.get(context.media["package_id"]) if context.media else None
-    receipt = Receipt.NONE
-    if attempt.status == SendAttemptStatus.SENT.value:
-        receipt = Receipt.ACCEPTED
-    elif media and isinstance(media.get("items"), list) and any(
-        isinstance(item, dict) and item.get("outcome") == "sent" for item in media["items"]
-    ):
-        receipt = Receipt.PARTIAL
-    dispatch = Dispatch.POSSIBLE
-    if attempt.status == SendAttemptStatus.RESERVED.value and not rich_ambiguous:
-        dispatch = Dispatch.RESERVED
-    delivery = classify_delivery(receipt, dispatch, Projection.UNOBSERVED)
+    delivery = _delivery(attempt, context, media, rich_ambiguous)
     return ReplySendResult(
         attempt_id=attempt.id,
         draft_id=attempt.draft_id,
