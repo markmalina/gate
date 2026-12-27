@@ -25,6 +25,7 @@ from app.api.sprint15b_routes import router as sprint15b_router
 from app.api.sprint16_raw_routes import router as sprint16_raw_router
 from app.api.sprint16d_clean_inbox_routes import router as sprint16d_clean_inbox_router
 from app.api.sprint17_send_draft_routes import router as sprint17_send_draft_router
+from app.application.acceptance_trial import trial_command
 from app.application.telegram_business_text_inbox import (
     is_telegram_business_text_cutover_update,
 )
@@ -92,6 +93,9 @@ async def durable_telegram_webhook(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Durable Telegram receipt is unavailable",
         ) from None
+
+    if trial_command(accepted_update) is not None:
+        return {"ok": True, "accepted": True}
 
     if await telegram_command(accepted_update, settings, session, telegram):
         return {"ok": True, "accepted": True}

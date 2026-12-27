@@ -144,6 +144,25 @@ def matches(live: dict[str, Any], binding: tuple[str, int]) -> bool:
     )
 
 
+def text_receipt_matches(
+    message: object, *, chat_id: str, business_connection_id: str | None, text: str,
+) -> bool:
+    """Keep short legacy replies, but never ignore contradictory Telegram evidence."""
+    if not isinstance(message, dict):
+        return False
+    if "chat" in message:
+        chat = message["chat"]
+        if not isinstance(chat, dict) or chat.get("type", "private") != "private":
+            return False
+        recipient = chat.get("id")
+        if type(recipient) not in (int, str) or str(recipient) != chat_id:
+            return False
+    return (
+        message.get("business_connection_id", business_connection_id) == business_connection_id
+        and message.get("text", text) == text
+    )
+
+
 async def render(
     session: AsyncSession, row: AuditLog, destination: int,
 ) -> str | None:
@@ -238,7 +257,9 @@ async def dispatch_notice(factory: Factory, telegram: TelegramClient, settings: 
             state = "unknown"
             if response.get("ok") is True and isinstance(result, dict):
                 mid = result.get("message_id")
-                if type(mid) is int and mid > 0:
+                if type(mid) is int and mid > 0 and text_receipt_matches(
+                    result, chat_id=str(binding[1]), business_connection_id=None, text=message,
+                ):
                     receipt, state = mid, "sent"
     except TelegramApiError as exc:
         state = "unknown" if started else "unavailable"

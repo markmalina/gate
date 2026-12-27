@@ -40,7 +40,7 @@ from app.infrastructure.dialog_snapshots import (
     require_saved_dialog_snapshot,
 )
 from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer, stop_sequences
-from app.infrastructure.sequence_notice import failed_attempt
+from app.infrastructure.sequence_notice import failed_attempt, text_receipt_matches
 from app.models.domain import (
     Account,
     AuditLog,
@@ -343,6 +343,18 @@ class SqlTelegramReplySender:
                 raise RuntimeError("Telegram API did not confirm delivery")
             if context.media is None and _provider_message_id(telegram_result) is None:
                 raise RuntimeError("Telegram API did not return a confirmed message id")
+            if (
+                context.media is None
+                and context.document_sha256 is None
+                and not isinstance(context.formatting, RichPreview)
+                and not text_receipt_matches(
+                    telegram_result.get("result"),
+                    chat_id=context.target_chat_id,
+                    business_connection_id=reservation.business_connection_id,
+                    text=context.formatting.text if context.formatting else context.draft_text,
+                )
+            ):
+                raise RuntimeError("telegram_text_ack_mismatch")
         except Exception as exc:
             status, error_code = _delivery_failure(exc)
             if reservation.context.media is not None and not provider_started:

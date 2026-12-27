@@ -1,0 +1,295 @@
+"""One private Gate #1008 run. No MCP registration and no provider credentials.
+
+The Work capability lives only in the trusted executor. Restart loses it; a
+different process cannot mint a replacement from the journal or trial UUID.
+"""
+
+from __future__ import annotations
+
+import secrets
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID, uuid4, uuid5
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.application.acceptance_plan import (
+    MAX_SECONDS,
+    NOTICE,
+    TASK,
+    AcceptancePlan,
+    AdmissionDenied,
+    digest,
+    executor,
+    require,
+)
+from app.application.acceptance_trial import render_trial, validate_trial
+from app.core.config import Settings
+from app.core.mcp_security import Principal
+from app.infrastructure import acceptance_ledger as ledger
+from app.infrastructure.acceptance_owner import (
+    apply_owner_receipt,
+    prepare_trial,
+    rebuild_trial,
+    stop_trial,
+)
+from app.infrastructure.acceptance_text import _check_live, _pair
+from app.infrastructure.dialog_snapshots import lock_dialog_ingress
+from app.models.domain import DEFAULT_PROJECT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID, AuditLog
+
+
+@dataclass(frozen=True, repr=False)
+class Execution:
+    plan: AcceptancePlan
+    proof: bytes
+
+    def check(self, principal: Principal) -> None:
+        _check_plan(self.plan)
+        require(
+            self.plan.worker == executor(principal, self.proof)
+            and DEFAULT_PROJECT_ID in principal.access_scope.project_ids,
+            "execution_changed",
+        )
+
+
+def _check_plan(plan: AcceptancePlan) -> None:
+    validate_trial(plan)
+    require(plan.task == TASK and bool(plan.notice_owner_sha256), "wrong_assignment")
+
+
+def _proposal_id(fingerprint: str) -> UUID:
+    return uuid5(TASK, "proposal/" + fingerprint)
+
+
+async def _now(session: AsyncSession) -> int:
+    now: datetime = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+    return int(now.timestamp())
+
+
+async def _unused(session: AsyncSession) -> None:
+    decision = await ledger._locked(session, TASK)
+    require(
+        decision is None and await session.get(AuditLog, ledger._id("revoke", TASK)) is None,
+        "already_decided",
+    )
+
+
+async def prepare(
+    session: AsyncSession,
+    principal: Principal,
+    drafts: tuple[UUID, ...],
+) -> tuple[Execution, str]:
+    """Server-only. Return only the rendered second element to the owner."""
+    await _unused(session)
+    proof = secrets.token_bytes(32)
+    plan = await prepare_trial(
+        session,
+        principal=principal,
+        proof=proof,
+        task=TASK,
+        drafts=drafts,
+        expires=await _now(session) + MAX_SECONDS,
+    )
+    execution = Execution(plan, proof)
+    execution.check(principal)
+    fingerprint = plan.fingerprint()
+    # Draft references are internal. No text, recipient, connection or raw proof.
+    session.add(
+        ledger._event(
+            _proposal_id(fingerprint),
+            "proposal",
+            plan=fingerprint,
+            worker=plan.worker,
+            expires=str(plan.expires),
+            drafts=",".join(str(item.draft) for item in plan.actions),
+        )
+    )
+    await session.flush()
+    return execution, render_trial(plan)
+
+
+async def approve(session: AsyncSession, receipt_id: UUID, fingerprint: str) -> None:
+    """Trusted ingress. The hash selects a preview; it cannot grant consent."""
+    await _unused(session)
+    row = await session.get(AuditLog, _proposal_id(fingerprint))
+    require(
+        row is not None
+        and row.actor == ledger._ACTOR
+        and row.action == ledger._ACTOR + ".proposal"
+        and row.metadata_.get("plan") == fingerprint,
+        "proposal_missing",
+    )
+    assert row is not None
+    data = row.metadata_
+    plan = await rebuild_trial(
+        session,
+        worker=data["worker"],
+        task=TASK,
+        expires=int(data["expires"]),
+        drafts=tuple(UUID(item) for item in data["drafts"].split(",")),
+    )
+    _check_plan(plan)
+    require(plan.fingerprint() == fingerprint, "proposal_changed")
+    await apply_owner_receipt(session, receipt_id=receipt_id, plan=plan)
+
+
+async def stop(session: AsyncSession, receipt_id: UUID) -> None:
+    await stop_trial(session, receipt_id=receipt_id, task=TASK)
+
+
+@dataclass(frozen=True, repr=False)
+class Notice:
+    attempt: UUID
+    owner: int
+
+    def confirmed(self, response: object) -> bool:
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            return False
+        msg = response.get("result")
+        if not isinstance(msg, dict) or not isinstance(msg.get("chat"), dict):
+            return False
+        chat = msg["chat"]
+        return (
+            type(msg.get("message_id")) is int
+            and msg["message_id"] > 0
+            and chat.get("type") == "private"
+            and type(chat.get("id")) is int
+            and chat["id"] == self.owner
+            and msg.get("text") == NOTICE
+            and "business_connection_id" not in msg
+        )
+
+
+async def reserve_notice(
+    session: AsyncSession,
+    execution: Execution,
+    principal: Principal,
+) -> Notice:
+    """Commit this token before the sole owner notice. Lost response is terminal."""
+    execution.check(principal)
+    plan = execution.plan
+    fingerprint = plan.fingerprint()
+    decision = await ledger._locked(session, TASK)
+    require(decision is not None and decision.metadata_ == {"plan": fingerprint}, "inactive")
+    require(await session.get(AuditLog, ledger._id("revoke", TASK)) is None, "revoked")
+    owner = await ledger._bindings(session, plan)
+    require(digest(owner) == plan.notice_owner_sha256, "owner_changed")
+    for step in plan.actions:
+        prior = await session.get(AuditLog, ledger._id("attempt", step.draft))
+        result = await session.get(AuditLog, ledger._id("result", step.draft))
+        require(
+            prior is not None
+            and prior.actor == ledger._ACTOR
+            and prior.action == ledger._ACTOR + ".reserved"
+            and prior.metadata_.get("plan") == fingerprint
+            and result is not None
+            and result.actor == ledger._ACTOR
+            and result.action == ledger._ACTOR + ".sent"
+            and result.metadata_ == prior.metadata_,
+            "not_complete",
+        )
+    key = ledger._id("notice", TASK)
+    require(await session.get(AuditLog, key) is None, "notice_consumed")
+    require(await _now(session) < plan.expires, "expired")
+    attempt = uuid4()
+    session.add(
+        ledger._event(key, "notice", plan=fingerprint, attempt=str(attempt), owner=digest(owner))
+    )
+    await session.flush()
+    return Notice(attempt, owner)
+
+
+async def settle_notice(session: AsyncSession, token: Notice, response: object) -> None:
+    """Only for the trusted transport. An unknown outcome never enables retry."""
+    await ledger._locked(session, TASK)
+    row = await session.get(AuditLog, ledger._id("notice", TASK))
+    require(
+        row is not None
+        and row.actor == ledger._ACTOR
+        and row.action == ledger._ACTOR + ".notice"
+        and row.metadata_.get("attempt") == str(token.attempt)
+        and row.metadata_.get("owner") == digest(token.owner),
+        "unknown_notice",
+    )
+    key = ledger._id("notice_result", TASK)
+    state = "notice_sent" if token.confirmed(response) else "notice_unknown"
+    meta = {"attempt": str(token.attempt)}
+    if state == "notice_sent":
+        assert isinstance(response, dict)
+        meta["provider_message_id"] = str(response["result"]["message_id"])
+    existing = await session.get(AuditLog, key)
+    if existing is not None:
+        require(
+            existing.actor == ledger._ACTOR
+            and existing.action == ledger._ACTOR + "." + state
+            and existing.metadata_ == meta,
+            "settlement_conflict",
+        )
+        return
+    session.add(ledger._event(key, state, **meta))
+    await session.flush()
+
+
+async def decide(session: AsyncSession, receipt_id: UUID, decision: str) -> None:
+    """The outer transaction owns receipt + outbox. Denied commands confer nothing."""
+    try:
+        async with session.begin_nested():
+            if decision == "stop":
+                await stop(session, receipt_id)
+            else:
+                await approve(session, receipt_id, decision)
+    except AdmissionDenied:
+        # Keep rejected receipts durable. Database failures must propagate.
+        return
+
+
+async def execute_notice(
+    session: AsyncSession,
+    execution: Execution,
+    principal: Principal,
+    settings: Settings,
+    *,
+    probe: Callable[[str], Awaitable[object]],
+    deliver: Callable[[str, str], Awaitable[object]],
+) -> str:
+    """Private, one-shot dispatcher. A failed or interrupted delivery consumes its slot."""
+    execution.check(principal)
+    require(
+        settings.gate_send_enabled
+        and settings.gate_account_ru_send_enabled
+        and settings.gate_workspace_id == "mark-personal"
+        and settings.telegram_bot_username == "gate_m_bot",
+        "runtime_send_disabled",
+    )
+    async with session.begin():
+        decision = await ledger._locked(session, TASK)
+        require(
+            decision is not None
+            and decision.metadata_ == {"plan": execution.plan.fingerprint()}
+            and await session.get(AuditLog, ledger._id("revoke", TASK)) is None
+            and await session.get(AuditLog, ledger._id("notice", TASK)) is None
+            and await _now(session) < execution.plan.expires,
+            "notice_unavailable",
+        )
+        pair = await _pair(session)
+    for endpoint in pair.values():
+        _check_live(endpoint, await probe(endpoint.connection))
+    async with session.begin():
+        await lock_dialog_ingress(session)
+        token = await reserve_notice(session, execution, principal)
+        require(
+            await _pair(session) == pair
+            and token.owner == pair[TELEGRAM_MARK_RU_ACCOUNT_ID].identity,
+            "binding_changed",
+        )
+    response = None
+    if datetime.now(UTC).timestamp() < execution.plan.expires:
+        try:
+            response = await deliver(str(token.owner), NOTICE)
+        except Exception:
+            pass
+    async with session.begin():
+        await settle_notice(session, token, response)
+    return "sent" if token.confirmed(response) else "unknown"

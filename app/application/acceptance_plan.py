@@ -6,14 +6,16 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from app.core.mcp_security import Principal
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
 
+TASK = uuid5(NAMESPACE_URL, "https://github.com/markmalina/gate/issues/1008/owner-test/v1")
 PAIR = frozenset((TELEGRAM_MARK_RU_ACCOUNT_ID, TELEGRAM_MARK_BY_ACCOUNT_ID))
 MAX_ACTIONS = 8
 MAX_SECONDS = 1800
+NOTICE = "Gate #1008 · Тестовая серия завершена"
 
 
 class AdmissionDenied(Exception):
@@ -97,6 +99,7 @@ class AcceptancePlan:
     worker: str
     actions: tuple[TestAction, ...]
     expires: int
+    notice_owner_sha256: str = ""
 
     def fingerprint(self) -> str:
         require(
@@ -104,6 +107,10 @@ class AcceptancePlan:
             and isinstance(self.task, UUID)
             and bool(re.fullmatch("[0-9a-f]{64}", self.worker))
             and type(self.expires) is int
+            and (
+                self.notice_owner_sha256 == ""
+                or bool(re.fullmatch("[0-9a-f]{64}", self.notice_owner_sha256))
+            )
             and type(self.actions) is tuple
             and 0 < len(self.actions) <= MAX_ACTIONS
             and len({item.draft for item in self.actions}) == len(self.actions)
@@ -116,5 +123,6 @@ class AcceptancePlan:
                 self.worker,
                 self.expires,
                 [item.fingerprint() for item in self.actions],
+                [self.notice_owner_sha256, NOTICE] if self.notice_owner_sha256 else None,
             ]
         )
