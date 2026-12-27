@@ -4,6 +4,34 @@
 
 Обязательная точка входа Gate Work. [Каноническая очередь #787](https://github.com/markmalina/gate/issues/787) · [AI WORK-RULES](https://github.com/markmalina/ai/blob/main/WORK-RULES.md) · [план восстановления и исторические критерии](GATE-RECOVERY-PLAN.md) · [метрики и расходы](GATE-METRICS.md).
 
+## Программа #1008 · исходная точка A1
+
+[Координация](https://github.com/markmalina/gate/issues/1008#issuecomment-8122766065) · [Реестр 41 шага и 28 сценариев](https://github.com/markmalina/gate/blob/6e5a7b83bbf8d4720a89aec0a1e712c9558ff68f/docs/audit/2026-12-27/CHECKLIST.md) · [Регламент](https://github.com/markmalina/ai/blob/main/WORK-RULES.md)
+
+Снимок 27.12.2026, 14:31–14:39 UTC (17:31–17:39 МСК). Сверять заново перед выпуском. База сравнения — [main 5fa411c2f1b825d2d9f575f1bc827e2ded0ed014](https://github.com/markmalina/gate/actions/runs/51914120029). Код приложения в этой версии совпадает с [A = a4cea36f2377f71d4f864df9eadf07caf1a1a69f](https://github.com/markmalina/gate/actions/runs/51808753258). [Четыре изменённых файла](https://github.com/markmalina/gate/compare/a4cea36f2377f71d4f864df9eadf07caf1a1a69f...5fa411c2f1b825d2d9f575f1bc827e2ded0ed014) относятся к recovery и тесту. Успех повторной попытки CI сам по себе не запускает процессы выпуска RU/BY, которые проверяют run_attempt = 1.
+
+| Установка и запуск | Ожидание и наблюдение | Проверка и границы |
+|---|---|---|
+| gate-backend production, uvicorn app.main:app, alembic upgrade head | A → A на Railway и в source_sha. PostgreSQL 18.6. Ожидается 0131_gate_voice_cap, [ready](https://gate-production-bab1.up.railway.app/ready) подтверждает равенство наборов ревизий, номер в БД отдельно не читали | [live](https://gate-production-bab1.up.railway.app/live) alive, проверка БД и миграций ok. Снимок пользователя подтверждает одну доступную привязку Business. Не менять ожидающий пакет PostgreSQL |
+| Telegram, Calls и Watch внутри app.main | A → A общий процесс. Отдельных SHA нет. Для внешнего запуска Watch отдельное наблюдение SHA отсутствует | Telegram Voice ready, Calls inbox без ошибки, у Watch пять незавершённых. [Предыдущие результаты](https://github.com/markmalina/gate/issues/787#issuecomment-8115985386) не переигрывать |
+| gate-mtproto-s2 staging, uvicorn app.personal_telegram.s2_enrollment_web:app | A → A на Railway, самостоятельный SHA процесса неизвестен. Источник журнала RU настроен на PG17, точная ревизия БД не наблюдалась | Состояние после выбора собственного Saved SUCCESS. Проверка записи отдельно |
+| Та же среда, uvicorn app.personal_telegram.by_enrollment_web:app | Пакет из A → 9f07dc429694f06e1741a4335af63878f6e92d94 на Railway. [Разница только railway.toml](https://github.com/markmalina/gate/compare/a4cea36f2377f71d4f864df9eadf07caf1a1a69f...9f07dc429694f06e1741a4335af63878f6e92d94) | После выбора собственного Saved SUCCESS. Не свидетельствует о второй привязке Business. В обоих случаях работают отдельные GitHub workflows, закреплённые источники не переключать |
+| gate-recovery-main production и gate-recovery-ru staging, run.py backup main / ru | Ожидался main снимка, обе установки на нём. Раздельные release/recovery-main и release/recovery-ru | [Плановый результат](https://github.com/markmalina/gate/issues/988#issuecomment-8115972515) 135 и 4 таблицы, 338 внешних оригиналов. Не повторять экспорт для проверки check |
+| Изолированные тесты, scripts/gate-baseline.mjs, ops/recovery/drill.py | Временные процессы. Постоянного стенда полной копии приложения в проверенных двух средах нет | Только синтетика. Прямые обращения к моделям и Telegram исключены. S1, W1 и AQUB вне исполнения |
+
+От [b581f325](https://github.com/markmalina/gate/compare/b581f325be2ebefbc1ffc082108dd9c54a670d2f...5fa411c2f1b825d2d9f575f1bc827e2ded0ed014) до main снимка изменены 164 файла (+17 418, −412). В app/personal_telegram и app/api добавлены продолжение поиска и архива (#1074, #1075), контроль загрузки и пересылок (#1069, #1071). В app/application, app/infrastructure и app/worker изменены пауза, остановка, параллельность и уведомления (#1076, #1077, #1080). Учёт аудио уточнён в #1078 и #1079. Изменения ops/recovery в #1081 разделили хранилища. Живую серию по этим результатам не принимать.
+
+### Повторная сверка без отправок
+
+Python 3.12.16 в локальном Work, Node 24.24.0, зависимости по constraints/ci.txt, constraints/runtime.txt и отдельно ops/recovery/requirements.txt. Тестовые метки UTC. Даты в отчётах переводятся в Europe/Moscow.
+
+1. `node scripts/gate-baseline.mjs sample` выдаёт gate-A1-v1. Из четырёх случаев к проверке сценария готов только control. Подмена SHA процесса даёт runtime_drift, отсутствие стенда — unavailable, отставание схемы при живом процессе — migration_failed. Проверить через `node --test tests/ops/gate-baseline.test.mjs`.
+2. В приватном временном JSON объединить поля main (ожидаемая полная ревизия приложения), railway (status, sha), runtime (только service, environment, commit, source_sha из gate_get_status), live и ready (соответствующие ответы HTTP). `node scripts/gate-baseline.mjs gate observed.json` сверяет экземпляр. Не подставлять SHA за отсутствующие показания. Нулевой код только разрешает перейти к функциональной проверке.
+3. `node scripts/gate-baseline.mjs catalog tools.json names.json` сравнивает ответ JSON-RPC tools/list с массивом имён текущего клиента без префикса подключения. 0 — имена совпали и пара управления серией присутствует, 1 — расхождение, 2 — неверный вход. [На исходной установке](https://github.com/markmalina/gate/issues/1006#issuecomment-8122799347) 104 имени, 3 только для приложения, 101 доступно модели на сервере, 100 в Work. Отсутствует gate_stop_reply_sequence. Отдельно сверить схемы, права и фактическую доступность. До этого не ставить живую серию.
+4. `python -m pytest tests/test_recovery_freshness.py tests/test_recovery_app_folder.py` проверяет обнаружение пропуска и частичных наборов. Внешний монитор и доставка тревоги требуют самостоятельного доказательства. Не использовать вызов backup для теста мониторинга.
+
+## Историческая точка отсчёта
+
 Срез **26 ноября 2026, 08:38–08:47 МСК**. Перед действием сверяйте текущий `main`, установленную версию, очередь и допуск для выбранной операции. Коммит с документацией может находиться после установленной ревизии. В таком случае проверяйте состав разницы отдельно. [Срез 5 ноября](https://github.com/markmalina/gate/blob/ca066039c684e9f8c8f0f5224f8fb4d1a3b016a3/docs/GATE-CURRENT.md) сохранён в Git.
 
 ## Рабочая версия и проверенные маршруты
