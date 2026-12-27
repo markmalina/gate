@@ -20,6 +20,7 @@ from test_reply_sends_postgres import (
     _postgres_sessions,
     _seed_reply,
     _settings,
+    _TimeoutTelegram,
 )
 
 
@@ -208,3 +209,43 @@ async def test_human_decision_between_receipt_read_and_lock(monkeypatch, termina
                 assert conversation.status == terminal.value
                 assert not conversation.requires_reply
                 assert conversation.last_outbound_at is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["failed", "unknown"])
+async def test_failure_commit_survives_projection_error(monkeypatch, outcome):
+    url = Settings(_env_file=None).database_url
+    if not url or make_url(url).host not in {"127.0.0.1", "localhost", "::1"}:
+        pytest.skip("requires a local disposable PostgreSQL instance")
+
+    class Reject(_TimeoutTelegram):
+        async def send_plain_message(self, **kwargs):
+            self.send_calls += 1
+            raise reply_sends.TelegramApiError(error_code=400, description="rejected")
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        command = _command(seed, seed.draft_ids[0])
+        telegram = Reject() if outcome == "failed" else _TimeoutTelegram()
+        async with sessions() as session:
+            sender = SqlTelegramReplySender(
+                session=session, telegram=telegram, settings=_settings(),
+            )
+
+            def fail_projection(**kwargs):
+                raise ValueError("synthetic presentation failure")
+
+            monkeypatch.setattr(sender, "_attempt_result", fail_projection)
+            with pytest.raises(ValueError, match="synthetic presentation failure"):
+                await sender.send(command)
+
+        async with sessions() as session:
+            replay = await SqlTelegramReplySender(
+                session=session, telegram=telegram, settings=_settings(),
+            ).send(command)
+        assert replay.status == outcome
+        assert not replay.sent and replay.idempotent_replay
+        assert replay.error_code == (
+            "telegram_api_400" if outcome == "failed" else "telegram_timeout"
+        )
+        assert telegram.send_calls == telegram.probe_calls == 1

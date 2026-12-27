@@ -267,15 +267,6 @@ class SqlTelegramReplySender:
                 assessment = _assess_media_provider_result(
                     telegram_result, context, reservation.business_connection_id
                 )
-                if not assessment["complete"]:
-                    return await self._finalize_failure(
-                        command=command,
-                        reservation=reservation,
-                        status=SendAttemptStatus.UNKNOWN.value,
-                        error_code="media_ack_unconfirmed",
-                        error_detail="media_ack_unconfirmed",
-                        media_evidence=assessment,
-                    )
             elif context.document_sha256 is not None:
                 if (
                     context.document_data is None
@@ -331,7 +322,9 @@ class SqlTelegramReplySender:
                     text=context.draft_text,
                     business_connection_id=reservation.business_connection_id,
                 )
-            if not clean_success(telegram_result):
+            if (assessment is None or assessment["complete"]) and not clean_success(
+                telegram_result
+            ):
                 raise RuntimeError("Telegram API did not confirm delivery")
             if context.media is None and _provider_message_id(telegram_result) is None:
                 raise RuntimeError("Telegram API did not return a confirmed message id")
@@ -364,6 +357,16 @@ class SqlTelegramReplySender:
                 or reservation.context.media is not None
                 else _safe_error_detail(exc),
                 media_evidence=assessment if reservation.context.media else None,
+            )
+
+        if assessment is not None and not assessment["complete"]:
+            return await self._finalize_failure(
+                command=command,
+                reservation=reservation,
+                status=SendAttemptStatus.UNKNOWN.value,
+                error_code="media_ack_unconfirmed",
+                error_detail="media_ack_unconfirmed",
+                media_evidence=assessment,
             )
 
         return await self._persist_receipt(
@@ -1109,48 +1112,47 @@ class SqlTelegramReplySender:
             if attempt is None:
                 raise RuntimeError("Durable reply send reservation disappeared")
             self._validate_attempt_binding(attempt, reservation.context)
-            if attempt.status != SendAttemptStatus.SENDING.value:
-                return self._attempt_result(
-                    attempt=_snapshot_attempt(attempt),
-                    context=reservation.context,
-                    idempotent_replay=True,
+            replay = attempt.status != SendAttemptStatus.SENDING.value
+            if not replay:
+                if retry_after:
+                    self._record_pause(reservation.context.bot_id, retry_after)
+                attempt.status = status
+                await failed_attempt(self._session, attempt)
+                attempt.error_code = error_code
+                attempt.error_detail = error_detail
+                if provider_message_id is not None:
+                    attempt.provider_message_id = provider_message_id
+                attempt.finished_at = datetime.now(UTC)
+                if reservation.context.media is not None:
+                    await self._persist_media_receipt(
+                        reservation, status, media_evidence, error_code,
+                    )
+                if reservation.context.document_sha256 is not None:
+                    await self._attempts.clear_document_bytes(draft_id=reservation.context.draft_id)
+                self._session.add(
+                    AuditLog(
+                        actor=f"mcp:{command.principal.subject}"[:255],
+                        action=f"reply_send_{status}_from_mcp",
+                        bot_id=reservation.context.bot_id,
+                        account_id=reservation.context.account_id,
+                        project_id=reservation.context.project_id,
+                        metadata_={
+                            "attempt_id": str(attempt.id),
+                            "draft_id": str(reservation.context.draft_id),
+                            "task_id": str(reservation.context.task_id),
+                            "account_label": reservation.context.account_label,
+                            "target_chat_id": reservation.context.target_chat_id,
+                            "business_connection_id": (reservation.business_connection_id),
+                            "error_code": error_code,
+                        },
+                    )
                 )
+            snapshot = _snapshot_attempt(attempt)
 
-            if retry_after:
-                self._record_pause(reservation.context.bot_id, retry_after)
-            attempt.status = status
-            await failed_attempt(self._session, attempt)
-            attempt.error_code = error_code
-            attempt.error_detail = error_detail
-            if provider_message_id is not None:
-                attempt.provider_message_id = provider_message_id
-            attempt.finished_at = datetime.now(UTC)
-            if reservation.context.media is not None:
-                await self._persist_media_receipt(reservation, status, media_evidence, error_code)
-            if reservation.context.document_sha256 is not None:
-                await self._attempts.clear_document_bytes(draft_id=reservation.context.draft_id)
-            self._session.add(
-                AuditLog(
-                    actor=f"mcp:{command.principal.subject}"[:255],
-                    action=f"reply_send_{status}_from_mcp",
-                    bot_id=reservation.context.bot_id,
-                    account_id=reservation.context.account_id,
-                    project_id=reservation.context.project_id,
-                    metadata_={
-                        "attempt_id": str(attempt.id),
-                        "draft_id": str(reservation.context.draft_id),
-                        "task_id": str(reservation.context.task_id),
-                        "account_label": reservation.context.account_label,
-                        "target_chat_id": reservation.context.target_chat_id,
-                        "business_connection_id": (reservation.business_connection_id),
-                        "error_code": error_code,
-                    },
-                )
-            )
-            return self._attempt_result(
-                attempt=_snapshot_attempt(attempt),
-                context=reservation.context,
-            )
+        # A renderer failure must not roll back a rejection or an unknown outcome.
+        return self._attempt_result(
+            attempt=snapshot, context=reservation.context, idempotent_replay=replay,
+        )
 
     async def _finalize_success(
         self,
