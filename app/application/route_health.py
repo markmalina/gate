@@ -1,6 +1,5 @@
 """Process-local observations, without claiming readiness to perform a send."""
 
-from typing import Any
 
 from app.application.worker_health import (
     REPLY_SEQUENCE_NOTICE,
@@ -13,7 +12,7 @@ from app.application.worker_health import (
 
 def summarize_routes(
     snapshot: RuntimeHealthSnapshot | None,
-    database: dict[str, Any] | None,
+    database: dict[str, int | bool | None] | None,
     *,
     recovery_seconds: int,
     volume_full: bool | None = None,
@@ -54,7 +53,7 @@ def summarize_routes(
     return result
 
 
-def _inbox(db: dict[str, Any]) -> str:
+def _inbox(db: dict[str, int | bool | None]) -> str:
     if not db["queue_permissions"]:
         return "missing_queue_grants"
     if db["missing_lease_time"] or db["unclassified"]:
