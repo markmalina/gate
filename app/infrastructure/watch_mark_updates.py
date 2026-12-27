@@ -330,6 +330,8 @@ async def _prepare_transcript(
     client: AppInboxClient,
     job: MarkUpdate,
     transcript: WatchMarkTranscript,
+    *,
+    announced: bool,
 ) -> tuple[list[str], bool] | None:
     comments, owner_comments = await client.watch_issue_comments(job.issue_number)
     parts = _verified_parts(job, transcript, comments)
@@ -356,6 +358,10 @@ async def _prepare_transcript(
     number = next((i for i in range(1, len(transcript.parts) + 1) if i not in parts), None)
     if number is None:
         return comments, False
+    # Gate posts in order and announces completion only after all receipts. A gap
+    # behind either signal may be a stale read, so reconcile without another POST.
+    if announced or any(part > number for part in parts):
+        raise WatchVoiceError("watch_mark_transcript_readback_failed", unknown=True)
     await _set_pending_part(factory, job, number, transcript.digest)
     try:
         await client.post(
@@ -418,7 +424,9 @@ async def publish_mark_update(
                 raise WatchVoiceError("watch_mark_transcript_invalid")
             # Validate this issue before preparing any comments.
             merged_issue_body(body, job.event_id, mark_block(job, None), job.version)
-            prepared = await _prepare_transcript(factory, client, job, transcript)
+            prepared = await _prepare_transcript(
+                factory, client, job, transcript, announced=transcript.label in body.split("\n"),
+            )
             if prepared is None:
                 return True
             comments, prior_owner_text = prepared
@@ -432,6 +440,10 @@ async def publish_mark_update(
             verified = await client.watch_issue_body(job.issue_number, job.event_id)
             if verified != expected:
                 raise WatchVoiceError("github_watch_issue_readback_mismatch")
+            # A pre-PATCH comment list cannot attest to the final delivery.
+            if transcript is not None and len(transcript.parts) > 1:
+                comments, _ = await client.watch_issue_comments(job.issue_number)
+                _verified_parts(job, transcript, comments)
         if transcript is not None and not prior_owner_text:
             verified_text = watch_transcript_readback(job.event_id, expected, comments)
             if verified_text != job.transcript:
