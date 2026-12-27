@@ -186,16 +186,23 @@ async def download_attachment(
                 if not start:
                     sync()
                 try:
-                    async for data in response.aiter_bytes(chunk_size=256 * 1024):
+                    async for data in response.aiter_bytes():
                         if offset + len(data) > media.size:
                             raise TransferError("group_attachment_range_invalid")
-                        if output.write(data) != len(data):
-                            raise TransferError("group_attachment_write_failed")
-                        digest.update(data)
-                        offset += len(data)
-                        if offset < media.size and offset - synced >= _BLOCK:
-                            sync()
-                            synced = offset
+                        # Slice the transport buffer without assembling a second copy.
+                        # A single large read may span multiple durable checkpoints.
+                        view = memoryview(data)
+                        while view:
+                            length = min(len(view), 256 * 1024, _BLOCK - (offset - synced))
+                            part = view[:length]
+                            if output.write(part) != length:
+                                raise TransferError("group_attachment_write_failed")
+                            digest.update(part)
+                            offset += length
+                            view = view[length:]
+                            if offset < media.size and offset - synced == _BLOCK:
+                                sync()
+                                synced = offset
                 finally:
                     if synced < offset < media.size:
                         sync()
@@ -256,11 +263,13 @@ class _SessionExpired(TransferError):
 
 def _save_state(checkpoint: Path, cursor: dict[str, Any]) -> None:
     # Only the local transfer client holds the opaque cursor. Never log it.
-    temp = tempfile.NamedTemporaryFile(dir=checkpoint.parent, mode="w", delete=False)
-    staging = Path(temp.name)
+    encoded = json.dumps(cursor, separators=(",", ":")).encode()
+    fd, name = tempfile.mkstemp(dir=checkpoint.parent)
+    staging = Path(name)
     try:
-        with temp:
-            json.dump(cursor, temp)
+        with os.fdopen(fd, "wb") as temp:
+            if temp.write(encoded) != len(encoded):
+                raise TransferError("group_attachment_write_failed")
             temp.flush()
             os.fsync(temp.fileno())
         os.replace(staging, checkpoint)

@@ -217,3 +217,32 @@ async def test_access_rechecked_after_download_before_dropbox(tmp_path, monkeypa
     with pytest.raises(TransferError, match=expected):
         await transfer._run(args)
     assert calls == ["/mcp", transfer.ATTACHMENT_PATH, "/mcp"]
+
+
+@pytest.mark.anyio
+async def test_irregular_http_chunks_keep_exact_checkpoint_boundaries(tmp_path, monkeypatch):
+    size = 2 * transfer._BLOCK + 7
+    media = _media(size)
+    partial = tmp_path / "input.part"
+    observed = []
+    save = transfer._save_prefix
+
+    def observe(path, binding, offset, digest):
+        observed.append(offset)
+        save(path, binding, offset, digest)
+
+    class Uneven(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"a" * 7
+            yield b"b" * (size - 7)
+
+    async def transport(request):
+        result = _range(media, 0, b"")
+        result.stream = Uneven()
+        return result
+
+    monkeypatch.setattr(transfer, "_save_prefix", observe)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        await download_attachment(client, "test", media, partial)
+    assert observed == [0, transfer._BLOCK, 2 * transfer._BLOCK, size]
+    assert partial.read_bytes() == b"a" * 7 + b"b" * (size - 7)
