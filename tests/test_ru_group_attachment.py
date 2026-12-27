@@ -735,7 +735,7 @@ async def test_transfer_command_refreshes_after_disconnect_and_expiry(monkeypatc
     assert not (tmp_path / media.version / "original.part").exists()
     assert (await transfer._run(args))["state"] == "already_present"
     assert commits == [payload]
-    assert len(lookups) == 4
+    assert len(lookups) == 5
     assert starts == [("ref0", 0), ("ref1", len(payload) - 4), ("ref2", len(payload) - 4)]
     remote["content_hash"] = "0" * 64
     with pytest.raises(TransferError, match="dropbox_destination_conflict"):
@@ -755,6 +755,7 @@ async def test_refresh_stops_on_denial_version_change_or_budget(tmp_path, status
     query = GroupAttachmentQuery(message_link=f"https://t.me/demo_group/{_MESSAGE_ID}")
     partial = tmp_path / "original.part"
     partial.write_bytes(b"prefix")
+    transfer._save_prefix(partial, media, 6, sha256(b"prefix").hexdigest())
     reads = []
 
     async def transport(request):
