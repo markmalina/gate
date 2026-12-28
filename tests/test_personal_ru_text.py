@@ -124,6 +124,27 @@ def prepare(key, peer=None, kind="person", label=BY_LABEL, **extra):
 
 
 @pytest.mark.anyio
+async def test_owner_approval_cannot_be_relayed_even_with_an_old_ticket():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.personal_telegram.command_scope import CommandRuntimeError
+    from app.personal_telegram.ru_text_telegram import TelegramRuText
+
+    command = "/gate_test " + "a" * 64
+    with pytest.raises(ValueError, match="private message"):
+        prepare("synthetic", text=command)
+    with pytest.raises(ValueError, match="private message"):
+        prepare("synthetic", text=f"**{command}**", text_format="markdown")
+    accepted = prepare("example", text="Use /gate_test only in private")
+    assert accepted.rendered[0] == "Use /gate_test only in private"
+    sender = SimpleNamespace(client=AsyncMock())
+    with pytest.raises(CommandRuntimeError, match="ru_text_write_forbidden"):
+        await TelegramRuText.send(sender, None, SimpleNamespace(text=command), None, 100)
+    sender.client.assert_not_awaited()
+
+
+@pytest.mark.anyio
 async def test_reply_uses_same_history_reference_and_one_receipt(journal):
     tg = Telegram()
     ru = bridge(journal.store, tg)

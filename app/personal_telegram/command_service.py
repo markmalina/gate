@@ -16,6 +16,7 @@ from uuid import UUID
 from cryptography.fernet import Fernet, InvalidToken
 
 from app.core.mcp_security import Principal
+from app.core.owner_trial_command import owner_approval
 from app.personal_telegram.command_scope import (
     CommandDelegation,
     CommandRuntimeError,
@@ -181,7 +182,8 @@ class PersonalCommandService:
         if not isinstance(request_key, str):
             raise CommandRuntimeError("request_key_invalid")
         require_request_key(request_key)
-        if not isinstance(text, str) or not 1 <= len(text) <= 4096:
+        if (not isinstance(text, str) or not 1 <= len(text) <= 4096
+                or owner_approval(text.strip())):
             raise CommandRuntimeError("command_text_invalid")
         now = self._now()
         peer = self._peer(peer_ref, namespace=namespace, delegation_id=delegation_id, now=now)

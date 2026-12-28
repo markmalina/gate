@@ -293,6 +293,18 @@ async def _read(
     return _Snapshot(action, dialog.id, draft.reply_task_id, dialog.bot_id, last)
 
 
+async def review_snapshots(
+    session: AsyncSession, drafts: tuple[UUID, ...]
+) -> tuple[tuple[TestAction, ...], int]:
+    """Bound a pending review by the earliest actual Business window."""
+    pair = await _pair(session)
+    snapshots = [await _read(session, draft, pair) for draft in drafts]
+    now: datetime = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+    require(all(item.last_inbound <= now for item in snapshots), "business_window_closed")
+    end = min(item.last_inbound for item in snapshots) + timedelta(hours=24)
+    return tuple(item.action for item in snapshots), int(end.timestamp())
+
+
 async def snapshot_text(session: AsyncSession, draft_id: UUID) -> TestAction:
     """Private server reconstruction only. A snapshot grants no send authority."""
     return (await _read(session, draft_id, await _pair(session))).action

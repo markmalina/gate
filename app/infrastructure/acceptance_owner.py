@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.acceptance_plan import (
     MAX_SECONDS,
+    REVIEW_SECONDS,
     AcceptancePlan,
     digest,
     executor,
@@ -19,7 +20,7 @@ from app.application.acceptance_trial import MAX_TEXTS, validate_trial
 from app.core.mcp_security import Principal
 from app.core.telegram_connectors import TelegramConnectorKey
 from app.infrastructure import acceptance_ledger as ledger
-from app.infrastructure.acceptance_text import snapshot_text
+from app.infrastructure.acceptance_text import review_snapshots, snapshot_text
 from app.models.canonical import TransportConnector, Workspace
 from app.models.domain import (
     DEFAULT_PROJECT_ID,
@@ -36,8 +37,14 @@ async def _now(session: AsyncSession) -> datetime:
     return now
 
 
+def _reserve_seconds(drafts: tuple[UUID, ...]) -> int:
+    # Preserve the mandatory gaps and two minutes for checks and provider I/O.
+    return 120 + 60 * (len(drafts) - 1)
+
+
 async def rebuild_trial(
-    session: AsyncSession, *, worker: str, task: UUID, drafts: tuple[UUID, ...], expires: int
+    session: AsyncSession, *, worker: str, task: UUID, drafts: tuple[UUID, ...], expires: int,
+    review: bool = False,
 ) -> AcceptancePlan:
     """Rebuild from private journal references only. This confers no authority."""
     require(
@@ -52,7 +59,9 @@ async def rebuild_trial(
     )
     await ledger._locked(session, task)
     now = (await _now(session)).timestamp()
-    require(now < expires <= now + MAX_SECONDS, "invalid_deadline")
+    reserve = _reserve_seconds(drafts)
+    limit = REVIEW_SECONDS + reserve if review else MAX_SECONDS
+    require(now < expires <= now + limit, "invalid_deadline")
     installation = await session.scalar(
         select(TransportConnector.id)
         .join(Workspace)
@@ -76,12 +85,19 @@ async def rebuild_trial(
         == DEFAULT_PROJECT_ID,
         "project_unavailable",
     )
-    actions = tuple([await snapshot_text(session, draft_id) for draft_id in drafts])
+    if review:
+        actions, window = await review_snapshots(session, drafts)
+        expires = min(expires, window)
+        require(now < expires - reserve, "review_unavailable")
+    else:
+        actions = tuple([await snapshot_text(session, draft_id) for draft_id in drafts])
     require(tuple(action.draft for action in actions) == drafts, "draft_mismatch")
     plan = AcceptancePlan(installation, task, worker, actions, expires)
     validate_trial(plan)
     user_id = await ledger._bindings(session, plan)
-    return replace(plan, notice_owner_sha256=digest(user_id))
+    return replace(
+        plan, notice_owner_sha256=digest(user_id), review_until=expires - reserve if review else 0
+    )
 
 
 async def prepare_trial(
@@ -92,11 +108,17 @@ async def prepare_trial(
     task: UUID,
     drafts: tuple[UUID, ...],
     expires: int,
+    review: bool = False,
 ) -> AcceptancePlan:
     """Prepare a preview from authenticated execution and Gate-owned snapshots."""
     worker = executor(principal, proof)
     require(DEFAULT_PROJECT_ID in principal.access_scope.project_ids, "project_denied")
-    return await rebuild_trial(session, worker=worker, task=task, drafts=drafts, expires=expires)
+    if review:
+        now = int((await _now(session)).timestamp())
+        expires = min(expires, now + REVIEW_SECONDS + _reserve_seconds(drafts))
+    return await rebuild_trial(
+        session, worker=worker, task=task, drafts=drafts, expires=expires, review=review
+    )
 
 
 def _owner_message(payload: object, update_id: int, owner: int, command: str) -> int:

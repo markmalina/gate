@@ -3,9 +3,12 @@
 import hashlib
 import re
 from datetime import UTC, datetime
+from urllib.parse import quote
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from app.application.acceptance_plan import MAX_ACTIONS, NOTICE, TASK, AcceptancePlan, require
+from app.core.owner_trial_command import owner_approval
 from app.models.domain import (
     DEFAULT_PROJECT_ID,
     TELEGRAM_MARK_BY_ACCOUNT_ID,
@@ -36,15 +39,30 @@ def validate_trial(plan: AcceptancePlan) -> None:
         )
 
 
+def _timing(plan: AcceptancePlan) -> str:
+    if not plan.review_until:
+        deadline = datetime.fromtimestamp(plan.expires, UTC).strftime("%d.%m.%Y %H:%M:%S UTC")
+        return f"До {deadline}, не более 30 минут. Расходы 0."
+
+    def local_time(timestamp: int) -> str:
+        return datetime.fromtimestamp(timestamp, ZoneInfo("Europe/Moscow")).strftime(
+            "%d.%m.%Y %H:%M:%S МСК"
+        )
+
+    return (
+        f"Решение до {local_time(plan.review_until)}. После отправки согласия "
+        f"до 30 минут, максимум до {local_time(plan.expires)}. Расходы 0."
+    )
+
+
 def render_trial(plan: AcceptancePlan) -> str:
     """Private, plain text preview. Never copy this to logs or issue comments."""
     validate_trial(plan)
-    deadline = datetime.fromtimestamp(plan.expires, UTC).strftime("%d.%m.%Y %H:%M:%S UTC")
     lines = [
         f"Gate #1008 · Telegram Business · {plan.task}",
         f"Исполнение Work · {plan.worker}",
         f"Установка · {plan.installation}",
-        f"До {deadline}, не более 30 минут. Расходы 0.",
+        _timing(plan),
         f"Текстов {len(plan.actions)} и одно уведомление. До {len(plan.actions) + 1} действий.",
     ]
     for position, action in enumerate(plan.actions, 1):
@@ -57,13 +75,28 @@ def render_trial(plan: AcceptancePlan) -> str:
             "Уведомление владельцу в личный чат бота только после успеха всех шагов",
             NOTICE,
             "При неизвестном результате серия останавливается.",
-            "Разрешить в личном чате бота",
-            f"/gate_test {plan.fingerprint()}",
-            "Отозвать",
-            f"/gate_test_stop {plan.task}",
         ]
     )
+    allow, stop = f"/gate_test {plan.fingerprint()}", f"/gate_test_stop {plan.task}"
+    if plan.review_until:
+        lines.extend(
+            [
+                "Между текстами не менее 60 секунд.",
+                "Только в RU. Ссылка заполнит черновик. Проверьте его и нажмите «Отправить».",
+                "Разрешить один раз",
+                _draft_link(allow),
+                "Отозвать и остановить остаток",
+                _draft_link(stop),
+            ]
+        )
+    else:
+        lines.extend(["Разрешить в личном чате бота", allow, "Отозвать", stop])
     return "\n".join(lines)
+
+
+def _draft_link(command: str) -> str:
+    # Not a /start link. Only an independent private owner message can decide.
+    return "https://t.me/gate_m_bot?text=" + quote(command, safe="")
 
 
 def trial_command(payload: object) -> str | None:
@@ -79,6 +112,6 @@ def trial_command(payload: object) -> str | None:
         return None
     if text == f"/gate_test_stop {TASK}":
         return "stop"
-    if re.fullmatch(r"/gate_test [0-9a-f]{64}", text):
+    if owner_approval(text):
         return text.split()[1]
     return None

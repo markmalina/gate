@@ -81,6 +81,8 @@ async def prepare(
     session: AsyncSession,
     principal: Principal,
     drafts: tuple[UUID, ...],
+    *,
+    review_expiry: int | None = None,
 ) -> tuple[Execution, str]:
     """Server-only. Return only the rendered second element to the owner."""
     await _unused(session)
@@ -91,7 +93,8 @@ async def prepare(
         proof=proof,
         task=TASK,
         drafts=drafts,
-        expires=await _now(session) + MAX_SECONDS,
+        expires=await _now(session) + MAX_SECONDS if review_expiry is None else review_expiry,
+        review=review_expiry is not None,
     )
     execution = Execution(plan, proof)
     execution.check(principal)
@@ -104,6 +107,7 @@ async def prepare(
             plan=fingerprint,
             worker=plan.worker,
             expires=str(plan.expires),
+            review_until=str(plan.review_until),
             drafts=",".join(str(item.draft) for item in plan.actions),
         )
     )
@@ -111,9 +115,23 @@ async def prepare(
     return execution, render_trial(plan)
 
 
-async def approve(session: AsyncSession, receipt_id: UUID, fingerprint: str) -> None:
-    """Trusted ingress. The hash selects a preview; it cannot grant consent."""
-    await _unused(session)
+def retirement_id(fingerprint: str) -> UUID:
+    return ledger._id("retired", _proposal_id(fingerprint))
+
+
+async def retire(session: AsyncSession, plan: AcceptancePlan) -> None:
+    """Close only an undecided review on clean shutdown. Never reset a budget."""
+    if await ledger._locked(session, TASK) is not None:
+        return
+    key = retirement_id(plan.fingerprint())
+    if await session.get(AuditLog, key) is None:
+        session.add(ledger._event(key, "retired"))
+        await session.flush()
+
+
+async def rebuild(session: AsyncSession, fingerprint: str) -> AcceptancePlan:
+    """Only reconstruct an unspent proposal. This never supplies a worker proof."""
+    require(await session.get(AuditLog, retirement_id(fingerprint)) is None, "review_retired")
     row = await session.get(AuditLog, _proposal_id(fingerprint))
     require(
         row is not None
@@ -129,10 +147,41 @@ async def approve(session: AsyncSession, receipt_id: UUID, fingerprint: str) -> 
         worker=data["worker"],
         task=TASK,
         expires=int(data["expires"]),
+        review=bool(int(data.get("review_until", "0"))),
         drafts=tuple(UUID(item) for item in data["drafts"].split(",")),
     )
     _check_plan(plan)
-    require(plan.fingerprint() == fingerprint, "proposal_changed")
+    require(
+        plan.fingerprint() == fingerprint
+        and plan.review_until == int(data.get("review_until", "0")),
+        "proposal_changed",
+    )
+    return plan
+
+
+async def approved_execution(
+    session: AsyncSession, execution: Execution, decision: AuditLog
+) -> Execution:
+    """Recheck the journal binding using only the original in-memory execution."""
+    plan = execution.plan
+    if plan.review_until:
+        row = await session.get(AuditLog, ledger._id("binding", TASK))
+        require(
+            row is not None and row.actor == ledger._ACTOR
+            and row.action == ledger._ACTOR + ".binding"
+            and row.metadata_.get("review") == plan.fingerprint(),
+            "binding_mismatch",
+        )
+        assert row is not None
+        plan = plan.bind(int(row.metadata_["sent"]))
+    require(decision.metadata_ == {"plan": plan.fingerprint()}, "decision_mismatch")
+    return Execution(plan, execution.proof)
+
+
+async def approve(session: AsyncSession, receipt_id: UUID, fingerprint: str) -> None:
+    """Trusted ingress. The hash selects a preview; it cannot grant consent."""
+    await _unused(session)
+    plan = await rebuild(session, fingerprint)
     await apply_owner_receipt(session, receipt_id=receipt_id, plan=plan)
 
 

@@ -10,7 +10,6 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.acceptance_plan import (
-    MAX_SECONDS,
     PAIR,
     AcceptancePlan,
     AdmissionDenied,
@@ -151,12 +150,18 @@ async def activate(session: AsyncSession, plan: AcceptancePlan, receipt_id: UUID
         and 0 <= now.timestamp() - msg["date"] < 900
         and msg.get("text") == f"/gate_test {fingerprint}"
         and "edit_date" not in msg
-        and now.timestamp() < plan.expires <= msg["date"] + MAX_SECONDS,
+        and now.timestamp() < (plan.review_until or plan.expires),
         "approval_invalid",
     )
+    assert isinstance(msg, dict)
+    active = plan.bind(msg["date"])
+    if plan.review_until:
+        session.add(_event(
+            _id("binding", plan.task), "binding", review=fingerprint, sent=str(msg["date"])
+        ))
     # The source receipt can never be reused by a different task.
     session.add(_event(_id("source", receipt_id), "source", plan=fingerprint))
-    session.add(_event(_id("decision", plan.task), "approved", plan=fingerprint))
+    session.add(_event(_id("decision", plan.task), "approved", plan=active.fingerprint()))
     await session.flush()
 
 

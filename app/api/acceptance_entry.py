@@ -12,7 +12,7 @@ from app.application.acceptance_trial import MAX_TEXTS
 from app.core.config import Settings
 from app.core.config_profiles import BusinessSwitches, TelegramWorkers
 from app.core.mcp_security import Principal
-from app.infrastructure.acceptance_identity import authenticate_trial
+from app.infrastructure.acceptance_identity import TrialLifetime, authenticate_trial
 from app.infrastructure.acceptance_supervisor import TrialSupervisor
 
 NAME = "gate_prepare_owner_trial"
@@ -92,6 +92,18 @@ def descriptors(settings: Settings) -> list[JsonObject]:
     ]
 
 
+async def review_status(request: Request | None, principal: Principal) -> str | None:
+    if request is None or not exact_trial_scope(principal.access_scope):
+        return None
+    supervisor = getattr(request.app.state, "owner_trial", None)
+    if not isinstance(supervisor, TrialSupervisor):
+        return None
+    try:
+        return await supervisor.status()
+    except Exception:
+        return "unknown"
+
+
 async def call(
     request: Request | None,
     request_id: object,
@@ -115,16 +127,21 @@ async def call(
         require(len(set(drafts)) == len(drafts) and [str(d) for d in drafts] == raw)
         factory = request.app.state.database_runtime.session_factory
 
+        lifetime = TrialLifetime()
+
         async def authenticate() -> Principal:
             # Keep the original signed restrictions. Active DB grants can only narrow them.
             require(configured(settings))
-            signed = await authenticate_trial(authorization=authorization, settings=settings)
+            signed = await authenticate_trial(
+                authorization=authorization, settings=settings, lifetime=lifetime
+            )
             async with factory() as session:
                 active = await resolve(session=session, principal=signed)
             require(exact_trial_scope(active.access_scope))
             return active
 
-        preview = await supervisor.preview(drafts, authenticate)
+        require(settings.telegram_bot_username == "gate_m_bot")
+        preview = await supervisor.preview(drafts, authenticate, lifetime)
         return tool_result({"preview": preview}, preview, request_id)
     except Exception:
         return tool_error_result(

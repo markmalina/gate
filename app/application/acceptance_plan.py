@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from app.core.mcp_security import AccessScope, Principal
@@ -19,6 +19,7 @@ TASK = uuid5(NAMESPACE_URL, "https://github.com/markmalina/gate/issues/1008/owne
 PAIR = frozenset((TELEGRAM_MARK_RU_ACCOUNT_ID, TELEGRAM_MARK_BY_ACCOUNT_ID))
 MAX_ACTIONS = 8
 MAX_SECONDS = 1800
+REVIEW_SECONDS = 12 * 60 * 60
 NOTICE = "Gate #1008 · Тестовая серия завершена"
 
 
@@ -111,6 +112,17 @@ class AcceptancePlan:
     actions: tuple[TestAction, ...]
     expires: int
     notice_owner_sha256: str = ""
+    # Zero preserves v1 commitments byte for byte. A v2 review cannot be spent.
+    review_until: int = 0
+
+    def bind(self, sent: int) -> AcceptancePlan:
+        """Derive the only spendable plan from the trusted owner message time."""
+        require(type(sent) is int and sent > 0)
+        if self.review_until:
+            require(sent < self.review_until, "review_expired")
+            return replace(self, review_until=0, expires=min(self.expires, sent + MAX_SECONDS))
+        require(self.expires <= sent + MAX_SECONDS, "approval_invalid")
+        return self
 
     def fingerprint(self) -> str:
         require(
@@ -118,6 +130,8 @@ class AcceptancePlan:
             and isinstance(self.task, UUID)
             and bool(re.fullmatch("[0-9a-f]{64}", self.worker))
             and type(self.expires) is int
+            and type(self.review_until) is int
+            and 0 <= self.review_until < self.expires
             and (
                 self.notice_owner_sha256 == ""
                 or bool(re.fullmatch("[0-9a-f]{64}", self.notice_owner_sha256))
@@ -128,7 +142,8 @@ class AcceptancePlan:
         )
         return digest(
             [
-                "gate.acceptance/1008/v1",
+                ["gate.acceptance/1008/review/v2", self.review_until, MAX_SECONDS]
+                if self.review_until else "gate.acceptance/1008/v1",
                 str(self.installation),
                 str(self.task),
                 self.worker,

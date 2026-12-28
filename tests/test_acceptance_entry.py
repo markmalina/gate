@@ -2,8 +2,9 @@
 
 import asyncio
 import json
-import re
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -90,7 +91,12 @@ async def test_trial_entry(trial, request, monkeypatch, mode):  # noqa: F811
 
     monkeypatch.setattr("app.infrastructure.acceptance_supervisor._wait", pause)
     calls = []
-    auth = AsyncMock(return_value=OWNER)
+
+    async def authenticate(*, authorization, settings, lifetime):
+        lifetime.expires = int(datetime.now(UTC).timestamp()) + 86400
+        return OWNER
+
+    auth = AsyncMock(side_effect=authenticate)
     monkeypatch.setattr(acceptance_entry, "authenticate_trial", auth)
 
     async def transport(req):
@@ -142,22 +148,42 @@ async def test_trial_entry(trial, request, monkeypatch, mode):  # noqa: F811
             index = next(i for i, item in enumerate(results) if not item["isError"])
             selected = (first, second)[index]
             preview = results[index]["structuredContent"]["preview"]
-            command = re.search(r"/gate_test [0-9a-f]{64}", preview).group()
+            links = [urlsplit(line) for line in preview.splitlines() if line.startswith("https:")]
+            assert len(links) == 2 and "МСК" in preview
+            assert all((u.netloc, u.path) == ("t.me", "/gate_m_bot") for u in links)
+            command, stop = [parse_qs(u.query)["text"][0] for u in links]
+            assert command == "/gate_test " + selected._pending.plan.fingerprint()
+            assert stop == f"/gate_test_stop {TASK}"
+            assert await selected.status() == "pending_here"
+            watcher = selected._task
+            assert (await submit(selected, raw))["structuredContent"]["preview"] == preview
+            assert selected._task is watcher
+            assert (await submit(selected, {"draft_ids": [str(uuid4())]}))["isError"]
             assert "Bearer" not in preview and str(ids[0]) not in preview
             assert not calls
             if mode == "shutdown":
                 await selected.stop()
                 await ingress(902, command)
-                assert not calls
+                assert not calls and await second.status() == "no_decision"
+                replacement = next(item for item in (first, second) if item is not selected)
+                fresh = await submit(replacement, raw)
+                assert not fresh["isError"] and fresh["structuredContent"]["preview"] != preview
+                await ingress(903, command)
+                assert await replacement.status() == "pending_here" and not calls
+                return
             else:
                 if mode == "revoke":
-                    await ingress(901, f"/gate_test_stop {TASK}")
+                    await ingress(901, stop)
                 await ingress(902, command)
                 await ingress(903, command)
                 decided.set()
                 outcome = await asyncio.wait_for(selected._task, timeout=60)
                 assert outcome == {"accept": "sent", "revoke": "revoked", "lost": "unknown"}[mode]
                 assert len(calls) == {"accept": 2, "revoke": 0, "lost": 1}[mode]
+            assert await first.status() == await second.status() == {
+                "accept": "notice_confirmed", "revoke": "revoked",
+                "lost": "approved_check_receipts",
+            }[mode]
             previous = calls.copy()
             assert (await submit(TrialSupervisor(factory, config, telegram), raw))["isError"]
             assert previous == calls

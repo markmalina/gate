@@ -371,6 +371,16 @@ def test_telethon_raw_send_uses_exact_pin_and_single_request(
         )
     )
     assert receipt == ProviderSendReceipt(ProviderOutcome.SENT, "telegram_654", True)
+    blocked = asyncio.run(
+        transport.send_exact(
+            session_ref="session_synthetic001",
+            peer_ref="peer_synthetic001",
+            exact_text="/gate_test " + "a" * 64,
+            deterministic_random_id=43,
+        )
+    )
+    assert blocked == ProviderSendReceipt(ProviderOutcome.REJECTED, None, False)
+    assert len(TelegramClient.instances) == 1
     client = TelegramClient.instances[0]
     assert client.connected and client.disconnected
     assert len(client.requests) == 1

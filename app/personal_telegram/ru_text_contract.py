@@ -4,6 +4,7 @@ from typing import Annotated
 
 from pydantic import Field, PrivateAttr, model_validator
 
+from app.core.owner_trial_command import owner_approval
 from app.personal_telegram.ru_formatting import Entities, RichBlock, TextEntity, TextFormat, render
 from app.personal_telegram.rx_contract import RxInput, WorkFile
 
@@ -39,6 +40,8 @@ class TextPrepare(RxInput):
         if self.reply_to is not None and self.topic_ref is not None:
             raise ValueError("The reply supplies its own topic")
         self._rendered = render(self.text_format, self.text, self.entities, self.rich_text)
+        if owner_approval(self._rendered[0].strip()):
+            raise ValueError("Owner confirmation requires a private message from the owner")
         return self
 
     @property

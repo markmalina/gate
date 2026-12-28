@@ -752,9 +752,14 @@ async def mcp_endpoint(
                 return _jsonrpc_error(
                     request_id=request_id, code=-32601, message=f"Unknown tool: {tool_name}"
                 )
+            hint = check.status_hint if check is not None else None
+            if check is not None and check.reason == "scope_matches":
+                state = await acceptance_entry.review_status(request, principal)
+                if state is not None:
+                    hint = f"{hint}\n- owner_trial_review: v2 {state}"
             return await spec.handler(ToolCall(
                 request_id, arguments, principal, settings, session, request, telegram,
-                trial_scope_hint=check.status_hint if check is not None else None,
+                trial_scope_hint=hint,
             ))
         if tool_name == WATCH_WORK_TOOL_NAME:
             return await submit_work_transcript(

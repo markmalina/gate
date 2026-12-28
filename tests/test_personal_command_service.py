@@ -240,7 +240,7 @@ async def test_references_expire_are_grant_bound_and_reject_raw_peer_ids(service
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("text", [True, {}, "", "x" * 4097])
+@pytest.mark.parametrize("text", [True, {}, "", "x" * 4097, "/gate_test " + "a" * 64])
 async def test_text_is_bounded_plain_text(service, text):
     with pytest.raises(CommandRuntimeError, match="command_text_invalid"):
         await prepare(service, text=text)
