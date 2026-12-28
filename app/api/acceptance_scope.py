@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from hmac import compare_digest
 from uuid import UUID
 
-from app.application.acceptance_plan import PAIR
+from app.application.acceptance_plan import PAIR, exact_trial_scope
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.models.domain import DEFAULT_PROJECT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
@@ -75,6 +75,8 @@ class TrialScopeCheck:
         elif DEFAULT_PROJECT_ID not in grant.project_ids:
             # A restricted grant cannot resolve to a project it did not include.
             return
+        elif not exact_trial_scope(grant):
+            self.reason = "signed_scope_too_broad"
         elif not PAIR <= live.account_ids:
             self.reason = "effective_pair_missing"
         else:

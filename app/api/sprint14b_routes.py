@@ -18,6 +18,7 @@ from app.api.scoped_admin import (
     count_scoped_unanswered_reply_tasks,
     resolve_telegram_admin_context,
 )
+from app.application.business_admin import private_business_command
 from app.core.config import Settings, get_settings
 from app.models.domain import (
     TELEGRAM_MARK_BY_ACCOUNT_ID,
@@ -42,7 +43,7 @@ JsonObject = dict[str, Any]
 
 @dataclass(frozen=True)
 class BusinessAssignmentCommand:
-    """Admin command assigning a stored Business connection to a Gate account."""
+    """Legacy command confirming an existing Telegram Business binding."""
 
     account_alias: str
     connection_ref: str
@@ -130,23 +131,31 @@ async def sprint14b_telegram_webhook(
         normalized=normalized,
         session=session,
     )
-    if admin_context.is_admin:
+    sensitive = assignment_command is not None or _is_status_command(normalized)
+    allowed = admin_context.is_admin and (
+        admin_context.is_super_admin or admin_context.account_id is not None
+    )
+    if allowed and (not sensitive or private_business_command(update)):
         if assignment_command is not None:
-            reply_text = await _assign_business_connection(
-                command=assignment_command,
-                session=session,
+            confirmed = await _confirm_business_connection(
+                command=assignment_command, session=session, context=admin_context,
+                workspace=settings.gate_workspace_id,
             )
-            audit_action = "telegram_business_connection_assigned"
+            if confirmed:
+                reply_text = f"Business connection confirmed: {assignment_command.account_alias}"
+                audit_action = "telegram_business_connection_confirmed"
+            else:
+                reply_text = "Business connection not confirmed. Check Telegram Business."
+                audit_action = "telegram_business_connection_rejected"
         elif admin_command is not None and admin_command.name == "status":
-            status_payload = await legacy._build_admin_status_payload(
-                session=session,
-                settings=settings,
+            status_admin_context = None if admin_context.is_super_admin else admin_context
+            status_payload = (
+                await legacy._build_admin_status_payload(session=session, settings=settings)
+                if admin_context.is_super_admin else {}
             )
             business_connections = await _load_business_connection_statuses(
-                session=session,
-                settings=settings,
+                session=session, settings=settings, context=admin_context,
             )
-            status_admin_context = None if admin_context.is_super_admin else admin_context
             scoped_unanswered = None
             if status_admin_context is not None:
                 scoped_unanswered = await count_scoped_unanswered_reply_tasks(
@@ -199,7 +208,7 @@ async def sprint14b_telegram_webhook(
                 bot_id=bot.id,
                 gate_event_id=gate_event.id,
                 metadata_={
-                    "command": normalized.text,
+                    "command": "/business" if assignment_command is not None else normalized.text,
                     "error_type": exc.__class__.__name__,
                 },
             )
@@ -236,7 +245,7 @@ async def sprint14b_telegram_webhook(
             bot_id=bot.id,
             gate_event_id=gate_event.id,
             metadata_={
-                "command": normalized.text,
+                "command": "/business" if assignment_command is not None else normalized.text,
                 "business_connections_included": bool(business_connections)
                 or include_empty_business_connections,
                 "business_connections_count": len(business_connections),
@@ -264,12 +273,23 @@ async def _load_business_connection_statuses(
     *,
     session: AsyncSession,
     settings: Settings,
+    context: TelegramAdminContext,
 ) -> list[JsonObject]:
-    result = await session.execute(
+    if not context.is_admin or (not context.is_super_admin and context.account_id is None):
+        return []
+    query = (
         select(TelegramBusinessConnection, Account)
         .join(Account, TelegramBusinessConnection.account_id == Account.id)
         .order_by(Account.alias.asc(), TelegramBusinessConnection.last_update_at.desc())
     )
+    if not context.is_super_admin:
+        query = query.where(
+            Account.id == context.account_id,
+            Account.is_active.is_(True),
+            Account.read_enabled.is_(True),
+            TelegramBusinessConnection.is_enabled.is_(True),
+        )
+    result = await session.execute(query)
     rows = []
     for connection, account in result.all():
         rows.append(
@@ -307,62 +327,43 @@ async def _is_telegram_admin_context(
     ).is_admin
 
 
-async def _assign_business_connection(
+async def _confirm_business_connection(
     *,
     command: BusinessAssignmentCommand,
     session: AsyncSession,
-) -> str:
+    context: TelegramAdminContext,
+    workspace: str,
+) -> bool:
+    """Confirm a stored provider event. Never move a binding or manufacture consent."""
     account_id = _account_id_from_alias(command.account_alias)
-    if account_id is None:
-        return f"Unknown Business account alias: {command.account_alias}"
-
-    result = await session.execute(
-        select(TelegramBusinessConnection).where(
-            TelegramBusinessConnection.business_connection_id == command.connection_ref
+    if (
+        not context.is_admin
+        or workspace != "mark-personal"
+        or account_id is None
+        or (not context.is_super_admin and context.account_id != account_id)
+        or not 0 < len(command.connection_ref) <= 255
+    ):
+        return False
+    connection = TelegramBusinessConnection
+    match = await session.scalar(
+        select(connection.id)
+        .join(Account, connection.account_id == Account.id)
+        .where(
+            Account.id == account_id,
+            Account.owner == workspace,
+            Account.alias == command.account_alias,
+            Account.country_code == command.account_alias[-2:].upper(),
+            Account.is_active.is_(True),
+            Account.read_enabled.is_(True),
+            Account.telegram_user_id > 0,
+            connection.telegram_user_id == Account.telegram_user_id,
+            connection.user_chat_id == Account.telegram_user_id,
+            connection.business_connection_id == command.connection_ref,
+            connection.is_enabled.is_(True),
+            connection.rights.contains({"can_reply": True}),
         )
     )
-    connection = result.scalar_one_or_none()
-    if connection is None:
-        return "\n".join(
-            [
-                "Business connection not found.",
-                f"id: {command.connection_ref}",
-                "Use /status and copy the full id exactly.",
-            ]
-        )
-
-    assigned_at = datetime.now(UTC)
-    enabled_result = await session.execute(
-        select(TelegramBusinessConnection).where(
-            TelegramBusinessConnection.account_id == account_id,
-            TelegramBusinessConnection.is_enabled.is_(True),
-        )
-    )
-    for enabled_connection in enabled_result.scalars().all():
-        if enabled_connection.business_connection_id != connection.business_connection_id:
-            enabled_connection.is_enabled = False
-            enabled_connection.last_update_at = assigned_at
-
-    connection.account_id = account_id
-    connection.is_enabled = True
-    connection.rights = {
-        **(connection.rights or {}),
-        "can_reply": True,
-        "manual_assignment_confirmed": True,
-    }
-    connection.last_update_at = assigned_at
-    connection.last_error = None
-    return "\n".join(
-        [
-            "Business connection assigned",
-            f"account: {command.account_alias}",
-            f"id: {connection.business_connection_id}",
-            f"enabled: {_yes_no(connection.is_enabled)}",
-            f"can_reply: {_optional_bool(connection.rights.get('can_reply'))}",
-            f"user_chat_id: {connection.user_chat_id or 'unknown'}",
-            "manual_assignment: yes",
-        ]
-    )
+    return match is not None
 
 
 def _format_status_with_business_connections(
@@ -373,7 +374,10 @@ def _format_status_with_business_connections(
     admin_context: TelegramAdminContext | None = None,
     scoped_unanswered: int | None = None,
 ) -> str:
-    lines = [legacy._format_telegram_admin_status(status_payload)]
+    lines = (
+        [legacy._format_telegram_admin_status(status_payload)]
+        if admin_context is None else ["Gate status"]
+    )
     if admin_context is not None:
         mode = "super_admin" if admin_context.is_super_admin else "account"
         account_label = admin_context.account_alias or "all"

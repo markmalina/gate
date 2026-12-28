@@ -659,12 +659,14 @@ async def test_telegram_admin_status_command_replies_with_status(
     monkeypatch.setenv("GATE_ENV", "development")
     get_settings.cache_clear()
     session.scalar_results.extend([12, None, 18, None, 4, None, 2, 0])
+    private_status = message_update("/status", update_id=500)
+    private_status["message"]["chat"]["id"] = private_status["message"]["from"]["id"]
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             "/telegram/webhook",
             headers={"X-Telegram-Bot-Api-Secret-Token": "test-secret"},
-            json=message_update("/status", update_id=500),
+            json=private_status,
         )
 
     assert response.status_code == 200
@@ -823,3 +825,21 @@ async def test_non_admin_done_command_does_not_change_task_state(
     assert conversation.requires_reply is True
     audit_actions = [item.action for item in session.objects if isinstance(item, AuditLog)]
     assert "reply_task_done_from_telegram" not in audit_actions
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("command", ["/status", "/business by synthetic-binding"])
+async def test_business_admin_refuses_indirect_delivery(webhook_context, monkeypatch, command):
+    session, telegram_client = webhook_context
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_IDS", "111")
+    get_settings.cache_clear()
+    # The unmodified fixture has a different destination and sender.
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/telegram/webhook",
+            headers={"X-Telegram-Bot-Api-Secret-Token": "test-secret"},
+            json=message_update(command, update_id=505),
+        )
+    assert response.status_code == 200
+    assert telegram_client.calls[-1]["text"] == "Gate online"
+    assert not any(isinstance(item, ReplyTask) for item in session.objects)

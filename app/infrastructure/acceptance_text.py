@@ -19,6 +19,7 @@ from app.application.acceptance_plan import (
     AdmissionDenied,
     TestAction,
     digest,
+    exact_trial_scope,
     executor,
     require,
 )
@@ -302,11 +303,7 @@ async def observe_text(session: AsyncSession, principal: Principal, draft_id: UU
     require(
         principal.auth_method == "oauth2"
         and {"gate:messages:send", "gate:inbox:read"}.issubset(principal.scopes)
-        and scope.workspace_id == _SCOPE.workspace_id
-        and scope.project_ids_restricted
-        and scope.account_ids_restricted
-        and PAIR.issubset(scope.account_ids)
-        and DEFAULT_PROJECT_ID in scope.project_ids
+        and exact_trial_scope(scope)
     )
     return await snapshot_text(session, draft_id)
 

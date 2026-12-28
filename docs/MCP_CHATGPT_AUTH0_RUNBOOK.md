@@ -92,7 +92,8 @@ required scopes and an eligible status response.
 | runbook / default / custom | The configured key uses the namespace above, the built-in Gate key, or another name. No configured key is echoed. |
 
 After an approved correction obtain a newly issued access token for this
-connection. Require both sets to be exact and `owner_trial_scope` to report
+connection. Extra accounts or projects block this trial (`signed_scope_too_broad`).
+Require both sets to be exact and `owner_trial_scope` to report
 `scope_matches`. If it reports `effective_pair_missing`, check active readable
 accounts in that workspace before changing Telegram. Verify each Business
 binding and the fresh owner-only dialog separately. These hints never activate

@@ -32,7 +32,7 @@ def anyio_backend():
     ("unsigned", "explicit_grants_missing"),
     ("unsigned_project", "explicit_grants_missing"),
     ("neither", "explicit_grants_missing"),
-    ("extras", "scope_matches"),
+    ("extras", "signed_scope_too_broad"),
     ("different", "signed_pair_missing"),
     ("inactive", "effective_pair_missing"),
     ("no_draft", "action_scope_missing"),
@@ -119,8 +119,8 @@ async def test_trial_scope_only_in_owner_status_text(monkeypatch, case, reason):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("accounts", ["missing", "partial", "exact"])
-@pytest.mark.parametrize("projects", ["missing", "exact"])
+@pytest.mark.parametrize("accounts", ["missing", "partial", "exact", "extra"])
+@pytest.mark.parametrize("projects", ["missing", "exact", "extra"])
 async def test_verified_claims_are_distinct_from_workspace_resolution(
     signing_key, accounts, projects,
 ):
@@ -135,12 +135,16 @@ async def test_verified_claims_are_distinct_from_workspace_resolution(
         scope=" ".join(OWNER.scopes | {"gate:personal:owner", "gate:status:read"}),
     )
     # Unrelated default keys in _claims must never substitute for configured keys.
-    if accounts == "exact":
+    if accounts in {"exact", "extra"}:
         claims[config.mcp_oauth_account_ids_claim] = list(map(str, OWNER.access_scope.account_ids))
     elif accounts == "partial":
         claims[config.mcp_oauth_account_ids_claim] = [str(TELEGRAM_MARK_RU_ACCOUNT_ID)]
-    if projects == "exact":
+    if accounts == "extra":
+        claims[config.mcp_oauth_account_ids_claim].append(str(uuid4()))
+    if projects in {"exact", "extra"}:
         claims[config.mcp_oauth_project_ids_claim] = list(map(str, OWNER.access_scope.project_ids))
+    if projects == "extra":
+        claims[config.mcp_oauth_project_ids_claim].append(str(uuid4()))
     token = jwt.encode(claims, signing_key, algorithm="RS256", headers={"kid": "test"})
     header = f"Bearer {token}"
     signed = await authenticate_mcp_oauth(

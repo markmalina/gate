@@ -2,11 +2,10 @@
 
 import hmac
 
-from app.application.acceptance_plan import PAIR, require
+from app.application.acceptance_plan import exact_trial_scope, require
 from app.core.config import Settings
 from app.core.mcp_oauth import authenticate_mcp_oauth
 from app.core.mcp_security import Principal
-from app.models.domain import DEFAULT_PROJECT_ID
 
 
 def _check_client(claims: dict[str, object]) -> dict[str, object]:
@@ -48,11 +47,7 @@ async def authenticate_trial(*, authorization: str | None, settings: Settings) -
     require(
         hmac.compare_digest(principal.subject.encode(), owner.encode())
         and "gate:inbox:read" in principal.scopes
-        and scope.workspace_id == "mark-personal"
-        and scope.account_ids_restricted
-        and scope.project_ids_restricted
-        and PAIR.issubset(scope.account_ids)
-        and DEFAULT_PROJECT_ID in scope.project_ids,
+        and exact_trial_scope(scope),
         "trial_identity_denied",
     )
     return principal
