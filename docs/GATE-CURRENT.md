@@ -4,6 +4,17 @@
 
 Обязательная точка входа Gate Work. [Каноническая очередь #787](https://github.com/markmalina/gate/issues/787) · [AI WORK-RULES](https://github.com/markmalina/ai/blob/main/WORK-RULES.md) · [план восстановления и исторические критерии](GATE-RECOVERY-PLAN.md) · [метрики и расходы](GATE-METRICS.md).
 
+## Программа #1008 · этап 11
+
+На 28.12.2026 к 12:26 МСК [первый выпуск](https://github.com/markmalina/gate/issues/1008#issuecomment-8130342782)
+установлен. [Реестр результатов 41/28](https://github.com/markmalina/gate/issues/1008#issuecomment-8130568432) и
+[продолжение](https://github.com/markmalina/gate/issues/1008#issuecomment-8145725454) задают границы проверки.
+Сначала сверить [подписанные списки владельца](MCP_CHATGPT_AUTH0_RUNBOOK.md#private-pair-check-for-gate-1008).
+Для D2 нужен отдельный закрытый допуск на точное испытание. Для C6 независимо проверяются остановка
+обычной очереди, новый контекст, согласование остатка и пауза. При неизвестном результате
+не повторять отправку или распознавание. Обновление веток recovery запускает экспорт
+реальных данных и требует действующего основания для каждого контура.
+
 ## Программа #1008 · исходная точка A1
 
 [Координация](https://github.com/markmalina/gate/issues/1008#issuecomment-8122766065) · [Реестр 41 шага и 28 сценариев](https://github.com/markmalina/gate/blob/6e5a7b83bbf8d4720a89aec0a1e712c9558ff68f/docs/audit/2026-12-27/CHECKLIST.md) · [Регламент](https://github.com/markmalina/ai/blob/main/WORK-RULES.md)

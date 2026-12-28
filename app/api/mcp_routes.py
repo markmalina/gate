@@ -754,7 +754,7 @@ async def mcp_endpoint(
                 )
             return await spec.handler(ToolCall(
                 request_id, arguments, principal, settings, session, request, telegram,
-                trial_scope_hint=check.reason if check is not None else None,
+                trial_scope_hint=check.status_hint if check is not None else None,
             ))
         if tool_name == WATCH_WORK_TOOL_NAME:
             return await submit_work_transcript(
