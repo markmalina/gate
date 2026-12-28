@@ -1,6 +1,7 @@
 """Separate verified OAuth boundary for the private #1008 trial."""
 
 import hmac
+from dataclasses import dataclass
 
 from app.application.acceptance_plan import exact_trial_scope, require
 from app.core.config import Settings
@@ -26,7 +27,23 @@ def _check_client(claims: dict[str, object]) -> dict[str, object]:
     return claims
 
 
-async def authenticate_trial(*, authorization: str | None, settings: Settings) -> Principal:
+@dataclass(slots=True)
+class TrialLifetime:
+    """Upper bound from the verified access token, never supplied by MCP arguments."""
+
+    expires: int = 0
+
+    def observe(self, claims: dict[str, object]) -> dict[str, object]:
+        expiry = claims.get("exp")
+        require(type(expiry) is int and expiry > 0, "trial_identity_denied")
+        assert isinstance(expiry, int)
+        self.expires = expiry
+        return _check_client(claims)
+
+
+async def authenticate_trial(
+    *, authorization: str | None, settings: Settings, lifetime: TrialLifetime | None = None
+) -> Principal:
     """No bearer fallback, inferred grants or execution proof from request arguments."""
     owner = settings.gate_watch_voice_work_owner_subject.get_secret_value()
     require(
@@ -41,7 +58,7 @@ async def authenticate_trial(*, authorization: str | None, settings: Settings) -
         authorization=authorization,
         settings=settings,
         required_scope="gate:messages:send",
-        claim_defaults=_check_client,
+        claim_defaults=lifetime.observe if lifetime is not None else _check_client,
     )
     scope = principal.access_scope
     require(

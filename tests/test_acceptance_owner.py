@@ -18,7 +18,7 @@ from app.application.acceptance_trial import NOTICE, render_trial, synthetic_tex
 from app.core import mcp_oauth
 from app.core.mcp_oauth import McpOAuthError
 from app.infrastructure import acceptance_owner as owner
-from app.infrastructure.acceptance_identity import authenticate_trial
+from app.infrastructure.acceptance_identity import TrialLifetime, authenticate_trial
 from app.models.domain import (
     DEFAULT_PROJECT_ID,
     TELEGRAM_MARK_BY_ACCOUNT_ID,
@@ -65,12 +65,17 @@ async def test_trial_auth_uses_signed_client_before_normalization(monkeypatch):
         gate_project_ids=[str(DEFAULT_PROJECT_ID)],
     )
 
+    lifetime = TrialLifetime()
+
     async def verify(changes):
         signed = jwt.encode({**claims, **changes}, key, algorithm="RS256")
-        return await authenticate_trial(authorization="Bearer " + signed, settings=settings)
+        return await authenticate_trial(
+            authorization="Bearer " + signed, settings=settings, lifetime=lifetime
+        )
 
     for client in ({"azp": "work"}, {"client_id": "work"}, {"azp": "work", "client_id": "work"}):
         assert await verify(client) == ACTOR
+        assert lifetime.expires == int(claims["exp"].timestamp())
     for changes in (
         {},
         {"azp": None, "client_id": "work"},

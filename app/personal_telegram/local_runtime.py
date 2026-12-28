@@ -22,6 +22,7 @@ from app.application.personal_telegram_transport import (
     _exact_text_digest,
     _require_prefixed_ref,
 )
+from app.core.owner_trial_command import owner_approval
 from app.personal_telegram.enrollment import (
     PersonalTelegramEnrollmentError,
     read_encryption_key_file,
@@ -152,6 +153,8 @@ class TelethonPersonalTelegramTransport:
         _require_prefixed_ref(session_ref, "session_", "session_ref")
         _require_prefixed_ref(peer_ref, "peer_", "peer_ref")
         _exact_text_digest(exact_text)
+        if owner_approval(exact_text.strip()):
+            return ProviderSendReceipt(ProviderOutcome.REJECTED, None, False)
         if not 1 <= deterministic_random_id < 2**63:
             raise PersonalTelegramTransportError("personal_telegram_random_id_invalid")
         pin = self._peers.resolve(session_ref=session_ref, peer_ref=peer_ref)

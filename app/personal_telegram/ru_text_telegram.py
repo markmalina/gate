@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from app.core.owner_trial_command import owner_approval
 from app.personal_telegram.command_scope import CommandRuntimeError, PeerIdentity
 from app.personal_telegram.dialog_catalog import CONTROL_GROUP_TITLE
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
@@ -163,6 +164,9 @@ class TelegramRuText:
     ) -> int | None:
         from telethon.tl import functions, types
 
+        # Also fence any old ticket issued before this check was installed.
+        if owner_approval(draft.text.strip()):
+            raise CommandRuntimeError("ru_text_write_forbidden")
         reply = None
         if draft.anchor is not None:
             reply = types.InputReplyToMessage(
