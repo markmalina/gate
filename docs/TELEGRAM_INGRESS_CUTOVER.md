@@ -241,3 +241,17 @@ explicit human-handoff tasks should return to Mark.
 
 Autonomous Oko replies require a separate, narrow permission, audit trail, rate limit and kill
 switch. They must not weaken the existing explicit-confirmation rule for human-managed replies.
+
+## Gate #1008 · Business operator checks
+
+Routing order and secret validation stay unchanged. The existing private
+`/business` forms now check a recorded Telegram binding for the requested
+account. Telegram supplies connection identity, activation and reply rights.
+A command cannot switch accounts, activate a stopped binding or grant a
+right. If confirmation fails, check the selected account in Telegram Business
+and the incoming provider event before proceeding. A matching record alone
+does not authorize a live send.
+
+Business status requires a direct private operator message. An account
+operator sees only their own active binding and scoped unanswered count.
+The existing super-admin view stays private. See the [PostgreSQL checks](../tests/test_business_admin_scope.py).

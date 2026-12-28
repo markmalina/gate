@@ -66,6 +66,39 @@ exports.onExecutePostLogin = async (event, api) => {
 
 The Action must add claims to the access token, not only the ID token.
 
+### Private pair check for Gate #1008
+
+The single-account example above describes the original MVP. For this trial check
+the current Gate M application, the Gate API audience and the existing owner
+identity before changing anything. Use the two account constants and the one
+default project in [identity.py](../app/models/identity.py). Preserve other
+metadata. Never issue grants to other clients or users, add a wildcard, map
+Telegram chat IDs to grants or publish token material. Review the active Login
+flow and its deployed revision, including the refresh path. The example alone
+does not check the client and audience. See the [Post Login trigger](https://auth0.com/docs/customize/actions/explore-triggers/post-login).
+
+Inspect the private text of `gate_get_status` on the same connection. The
+structured response reports the effective workspace selection. A separate
+`owner_trial_grants` line compares the validated token with the trial boundary
+before workspace resolution. It is only available to the bound owner with the
+required scopes and an eligible status response.
+
+| Value | Meaning |
+|---|---|
+| missing | The configured key was absent from the verified claims. Check both the issuer and the configured key. |
+| partial | A strict subset of the required set was signed. |
+| exact | Exactly the expected set was signed. |
+| extra / different | The set contains unrelated grants. Stop and review the scope. |
+| runbook / default / custom | The configured key uses the namespace above, the built-in Gate key, or another name. No configured key is echoed. |
+
+After an approved correction obtain a newly issued access token for this
+connection. Extra accounts or projects block this trial (`signed_scope_too_broad`).
+Require both sets to be exact and `owner_trial_scope` to report
+`scope_matches`. If it reports `effective_pair_missing`, check active readable
+accounts in that workspace before changing Telegram. Verify each Business
+binding and the fresh owner-only dialog separately. These hints never activate
+a trial, approve a draft or replace the private Telegram confirmation.
+
 ## 4. Create the ChatGPT OAuth application
 
 Create an Auth0 application for ChatGPT using Authorization Code with PKCE. Use the exact

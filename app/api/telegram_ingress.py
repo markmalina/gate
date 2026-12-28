@@ -25,6 +25,9 @@ from app.api.sprint15b_routes import router as sprint15b_router
 from app.api.sprint16_raw_routes import router as sprint16_raw_router
 from app.api.sprint16d_clean_inbox_routes import router as sprint16d_clean_inbox_router
 from app.api.sprint17_send_draft_routes import router as sprint17_send_draft_router
+from app.api.telegram_receipts import (
+    get_telegram_receipt_store as get_telegram_receipt_store,
+)
 from app.application.acceptance_trial import trial_command
 from app.application.telegram_business_text_inbox import (
     is_telegram_business_text_cutover_update,
@@ -52,16 +55,6 @@ telegram_client_dependency = Depends(get_telegram_client)
 JsonObject = dict[str, Any]
 LegacyTelegramWebhook = Callable[..., Awaitable[JsonObject]]
 legacy_telegram_webhook: LegacyTelegramWebhook = sprint18b.sprint18b_telegram_webhook
-
-
-def get_telegram_receipt_store(
-    session: AsyncSession = db_session_dependency,
-) -> TelegramReceiptStore:
-    """Compose the existing atomic PostgreSQL receipt adapter for one request."""
-
-    return SqlTelegramReceiptStore(session)
-
-
 receipt_store_dependency = Depends(get_telegram_receipt_store)
 
 

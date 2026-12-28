@@ -8,8 +8,12 @@ import re
 from dataclasses import asdict, dataclass
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from app.core.mcp_security import Principal
-from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.core.mcp_security import AccessScope, Principal
+from app.models.domain import (
+    DEFAULT_PROJECT_ID,
+    TELEGRAM_MARK_BY_ACCOUNT_ID,
+    TELEGRAM_MARK_RU_ACCOUNT_ID,
+)
 
 TASK = uuid5(NAMESPACE_URL, "https://github.com/markmalina/gate/issues/1008/owner-test/v1")
 PAIR = frozenset((TELEGRAM_MARK_RU_ACCOUNT_ID, TELEGRAM_MARK_BY_ACCOUNT_ID))
@@ -32,6 +36,17 @@ def digest(value: object) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def exact_trial_scope(scope: AccessScope) -> bool:
+    """Only the fixed pair and the single Gate project can enter this trial."""
+    return (
+        scope.workspace_id == "mark-personal"
+        and scope.account_ids_restricted
+        and scope.project_ids_restricted
+        and scope.account_ids == PAIR
+        and scope.project_ids == frozenset({DEFAULT_PROJECT_ID})
+    )
+
+
 def executor(principal: Principal, key: bytes) -> str:
     """Bind the owner-approved, per-execution proof to verified OAuth claims."""
     access = principal.access_scope
@@ -45,11 +60,7 @@ def executor(principal: Principal, key: bytes) -> str:
         and 0 < len(principal.oauth_issuer) <= 2048
         and principal.oauth_issuer == principal.oauth_issuer.strip()
         and {"gate:messages:send", "gate:inbox:read"}.issubset(principal.scopes)
-        and access.is_explicit
-        and access.account_ids_restricted
-        and access.project_ids_restricted
-        and PAIR.issubset(access.account_ids)
-        and access.workspace_id == "mark-personal"
+        and exact_trial_scope(access)
         and type(key) is bytes
         and len(key) == 32
     )

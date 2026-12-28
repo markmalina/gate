@@ -85,3 +85,22 @@ def test_legacy_registration_compatibility_preserves_only_the_frozen_stack() -> 
     include_legacy_telegram_ingress(app)
 
     assert _registered_webhook_chain(app) == LEGACY_TELEGRAM_WEBHOOK_CHAIN[:-1]
+
+
+def test_private_business_admin_context_requires_a_direct_telegram_sender() -> None:
+    from app.application.business_admin import private_business_command
+
+    message = {"chat": {"type": "private", "id": 101}, "from": {"id": 101}}
+    assert private_business_command({"message": message})
+    for change in (
+        {"chat": {"type": "group", "id": 101}},
+        {"chat": {"type": "private", "id": 202}},
+        {"from": None},
+        {"from": {"id": 101, "is_bot": True}},
+        {"from": {"id": True}},
+        {"sender_chat": {}},
+        {"via_bot": {}},
+        {"business_connection_id": "synthetic"},
+    ):
+        assert not private_business_command({"message": {**message, **change}})
+    assert not private_business_command({"business_message": message})

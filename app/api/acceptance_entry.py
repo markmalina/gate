@@ -7,7 +7,7 @@ from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.mcp_results import JsonObject, tool_error_result, tool_result
-from app.application.acceptance_plan import PAIR, require
+from app.application.acceptance_plan import exact_trial_scope, require
 from app.application.acceptance_trial import MAX_TEXTS
 from app.core.config import Settings
 from app.core.config_profiles import BusinessSwitches, TelegramWorkers
@@ -121,7 +121,7 @@ async def call(
             signed = await authenticate_trial(authorization=authorization, settings=settings)
             async with factory() as session:
                 active = await resolve(session=session, principal=signed)
-            require(PAIR.issubset(active.access_scope.account_ids))
+            require(exact_trial_scope(active.access_scope))
             return active
 
         preview = await supervisor.preview(drafts, authenticate)
