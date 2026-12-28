@@ -27,6 +27,7 @@ from app.infrastructure.dropbox_audio import (
 )
 from app.infrastructure.watch_voice_github import MarkInboxClient, WatchVoiceError, marker
 from app.infrastructure.watch_voice_recovery import _utc
+from app.infrastructure.watch_voice_result import result
 from app.models.watch_voice import (
     WatchEarlyCard,
     WatchEarlyCursor,
@@ -333,8 +334,6 @@ async def drain_saved(
     writer: str = "legacy_actions",
 ) -> dict[str, Any]:
     """Publish at most the approved cap and return actual, never truncated counts."""
-    from app.infrastructure.watch_voice_actions import result
-
     totals = {"considered": 0, "published_parts": 0, "delivered": 0, "reconciled": 0}
     last = "idle"
     for _ in range(limit):
@@ -357,8 +356,6 @@ async def publish_saved(
     *,
     writer: str = "legacy_actions",
 ) -> dict[str, Any]:
-    from app.infrastructure.watch_voice_actions import result
-
     async with factory() as session:
         cursor = await session.get(
             WatchEarlyCursor, (key["workspace_key"], key["account_id"]), with_for_update=True

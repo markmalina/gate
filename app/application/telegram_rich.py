@@ -14,7 +14,12 @@ from dataclasses import dataclass, replace
 from typing import Any, NoReturn
 
 from app.application.telegram_emoji import valid_alt, valid_id
-from app.application.telegram_formatting import FormattingError, FormattingPreview, _unicode, _url
+from app.application.telegram_format_contract import (
+    FormattingError,
+    FormattingPreview,
+    _unicode,
+    _url,
+)
 
 SCHEMA_VERSION = "gate.rich.v1"
 CONVERTER_VERSION = "gate.telegram-rich.v1"

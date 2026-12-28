@@ -1,18 +1,7 @@
 {
   "reverse": {},
   "type_reverse": [],
-  "cycle": [
-    "app.api.alpha_telegram_ingress -> app.api.telegram_ingress",
-    "app.api.become_telegram_ingress -> app.api.telegram_ingress",
-    "app.api.beta_telegram_ingress -> app.api.telegram_ingress",
-    "app.api.telegram_ingress -> app.api.alpha_telegram_ingress",
-    "app.api.telegram_ingress -> app.api.become_telegram_ingress",
-    "app.api.telegram_ingress -> app.api.beta_telegram_ingress",
-    "app.application.telegram_formatting -> app.application.telegram_rich",
-    "app.application.telegram_rich -> app.application.telegram_formatting",
-    "app.infrastructure.watch_voice_actions -> app.infrastructure.watch_voice_early_cards",
-    "app.infrastructure.watch_voice_early_cards -> app.infrastructure.watch_voice_actions"
-  ],
+  "cycle": [],
   "suppression": [],
   "any": [
     "app.api.alpha_admin_routes.approve_alpha_installation:return:nested",
@@ -128,7 +117,6 @@
     "app.application.telegram_emoji.match_emoji:result:direct",
     "app.application.telegram_emoji.match_emoji:spans:nested",
     "app.application.telegram_emoji.parse_pack:result:direct",
-    "app.application.telegram_formatting.FormattingPreview.to_dict:return:nested",
     "app.application.telegram_formatting.stored_preview:metadata:nested",
     "app.application.telegram_formatting.validate_entities:entities:nested",
     "app.application.telegram_formatting.validate_entities:return:nested",
@@ -239,7 +227,6 @@
     "app.infrastructure.watch_voice_actions.drain:return:nested",
     "app.infrastructure.watch_voice_actions.operational_status:return:nested",
     "app.infrastructure.watch_voice_actions.publish_result:return:nested",
-    "app.infrastructure.watch_voice_actions.result:return:nested",
     "app.infrastructure.watch_voice_actions.validate_binding:return:nested",
     "app.infrastructure.watch_voice_early_cards.card_values:item:nested",
     "app.infrastructure.watch_voice_early_cards.card_values:return:nested",

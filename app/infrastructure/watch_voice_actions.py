@@ -28,6 +28,7 @@ from app.infrastructure.watch_voice_recovery import (
     authorized_at,
     recover_note,
 )
+from app.infrastructure.watch_voice_result import result as result
 from app.infrastructure.watch_voice_w1 import W1Admission
 from app.models.watch_voice import (
     WatchEarlyCard,
@@ -40,18 +41,6 @@ from app.models.watch_voice import (
 
 BINDING_PATH = ".gate/watch-voice-binding.json"
 BOT_WRITER = "github-actions[bot]"
-
-
-def result(kind: str, **counts: int) -> dict[str, Any]:
-    return {
-        "schema": "watch-voice-drain.v1",
-        "result": kind,
-        "considered": counts.get("considered", 0),
-        "published_parts": counts.get("published_parts", 0),
-        "delivered": counts.get("delivered", 0),
-        "reconciled": counts.get("reconciled", 0),
-        "private_content_exposed": False,
-    }
 
 
 class ActionsInboxClient(MarkInboxClient):

@@ -9,7 +9,7 @@ from typing import Annotated, Any, cast
 
 import httpx
 from app.api.deps import get_db_session
-from app.api.telegram_ingress import get_telegram_receipt_store
+from app.api.telegram_receipts import get_telegram_receipt_store
 from app.application.beta_space_intake import (
     BetaSpaceDisposition,
     ProcessBetaSpaceUpdate,
