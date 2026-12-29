@@ -1,11 +1,12 @@
 """Read-only evidence for a sealed media intent. Never retry a Telegram send here."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Any
 
-from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import RuntimeOperationRow, _utc
 from app.personal_telegram.ru_document_telegram import document_matches
 from app.personal_telegram.ru_history import (
@@ -20,6 +21,14 @@ from app.personal_telegram.ru_text_telegram import TelegramRuText, TextDraft, te
 from app.personal_telegram.rx_operations import RxTokens, canonical
 
 LIMIT = 100
+
+
+@dataclass(frozen=True)
+class DocumentCopy:
+    """Positive evidence for the document only. Never an acknowledgement of the RPC."""
+
+    message_id: int
+    date: datetime
 
 
 def receipt_target(row: RuntimeOperationRow, data: dict[str, Any], refs: RxTokens) -> HistoryTarget:
@@ -122,8 +131,9 @@ async def same_bytes(client: Any, dialog: ResolvedHistory, rows: list[Any],
     return True
 
 
-async def inspect_history(tg: TelegramRuText, target: HistoryTarget,
-                          row: RuntimeOperationRow, data: dict[str, Any]) -> list[Any]:
+async def inspect_history(
+    tg: TelegramRuText, target: HistoryTarget, row: RuntimeOperationRow, data: dict[str, Any],
+) -> list[Any] | DocumentCopy:
     dialog = await tg.resolve_readback(target)
     receipt = data["receipt"]
     payload = receipt["payload"]
@@ -162,6 +172,36 @@ async def inspect_history(tg: TelegramRuText, target: HistoryTarget,
         if (set(ack).issubset({item.id for item in group_rows})
                 and fits(dialog, group_rows, receipt, floor, start, end, acknowledged=False)):
             candidates.append(group_rows)
+    if (not candidates and row.state == "unknown" and not ack
+            and not data.get("provider_message_id") and not receipt.get("sequence")
+            and not receipt.get("telegram_message_ids") and not receipt.get("intro_message_id")
+            and target.entry.kind == "person" and payload.get("kind") == "document"
+            and not payload.get("reply_to") and len(receipt["files"]) == 1
+            and utc_now() > max(_utc(row.expires_at), _utc(row.available_at))):
+        # A later manual copy can supersede an expired upload, never prove the
+        # original caption. Do not broaden exact matching or infer non-delivery.
+        since = max(_utc(row.created_at), armed or _utc(row.created_at))
+        until = min(since + timedelta(days=1), utc_now())
+        recent = await tg.client.get_messages(
+            dialog.peer, min_id=floor, offset_date=until + timedelta(seconds=1), limit=LIMIT + 1,
+        )
+        if len(recent) > LIMIT and recent[-1].date >= since:
+            raise CommandRuntimeError("media_history_incomplete")
+        # Refuse ambiguity, including a different caption, edit, reply or album.
+        matching = [
+            item for item in recent
+            if item.id > floor and since <= item.date <= until and outgoing(dialog, item)
+            and document_matches(getattr(item.media, "document", None), receipt["files"][0])
+        ]
+        if len(matching) > 1:
+            raise CommandRuntimeError("media_ambiguous")
+        if matching:
+            copy = matching[0]
+            if (not copy.message and not copy.edit_date and not copy.grouped_id
+                    and not copy.reply_to and not message_protection_reason(dialog, copy)):
+                if not await same_bytes(tg.client, dialog, matching, receipt["files"]):
+                    raise CommandRuntimeError("media_content_unverified")
+                return DocumentCopy(copy.id, copy.date)
     if not candidates:
         raise CommandRuntimeError("media_no_verified_match")
     if len(candidates) != 1:
