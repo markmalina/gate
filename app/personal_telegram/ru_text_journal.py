@@ -135,7 +135,7 @@ class RuTextJournal(RxOperations):
 
     async def close_replaced_document(
         self, original: RuntimeOperationRow, message_id: int, date: datetime,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """Retire a stale intent on positive copy proof. Keep its non-replayable ticket."""
         async with self.store.sessions.begin() as db:
             await self.lock_binding(db)
