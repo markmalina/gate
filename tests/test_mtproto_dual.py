@@ -412,6 +412,48 @@ async def test_media_admission_and_replay(
             assert deny["sent"] is False
             assert "blocking_operation_id" not in deny["diagnostic"]
             assert "result_tool" not in deny["diagnostic"]
+            if not background:
+                # The owner later posted an original by hand, without its caption.
+                # Never turn that copy into a receipt for the original RPC.
+                from datetime import timedelta
+
+                from app.personal_telegram import mtproto_receipt, ru_text_journal
+                from app.personal_telegram.command_scope import utc_now
+
+                future = utc_now() + timedelta(hours=2)
+                probe = dict(operation_id=draft["operation_id"], reconcile=True)
+                doc = types.Document(1, 2, b"x", NOW, "application/pdf", len(body), 2,
+                                     [types.DocumentAttributeFilename("test.pdf")])
+                copy = message(250, types.PeerUser(BY), out=True, text="",
+                               date=future - timedelta(hours=1),
+                               media=types.MessageMediaDocument(document=doc))
+                tg.rows.insert(0, copy)
+                assert (await run("media_result", **probe))["state"] == "unknown"
+                monkeypatch.setattr(mtproto_receipt, "utc_now", lambda: future)
+                monkeypatch.setattr(ru_text_journal, "utc_now", lambda: future)
+                copy.message = "different instruction"
+                assert (await run("media_result", **probe))["state"] == "unknown"
+                copy.message = ""
+                body = b"modified"
+                wrong = await run("media_result", **probe)
+                assert wrong["state"] == "unknown"
+                assert wrong["reconciliation"]["reason"] == "media_content_unverified"
+                body = b"original"
+                closed = await run("media_result", **probe)
+                assert closed["state"] == "cancelled", closed
+                assert closed["delivery_status"] == "unknown" and not closed["retryable"]
+                assert closed["telegram_message_ids"] == []
+                assert closed["reconciliation"]["copy_message_id"] == 250
+                assert closed["reconciliation"]["sha256_verified"]
+                assert not closed["reconciliation"]["caption_verified"]
+                assert await run("media_result", **probe) == closed
+                assert await run("media_execute", **params) == closed
+                assert await run("text_result", **query) == refused
+                fresh = await run("text_prepare", **{**request, "request_key": "fresh-text"})
+                fresh_check = await run("text_result", operation_id=fresh["operation_id"],
+                                        reconcile=True)
+                assert fresh_check["state"] == "prepared"
+                assert "current_blocker" not in fresh_check
         if background and not lost:
             check = dict(operation_id=draft["operation_id"], reconcile=True)
             verifying = await run("media_result", **check)
