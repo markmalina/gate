@@ -11,7 +11,12 @@ from app.personal_telegram import mtproto_large
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
 from app.personal_telegram.command_store import _utc
 from app.personal_telegram.mtproto_contract import MediaExecute, MediaPrepare, MediaResult
-from app.personal_telegram.mtproto_receipt import fits, inspect_history, receipt_target
+from app.personal_telegram.mtproto_receipt import (
+    DocumentCopy,
+    fits,
+    inspect_history,
+    receipt_target,
+)
 from app.personal_telegram.mtproto_transfer import download_work_files, upload_parts
 from app.personal_telegram.ru_history import (
     ResolvedHistory,
@@ -90,6 +95,8 @@ async def reconcile(operation: UUID, journal: RuTextJournal, refs: RxTokens,
             if isinstance(exc, (FloodWaitError, FloodPremiumWaitError)):
                 receipt["retry_after"] = exc.seconds
         return receipt
+    if isinstance(rows, DocumentCopy):
+        return await journal.close_replaced_document(row, rows.message_id, rows.date)
     if row.state == "succeeded":
         receipt = await journal.result(operation)
         receipt["reconciliation"] = {

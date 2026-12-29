@@ -110,6 +110,8 @@ class RuTextJournal(RxOperations):
             receipt["delivery_status"] = "confirmed" if delivery.accepted else {
                 "unknown": "unknown", "running": "pending",
             }.get(row.state, "not_sent")
+            if row.state == "cancelled" and row.error_code == "media_document_superseded":
+                receipt["delivery_status"] = "unknown"
             if row.state == "running" and mtproto_large.large(receipt):
                 receipt.update(retry_after=5, next="Poll media_result with reconcile=true.")
             receipt["retryable"] = bool(
@@ -130,6 +132,41 @@ class RuTextJournal(RxOperations):
                 elif row.state == "unknown":
                     receipt["next"] = "Text unconfirmed. Stop. Never retry either part."
         return receipt
+
+    async def close_replaced_document(
+        self, original: RuntimeOperationRow, message_id: int, date: datetime,
+    ) -> dict[str, object]:
+        """Retire a stale intent on positive copy proof. Keep its non-replayable ticket."""
+        async with self.store.sessions.begin() as db:
+            await self.lock_binding(db)
+            row = await db.scalar(
+                self.scope_query().where(RuntimeOperationRow.id == original.id).with_for_update()
+            )
+            if row is None:
+                raise CommandRuntimeError("ru_text_operation_not_found")
+            now = utc_now()
+            if (row.state != "unknown" or row.attempt_id != row.id
+                    or row.fingerprint != original.fingerprint or row.peer_key != original.peer_key
+                    or row.payload_ciphertext != original.payload_ciphertext
+                    or max(_utc(row.expires_at), _utc(row.available_at)) >= now):
+                return self.public(row)
+            data = self.meta(row)
+            receipt = data["receipt"]
+            if (receipt.get("action") != "media" or receipt["payload"].get("kind") != "document"
+                    or receipt.get("sequence") or receipt.get("telegram_acknowledged_ids")
+                    or data.get("provider_message_id") or message_id <= data.get("after_id", 0)):
+                raise CommandRuntimeError("media_receipt_invalid")
+            receipt["reconciliation"] = {
+                "status": "document_superseded", "sha256_verified": True,
+                "copy_message_id": message_id, "copy_date": date.isoformat(),
+                "original_delivery": "unknown", "caption_verified": False,
+                "previous_error": row.error_code, "closed_at": now.isoformat(),
+            }
+            receipt["next"] = "Document already present. Original unconfirmed. Never resend."
+            data.pop("safe_retry", None)
+            row.state, row.error_code = "cancelled", "media_document_superseded"
+            row.payload_ciphertext = self.store._cipher.seal(self.store.scope, row.id, data)
+            return self.public(row)
 
     async def lookup(self, operation: UUID) -> RuntimeOperationRow | None:
         async with self.store.sessions() as db:
