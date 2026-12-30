@@ -1,13 +1,10 @@
 # Gate
 
-> **Текущий вход для любого Gate Work — программа 05.11.2026:**
-> [Спецификация и фактическое состояние](docs/GATE-CURRENT.md) ·
-> [Последовательные спринты](docs/GATE-RECOVERY-PLAN.md) ·
-> [Метрики, время и расходы](docs/GATE-METRICS.md) ·
-> [Единая задача #787](https://github.com/markmalina/gate/issues/787).
-> Читать вместе с [AGENTS](AGENTS.md), [bootstrap](docs/work-bootstrap.md)
-> и [AI WORK-RULES](https://github.com/markmalina/ai/blob/main/WORK-RULES.md).
-> Датированные аудиты ниже сохраняют историю и не заменяют текущий указатель.
+> **Gate M · [программа #1008](https://github.com/markmalina/gate/issues/1008) · этапы 12–21**
+> Начните с [состояния и порядка проверки](docs/GATE-CURRENT.md) и последних комментариев [#787](https://github.com/markmalina/gate/issues/787).
+> [Полномочия разработки](docs/operations/GATE-TASK-AUTHORITY.md) · [AGENTS](AGENTS.md) · [запуск Work](docs/work-bootstrap.md) · [регламент](https://github.com/markmalina/ai/blob/main/WORK-RULES.md).
+> [Результаты по сценариям](https://github.com/markmalina/gate/issues/1016) · [метрики](docs/GATE-METRICS.md) · [план восстановления](docs/GATE-RECOVERY-PLAN.md).
+> Датированные срезы ниже сохраняют историю. Перед изменениями сверьте текущий main, аренды, CI, действующие установки и журнал исполнения.
 
 > **Разбор причин задержек — 01.11.2026:** [История разработки, проверенные причины и порядок исправлений](docs/audit/2026-11-01/README.md), [данные подсчётов](docs/audit/2026-11-01/evidence.json). 611 PR, полный статический source приложения и свежий scoped runtime. Это аудит; #736/#745 остаются отдельными незавершёнными продуктовыми результатами.
 >

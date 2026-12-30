@@ -4,16 +4,24 @@
 
 Обязательная точка входа Gate Work. [Каноническая очередь #787](https://github.com/markmalina/gate/issues/787) · [AI WORK-RULES](https://github.com/markmalina/ai/blob/main/WORK-RULES.md) · [план восстановления и исторические критерии](GATE-RECOVERY-PLAN.md) · [метрики и расходы](GATE-METRICS.md).
 
-## Программа #1008 · этап 11
+## Программа #1008 · этапы 12–21
 
-На 28.12.2026 к 12:26 МСК [первый выпуск](https://github.com/markmalina/gate/issues/1008#issuecomment-8130342782)
-установлен. [Реестр результатов 41/28](https://github.com/markmalina/gate/issues/1008#issuecomment-8130568432) и
-[продолжение](https://github.com/markmalina/gate/issues/1008#issuecomment-8145725454) задают границы проверки.
-Сначала сверить [подписанные списки владельца](MCP_CHATGPT_AUTH0_RUNBOOK.md#private-pair-check-for-gate-1008).
-Для D2 нужен отдельный закрытый допуск на точное испытание. Для C6 независимо проверяются остановка
-обычной очереди, новый контекст, согласование остатка и пауза. При неизвестном результате
-не повторять отправку или распознавание. Обновление веток recovery запускает экспорт
-реальных данных и требует действующего основания для каждого контура.
+[Журнал контроллера](https://github.com/markmalina/gate/issues/1008) · [координация](https://github.com/markmalina/gate/issues/787) · [критерии 41/28](https://github.com/markmalina/gate/blob/6e5a7b83bbf8d4720a89aec0a1e712c9558ff68f/docs/audit/2026-12-27/CHECKLIST.md) · [независимая приёмка](https://github.com/markmalina/gate/issues/1016)
+
+Срез на входе 30 декабря 2026 года сохранён в [#1008](https://github.com/markmalina/gate/issues/1008#issuecomment-8219100978).
+Перед продолжением прочитайте последние записи, проверьте свободную аренду результата и единственного исполнителя выпуска.
+Сопоставьте полные SHA main, установок Railway и source_sha приложения. Для BY отдельно проверьте происхождение пакета и railway.toml.
+Состояние SLEEPING обеих личных служб проверяйте чтением своего разрешённого диалога. Не меняйте источник, сон или настройки для диагностики.
+
+| Этап | Контроль и границы |
+| --- | --- |
+| 12 · [Telegram](https://github.com/markmalina/gate/issues/1012) | [Окно D2 v2 завершено](https://github.com/markmalina/gate/issues/1008#issuecomment-8202865027). Не продолжать. Для нового D2 нужны свежая пара, [точная область](MCP_CHATGPT_AUTH0_RUNBOOK.md#private-pair-check-for-gate-1008), разрешённый снимок, два точных текста и отдельное [личное решение](operations/ACCEPTANCE-TRIAL.md). Не перезапускать исполнителя с активным планом. При неполной истории BY сохранять запрет. |
+| 13–14 · [Выборка](https://github.com/markmalina/gate/issues/1011) и [серии](https://github.com/markmalina/gate/issues/722) | [Стенд C3](operations/REPLY-DISCOVERY-LAB.md) работает с временными таблицами. Рабочий индекс не входит в выпуск. Для C6 отдельно проверить Стоп, входящее, отмену, тишину, новый снимок, согласие на остаток, паузы, историю и уведомление. |
+| 15–16 · [Поиск](https://github.com/markmalina/gate/issues/1010) и [файлы](https://github.com/markmalina/gate/issues/1012) | Каталог v1 допускает повтор тех же фильтров, v2 продолжать курсором. В каждом профиле сверять обе папки, охват и точное открытие. Не переносить результаты между Business, RU и BY. [Сверенную копию](https://github.com/markmalina/gate/issues/1150#issuecomment-8195921408) не считать доказательством исходной подписи. |
+| 17–18 · [Аудио](https://github.com/markmalina/gate/issues/1013), [копии](https://github.com/markmalina/gate/issues/988) и [диск](https://github.com/markmalina/gate/issues/989) | Отдельно проверять версию оригинала, текст, доставку и оплату. Не повторять unknown. Для каждой recovery проверить последнюю квитанцию восстановления и доставку тревоги. Продвижение release/recovery-* запускает экспорт и требует действующего основания. |
+| 19–21 · [Слои](https://github.com/markmalina/gate/issues/1014), [реестр](https://github.com/markmalina/gate/issues/1015), [H4](https://github.com/markmalina/gate/issues/1016) | Проверять граф, типы, конфигурацию, запуск воркеров и совместимость контрактов. Сохранить изоляцию AQUB, S1 и W1. Отдельный проверяющий фиксирует результат каждого сценария и шести дополнений на конечных версиях, включая возврат. |
+
+Каждый выпуск проверять по [штатной процедуре](operations/GATE-TASK-AUTHORITY.md). Общий CI, установка, фактическое исполнение и приёмка владельцем учитываются отдельно. Старые решения и лимиты не возобновляются.
 
 ## Программа #1008 · исходная точка A1
 

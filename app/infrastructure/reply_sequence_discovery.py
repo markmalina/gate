@@ -3,7 +3,18 @@
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import RowMapping, String, and_, func, literal_column, or_, select, text, tuple_
+from sqlalchemy import (
+    RowMapping,
+    String,
+    and_,
+    func,
+    literal_column,
+    or_,
+    select,
+    text,
+    true,
+    tuple_,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.reply_sequences import MAX_SEQUENCE_DRAFTS
@@ -44,15 +55,26 @@ async def journal_pages(
     )
     keys = select(*journal).where(text(_ACTIVE)).group_by(*journal)
     if now is not None:
-        bound = func.min(literal_column(_BOUND, String)).filter(SendAttempt.id.is_(None))
+        # Look up attempts only for active drafts via uq_send_attempts_reply_draft_id.
+        # OFFSET 0 keeps this correlated lookup local in PostgreSQL even when
+        # estimates for the JSON predicate favour hashing the full attempt log.
+        # It discards no positions. The second join still loads whole journals.
+        attempt = (
+            select(SendAttempt.id, SendAttempt.status, SendAttempt.finished_at)
+            .where(SendAttempt.reply_draft_id == ReplyDraft.id)
+            .correlate(ReplyDraft)
+            .offset(0)
+            .lateral()
+        )
+        bound = func.min(literal_column(_BOUND, String)).filter(attempt.c.id.is_(None))
         blocked_head = and_(
             meta["position"].as_string() == "0",
-            SendAttempt.id.is_not(None),
-            or_(SendAttempt.status != SendAttemptStatus.SENT.value,
-                SendAttempt.finished_at.is_(None)),
+            attempt.c.id.is_not(None),
+            or_(attempt.c.status != SendAttemptStatus.SENT.value,
+                attempt.c.finished_at.is_(None)),
         )
         keys = (
-            keys.outerjoin(SendAttempt, SendAttempt.reply_draft_id == ReplyDraft.id)
+            keys.outerjoin(attempt, true())
             .add_columns(bound.label("appointment"))
             .having(
                 bound <= now.astimezone(UTC).isoformat(timespec="seconds")[:19],
