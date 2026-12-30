@@ -114,3 +114,33 @@ async def test_page_snapshot_does_not_mix_commits_and_is_closed_before_dispatch(
             with pytest.raises(StopAsyncIteration):
                 await anext(pages)
         assert await worker._discover_due_items(sessions, now=NOW) == ()
+
+
+@pytest.mark.anyio
+async def test_attempt_lookup_keeps_unknown_middle_and_sent_predecessors(monkeypatch):
+    """The active index is only for finding journals, never filtering their history."""
+    from sqlalchemy import text
+
+    monkeypatch.setattr(discovery, "FETCH_ROWS", 2)
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        for i in range(1, 5):
+            await _add(sessions, seed, i, count=3, first="sent")
+        async with sessions.begin() as writer:
+            for i, status in enumerate(("unknown", "sending", "sent", "sent"), start=1):
+                writer.add(SendAttempt(
+                    account_id=seed.account_id, project_id=seed.project_id,
+                    conversation_id=seed.conversation_id, reply_task_id=seed.task_id,
+                    reply_draft_id=UUID(int=i * 100 + 1), principal_subject="synthetic",
+                    status=status, account_label="RU", target_chat_id=str(i),
+                    business_connection_id=seed.business_connection_id,
+                    finished_at=NOW - timedelta(seconds=59 if i == 3 else 60),
+                    provider_message_id="2" if status == "sent" else None,
+                ))
+        for ddl in (None, "CREATE INDEX lab_active ON reply_drafts(reply_task_id) WHERE "
+                    + discovery._ACTIVE, "DROP INDEX lab_active"):
+            if ddl:
+                async with sessions.begin() as writer:
+                    await writer.execute(text(ddl))
+            due = await worker._discover_due_items(sessions, now=NOW)
+            assert [item.draft_id.int for item in due] == [402]
