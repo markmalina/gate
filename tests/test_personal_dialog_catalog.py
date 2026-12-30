@@ -577,3 +577,132 @@ async def test_pre_change_v1_cursor_respects_existing_offset_and_unknown_archive
     assert last.coverage == ("telegram_changed" if main else "complete")
     assert telegram.requests[-1].offset_id == 9000 - start - 49
     assert len(telegram.requests) == start + 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("changed_at", [None, 0, 350])
+@pytest.mark.parametrize("folder", ["all", "main"])
+async def test_legacy_window_preserves_anomaly_before_or_at_limit(changed_at, folder):
+    total = 400 if folder == "all" else 401
+    segments = [
+        catalog_segment(i, 50, total, -1, final=folder == "all" and i == 350)
+        for i in range(0, 400, 50)
+    ]
+    if changed_at is not None:
+        segments[changed_at // 50].users.pop(0)
+    telegram = Telegram(*segments)
+    page = await read(telegram, folder=folder, query="absent")
+    for _ in range(7):
+        assert page.next_cursor
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.scanned == 400 and not page.next_cursor and not page.resume_cursor
+    assert page.coverage == ("scan_limit" if changed_at is None else "telegram_changed")
+    assert len(telegram.requests) == 8
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cause", [None, "archive_overlap", "missing_entity", "folder_conflict"])
+async def test_combined_catalog_reports_only_first_anomaly_code(caplog, cause):
+    main = [
+        catalog_segment(i, min(50 if i < 400 else 20, 529 - i), 529, 0, final=i == 520)
+        for i in [*range(0, 400, 50), *range(400, 529, 20)]
+    ]
+    archive = catalog_segment(529, 2, 2, 530, final=True)
+    if cause == "archive_overlap":
+        archive.dialogs[0] = main[0].dialogs[0]
+        archive.messages[0] = main[0].messages[0]
+        archive.users[0] = main[0].users[0]
+    elif cause == "missing_entity":
+        archive.users.pop(0)
+    elif cause == "folder_conflict":
+        archive.dialogs[0].folder_id = 0
+
+    telegram = Telegram(*main, archive)
+    page = await read(telegram, query="needle", continue_scan=True, owner_view=True)
+    found = []
+    while True:
+        found.extend(tokens().decode(card.peer_ref)["peer"] for card in page.items)
+        cursor = page.resume_cursor or page.next_cursor
+        if not cursor:
+            break
+        assert page.coverage in {"more", "scan_limit"}
+        page = await read(telegram, cursor=cursor)
+    assert found == [20000, 20530]
+    assert page.scanned_total == 531
+    assert [r.folder_id for r in telegram.requests] == [0] * 15 + [1]
+    assert page.coverage == ("telegram_changed" if cause else "complete")
+    records = [r for r in caplog.records if r.name == "app.personal_telegram.dialog_catalog"]
+    expected = [f"dialog_catalog_partial {cause}"] if cause else []
+    assert [r.getMessage() for r in records] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+async def test_offset_never_uses_another_dialog_with_the_same_message_id(extended):
+    segment = catalog_segment(0, 1, 2, 0)
+    segment.messages[0].peer_id = types.PeerUser(20001)
+    telegram = Telegram(segment)
+    page = await read(telegram, continue_scan=extended, owner_view=True, folder="main")
+    assert len(page.items) == 1 and page.items[0].last_activity_at is None
+    assert page.coverage == "telegram_changed" and not page.next_cursor
+    assert not page.resume_cursor and len(telegram.requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("extended", "size"), [(False, 1), (True, 399), (True, 400), (True, 800)])
+async def test_missing_entity_cannot_hide_complete_archive_match(caplog, extended, size):
+    main = [
+        catalog_segment(i, min(50 if i < 400 else 20, size - i), size, -1)
+        for i in [*range(0, min(400, size), 50), *range(400, size, 20)]
+    ]
+    last = main[-1]
+    last.users.pop()
+    main[-1] = types.messages.Dialogs(last.dialogs, last.messages, [], last.users)
+    archive = catalog_segment(size - 1, 1, 1, size - 1, final=True)
+    archive.dialogs[0].folder_id = 1
+    telegram = Telegram(*main, archive)
+    page = await read(telegram, query="needle", continue_scan=extended)
+    for _ in main:
+        assert not page.items
+        cursor = page.resume_cursor or page.next_cursor
+        assert cursor
+        page = await read(telegram, cursor=cursor)
+    assert page.coverage == "telegram_changed" and not page.next_cursor and not page.resume_cursor
+    assert [card.folder for card in page.items] == ["archive"]
+    assert tokens().decode(page.items[0].peer_ref)["peer"] == 20000 + size - 1
+    records = [r for r in caplog.records if r.name == "app.personal_telegram.dialog_catalog"]
+    assert [r.getMessage() for r in records] == ["dialog_catalog_partial missing_entity"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("prefix", [False, True])
+async def test_catalog_offset_cycle_without_new_peers_cannot_resume(extended, prefix):
+    pair = [catalog_segment(i, 50, 1000, i) for i in (0, 50)]
+    start = [*pair, catalog_segment(100, 50, 1000, 100)] if prefix else pair
+    telegram = Telegram(*start, *pair, *pair)
+    page = await read(telegram, continue_scan=extended, query="needle", folder="main")
+    seen = []
+    calls = 7 if prefix else 4
+    for step in range(calls):
+        seen.extend(tokens().decode(card.peer_ref)["peer"] for card in page.items)
+        if step < calls - 1:
+            assert page.next_cursor
+            page = await read(telegram, cursor=page.next_cursor)
+    assert seen == ([20000, 20050, 20100] if prefix else [20000, 20050])
+    assert page.coverage == "telegram_changed" and not page.next_cursor and not page.resume_cursor
+    assert len(telegram.requests) == calls
+
+
+@pytest.mark.anyio
+async def test_duplicate_only_page_before_new_match_does_not_end_the_scan():
+    telegram = Telegram(
+        catalog_segment(0, 3, 7, -1), catalog_segment(0, 2, 7, -1),
+        catalog_segment(3, 2, 5, 4, final=True),
+    )
+    first = await read(telegram, query="needle", continue_scan=True, folder="main")
+    repeated = await read(telegram, cursor=first.next_cursor)
+    assert repeated.coverage == "telegram_changed" and repeated.next_cursor
+    last = await read(telegram, cursor=repeated.next_cursor)
+    assert last.coverage == "telegram_changed" and not last.next_cursor
+    assert [tokens().decode(card.peer_ref)["peer"] for card in last.items] == [20004]

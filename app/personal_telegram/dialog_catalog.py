@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import struct
 import unicodedata
 import zlib
@@ -189,10 +190,11 @@ def _owner_card(card: DialogCard, metadata: list[Any] | None) -> DialogCard:
     )
 
 
-def _message_key(peer: Any, message_id: int) -> tuple[int | None, int]:
-    from telethon.tl import types
+def _message_key(peer: Any, message_id: int) -> tuple[int, int]:
+    from telethon import utils  # type: ignore[import-untyped]
 
-    return (peer.channel_id if isinstance(peer, types.PeerChannel) else None, message_id)
+    # A pagination anchor must match both the message and its exact dialog.
+    return utils.get_peer_id(peer), message_id
 
 
 def _get_offset_peer(data: list[Any] | None) -> Any:
@@ -213,7 +215,7 @@ def _get_offset_peer(data: list[Any] | None) -> Any:
 def _offset_from_page(
     dialogs: list[Any], messages: list[Any], entities: dict[int, Any],
 ) -> list[Any] | None:
-    from telethon import utils  # type: ignore[import-untyped]
+    from telethon import utils
     from telethon.tl import types
 
     dates = {
@@ -376,6 +378,19 @@ def dialog_access_hash(entity: Any) -> int | None:
     return None
 
 
+def _mark_changed(
+    state: dict[str, Any],
+    reason: Literal[
+        "folder_conflict", "archive_overlap", "duplicate_peer", "missing_entity",
+        "legacy_count", "pin_overflow", "folder_shrank", "invalid_offset",
+    ],
+) -> None:
+    # Log only the first transition. Never include a peer, query, offset or cursor.
+    if state["coverage"] != "telegram_changed":
+        logging.getLogger(__name__).warning("dialog_catalog_partial %s", reason)
+        state["coverage"] = "telegram_changed"
+
+
 async def _scan(
     client: Any, state: dict[str, Any], *, owner_id: int, by_id: int | None, bot_id: int | None,
     group_peer_id: int | None, include_channel_names: bool,
@@ -406,7 +421,7 @@ async def _scan(
         if row.folder_id is not None and (
             type(row.folder_id) is not int or row.folder_id != folder_id
         ):
-            state["coverage"] = "telegram_changed"
+            _mark_changed(state, "folder_conflict")
             continue
         rows.append(row)
     entities = {
@@ -423,13 +438,14 @@ async def _scan(
     for row in rows:
         peer_id = utils.get_peer_id(row.peer)
         if peer_id in seen:
-            state["coverage"] = "telegram_changed"
+            overlap = folder_id == 1 and offset is None and peer_id in state["seen"]
+            _mark_changed(state, "archive_overlap" if overlap else "duplicate_peer")
             continue
-        seen.add(peer_id)
         entity = entities.get(peer_id)
         if entity is None:
-            state["coverage"] = "telegram_changed"
+            _mark_changed(state, "missing_entity")
             continue
+        seen.add(peer_id)
         kind = _classify(entity, owner_id)
         if kind is None or (filters["kind"] is not None and kind != filters["kind"]):
             continue
@@ -451,12 +467,14 @@ async def _scan(
                 kind, entity, latest, include_channel_names=include_channel_names,
             ))
         state["pending"].append(pending)
+    progressed = len(seen) > len(state["seen"])
+    stall = state.pop("stall", None)
     state["seen"] = sorted(seen)
     # Old v1 cursors did not track the number consumed in each folder.
     # Only the archive of a combined scan has an unknown starting count.
     if not extended and not state.get("folder_count"):
         if offset and state["folder"] == "archive" and filters["folder"] == "all":
-            state["coverage"] = "telegram_changed"
+            _mark_changed(state, "legacy_count")
         state["folder_count"] = state["scanned"] if offset else 0
     state["scanned"] += min(len(response.dialogs), limit)
     # Telegram may prepend pins outside the requested limit. Advance only
@@ -464,7 +482,8 @@ async def _scan(
     # An unseen pin cannot be recovered with exclude_pinned on the next RPC.
     overflow = response.dialogs[limit:]
     if any(not isinstance(item, types.Dialog) or item.pinned for item in overflow):
-        state["coverage"], state["exhausted"] = "telegram_changed", True
+        _mark_changed(state, "pin_overflow")
+        state["exhausted"] = True
         return
     # A later terminal page can shrink silently after a deletion or move.
     # Keep the largest observed lower bound across windows, per folder.
@@ -483,14 +502,27 @@ async def _scan(
         if more:
             state["folder_expected"] = expected
         else:
-            state["coverage"] = "telegram_changed"
+            _mark_changed(state, "folder_shrank")
     to_archive = state["folder"] == "main" and filters["folder"] == "all"
     if not extended and state["scanned"] >= SCAN_LIMIT and (more or to_archive):
-        state["coverage"], state["exhausted"] = "scan_limit", True
+        if state["coverage"] == "more":
+            state["coverage"] = "scan_limit"
+        state["exhausted"] = True
     elif more:
         next_offset = _offset_from_page(rows, response.messages, entities)
-        if next_offset is None or next_offset == offset or not rows:
-            state["coverage"], state["exhausted"] = "telegram_changed", True
+        # Checkpoint after 2, 4, 8, ... stagnant steps. This catches cycles
+        # even after a non-repeating prefix, with one extra offset per cursor.
+        cycle = False
+        if not progressed and offset is not None and next_offset is not None:
+            checkpoint, steps = stall or (offset, 0)
+            cycle = next_offset == checkpoint
+            steps += 1
+            if steps >= 2 and steps & (steps - 1) == 0:
+                checkpoint = next_offset
+            state["stall"] = [checkpoint, steps]
+        if next_offset is None or next_offset == offset or cycle:
+            _mark_changed(state, "invalid_offset")
+            state["exhausted"] = True
         else:
             state["offset"] = next_offset
     elif to_archive:
