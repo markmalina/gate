@@ -123,6 +123,7 @@ from app.application.owner_reply_readiness import (
     OWNER_REPLY_READINESS_TOOL_NAME,
     OwnerReplyReadinessError,
     build_owner_reply_readiness,
+    is_owner_pair_selector,
 )
 from app.application.reply_documents import (
     PrepareReplyDocumentCommand,
@@ -734,6 +735,15 @@ async def mcp_endpoint(
                 scope=MCP_TOOL_SCOPES[tool_name],
                 error=exc.error,
                 description=exc.description,
+            )
+        if (
+            tool_name == OWNER_REPLY_READINESS_TOOL_NAME
+            and is_owner_pair_selector(arguments.get("recipient_chat_id"))
+            and not await acceptance_entry.verified_pair_reader(settings, authorization, principal)
+        ):
+            return _tool_error_result(
+                request_id=request_id, code="scope_denied",
+                message="Verified owner pair required for the exact inbound selector",
             )
         if tool_name in emoji_tools.TOOLS:
             return await emoji_tools.call(

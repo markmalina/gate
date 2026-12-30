@@ -138,6 +138,16 @@ worker heartbeat. An optional exact `provider_message_id` correlates a fresh
 inbound task and its processed receipt/agent-turn count. It reads no message
 text or raw payload, creates no task, and makes no provider call.
 
+For the configured private #1008 owner only, an alternative lookup accepts
+`recipient_chat_id="owner:BY"` on RU or `"owner:RU"` on BY. Always provide
+`provider_message_id` from the receiving side of an exact known inbound
+owner test. The original signed and resolved grants must both be the exact
+pair and single project. Both active Business identities, the inbound task,
+the canonical private dialog and a processed receipt must agree. For this selector, any active agent on either side blocks the seed.
+On mismatch stop. Never enumerate IDs or inspect other dialogs. The result uses the same
+numeric recipient field as before. Keep it private. This lookup grants no
+send permission and never bypasses the separate context completeness check.
+
 Treat its sixty-second unbound observation as one preflight fact, not a
 guarantee or authorization to send. Before one synthetic owner bootstrap,
 exclude parallel binding/configuration changes and verify that the current
