@@ -66,7 +66,9 @@ OWNER_REPLY_READINESS_INPUT_SCHEMA = {
     "type": "object",
     "properties": {
         "account_alias": {"type": "string", "enum": ["RU", "BY"]},
-        "recipient_chat_id": _PRIVATE_ID_SCHEMA,
+        "recipient_chat_id": {
+            "type": "string", "pattern": "^([1-9][0-9]{0,15}|owner:(RU|BY))$",
+        },
         "provider_message_id": _PRIVATE_ID_SCHEMA,
     },
     "required": ["account_alias", "recipient_chat_id"],
@@ -128,6 +130,10 @@ OWNER_REPLY_READINESS_OUTPUT_SCHEMA = _object(
         ),
     }
 )
+
+
+def is_owner_pair_selector(value: object) -> bool:
+    return isinstance(value, str) and value in ("owner:BY", "owner:RU")
 
 
 def _provider_id(value: object) -> str:
@@ -208,7 +214,20 @@ async def _owner_reply_readiness(
         raise OwnerReplyReadinessError("scope_denied")
     if not isinstance(account_alias, str) or account_alias not in _ACCOUNT_IDS:
         raise OwnerReplyReadinessError("invalid_arguments")
-    recipient_chat_id = _provider_id(recipient_chat_id)
+    anchored = is_owner_pair_selector(recipient_chat_id)
+    if anchored:
+        other = "BY" if account_alias == "RU" else "RU"
+        if provider_message_id is None or recipient_chat_id != f"owner:{other}":
+            raise OwnerReplyReadinessError("invalid_arguments")
+        if (
+            principal.auth_method != "oauth2"
+            or not scope.account_ids_restricted or not scope.project_ids_restricted
+            or scope.account_ids != frozenset(_ACCOUNT_IDS.values())
+            or scope.project_ids != frozenset({DEFAULT_PROJECT_ID})
+        ):
+            raise OwnerReplyReadinessError("scope_denied")
+    else:
+        recipient_chat_id = _provider_id(recipient_chat_id)
     if provider_message_id is not None:
         provider_message_id = _provider_id(provider_message_id)
     observed = now or datetime.now(UTC)
@@ -229,7 +248,11 @@ async def _owner_reply_readiness(
                 Account.read_enabled,
                 Account.send_enabled,
             )
-            .where(Account.id.in_(_ACCOUNT_IDS.values()))
+            .where(
+                Account.id.in_(_ACCOUNT_IDS.values()),
+                *((Account.owner == scope.workspace_id, Account.send_enabled.is_(True))
+                  if anchored else ()),
+            )
             .limit(3)
         )
     ).all()
@@ -258,6 +281,10 @@ async def _owner_reply_readiness(
             .where(
                 TelegramBusinessConnection.account_id.in_(_ACCOUNT_IDS.values()),
                 TelegramBusinessConnection.is_enabled.is_(True),
+                *((
+                    TelegramBusinessConnection.last_error.is_(None),
+                    TelegramBusinessConnection.rights["can_reply"].as_boolean().is_(True),
+                ) if anchored else ()),
             )
             .limit(3)
         )
@@ -271,6 +298,12 @@ async def _owner_reply_readiness(
         connection = connection_by_account.get(expected_id)
         if connection is None:
             raise OwnerReplyReadinessError("owner_binding_unavailable")
+        if anchored and (
+            account.telegram_user_id is None or connection.telegram_user_id is None
+            or connection.user_chat_id is None or not connection.business_connection_id
+            or connection.business_connection_id.strip() != connection.business_connection_id
+        ):
+            raise OwnerReplyReadinessError("owner_binding_unavailable")
         identity_values = {
             str(value)
             for value in (
@@ -283,6 +316,13 @@ async def _owner_reply_readiness(
         if len(identity_values) != 1:
             raise OwnerReplyReadinessError("owner_binding_unavailable")
         identities[expected_id] = _provider_id(next(iter(identity_values)))
+    if anchored:
+        if (
+            connection_by_account[account_id].business_connection_id
+            == connection_by_account[other_id].business_connection_id
+        ):
+            raise OwnerReplyReadinessError("owner_binding_unavailable")
+        recipient_chat_id = identities[other_id]
     if identities[account_id] == identities[other_id] or recipient_chat_id != identities[other_id]:
         raise OwnerReplyReadinessError("scope_denied")
     connection = connection_by_account[account_id]
@@ -327,7 +367,8 @@ async def _owner_reply_readiness(
             )
             .where(
                 Dialog.workspace_id == workspace_id,
-                Dialog.provider_dialog_id == recipient_chat_id,
+                (Dialog.provider_dialog_id.in_(tuple(identities.values())) if anchored
+                 else Dialog.provider_dialog_id == recipient_chat_id),
                 Dialog.dialog_kind == "private",
                 TransportConnector.connector_kind == "telegram_business",
                 AgentInstallationModel.state == "active",
@@ -368,6 +409,10 @@ async def _owner_reply_readiness(
             Message.sender_id == recipient_chat_id,
             Message.business_connection_id == connection.business_connection_id,
         ]
+        if anchored:
+            predicates.extend((
+                Message.event_type == "business_message", Message.source == "telegram",
+            ))
         if provider_message_id is not None:
             predicates.append(Message.telegram_message_id == int(provider_message_id))
         task_rows = (
@@ -376,6 +421,7 @@ async def _owner_reply_readiness(
                     ReplyTask.id,
                     ReplyTask.status,
                     Message.canonical_message_id,
+                    Message.telegram_update_id,
                 )
                 .join(Conversation, Conversation.id == ReplyTask.conversation_id)
                 .join(Message, Message.id == ReplyTask.trigger_message_id)
@@ -435,6 +481,11 @@ async def _owner_reply_readiness(
                             Dialog.dialog_kind == "private",
                             Dialog.connector_id == canonical_rows[0].connector_id,
                             Dialog.provider_dialog_id == recipient_chat_id,
+                            *((
+                                TelegramReceipt.bot_key == TelegramConnectorKey.BUSINESS.value,
+                                TelegramReceipt.update_id == row.telegram_update_id,
+                                TelegramReceipt.processed_at.is_not(None),
+                            ) if anchored else ()),
                         )
                         .limit(1)
                     )
@@ -464,6 +515,8 @@ async def _owner_reply_readiness(
                 "correlated_agent_turn_count": turn_count,
                 "mayak_reason_code_persisted": False,
             }
+    if anchored and (task is None or task["receipt_processed"] is not True):
+        raise OwnerReplyReadinessError("owner_binding_unavailable")
     return {
         "status": "task_found" if task is not None else "no_task",
         "account_alias": account_alias,

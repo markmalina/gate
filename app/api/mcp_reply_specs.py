@@ -171,7 +171,9 @@ def readiness(*, get_owner_reply_readiness: Handler) -> Mapping[str, ToolSpec]:
                 "Read metadata only for one own RU/BY direct dialog. The recipient must be "
                 "the different explicitly granted owner account. Resolves a task UUID and "
                 "sequence-worker health without message text, history, provider calls or writes. "
-                "An optional exact provider_message_id correlates one fresh inbound task. "
+                "Use a numeric recipient_chat_id and optional exact provider_message_id. "
+                "The verified trial owner may instead pass owner:BY from RU or owner:RU "
+                "from BY with an exact inbound provider_message_id and processed receipt. "
                 "The time-stamped unbound observation is not an AI-zero guarantee or permission "
                 "to send; confirm the exact owner-only test scope before any live effect."
             ),

@@ -44,6 +44,25 @@ def configured(settings: Settings) -> bool:
     )
 
 
+async def verified_pair_reader(
+    settings: Settings, authorization: str | None, active: Principal,
+) -> bool:
+    """Check the original signed grants as well as the resolved owner's scope."""
+    if not configured(settings) or not exact_trial_scope(active.access_scope):
+        return False
+    try:
+        signed = await authenticate_trial(authorization=authorization, settings=settings)
+    except Exception:
+        # Never expose credentials, verification failures or token contents.
+        return False
+    return (
+        active.auth_method == signed.auth_method == "oauth2"
+        and active == signed
+        and {"gate:personal:owner", "gate:inbox:read", "gate:status:read",
+             "gate:drafts:write", "gate:messages:send"} <= active.scopes
+    )
+
+
 def descriptors(settings: Settings) -> list[JsonObject]:
     if not configured(settings):
         return []
