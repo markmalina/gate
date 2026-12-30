@@ -1,27 +1,132 @@
 """One volatile capability per process, one approved budget across all replicas."""
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from contextvars import Context
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.acceptance_plan import MAX_SECONDS, REVIEW_SECONDS, TASK, require
-from app.application.acceptance_trial import render_trial
+from app.application.acceptance_trial import MAX_TEXTS, render_trial
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.infrastructure import acceptance_ledger as ledger
 from app.infrastructure import acceptance_run as run
 from app.infrastructure.acceptance_dispatch import dispatch
 from app.infrastructure.acceptance_identity import TrialLifetime
-from app.models.domain import AuditLog
+from app.infrastructure.acceptance_owner import _reserve_seconds
+from app.models.domain import AuditLog, Conversation, ReplyDraft, ReplyTask, SendAttempt
 from app.services.telegram import TelegramClient
 
 _wait = asyncio.sleep
 
 Authenticate = Callable[[], Awaitable[Principal]]
+
+
+def _event(row: AuditLog | None, kind: str) -> bool:
+    return (
+        row is not None
+        and row.actor == ledger._ACTOR
+        and row.action == f"{ledger._ACTOR}.{kind}"
+    )
+
+
+async def _progress(session: AsyncSession, decision: AuditLog, binding: AuditLog) -> str:
+    """First unfinished step of this approval. A read never authorizes a retry."""
+    fallback = "approved_check_receipts"
+    plan = decision.metadata_.get("plan")
+    review = binding.metadata_.get("review")
+    if not all(
+        isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key) for key in (plan, review)
+    ):
+        return fallback
+    proposal = await session.get(AuditLog, run._proposal_id(str(review)))
+    if proposal is None or not _event(proposal, "proposal"):
+        return fallback
+    if proposal.metadata_.get("plan") != review:
+        return fallback
+    raw = proposal.metadata_.get("drafts")
+    if not isinstance(raw, str) or len(raw) >= 37 * MAX_TEXTS:
+        return fallback
+    try:
+        drafts = tuple(UUID(item) for item in raw.split(","))
+        expires = int(str(proposal.metadata_.get("expires")))
+        review_until = int(str(proposal.metadata_.get("review_until")))
+        sent = int(str(binding.metadata_.get("sent")))
+    except ValueError:
+        return fallback
+    if len(set(drafts)) != len(drafts) or not 1 <= len(drafts) <= MAX_TEXTS:
+        return fallback
+
+    if not 0 < sent < review_until or expires - review_until != _reserve_seconds(drafts):
+        return fallback
+    kinds = ("attempt", "result", "projection", "projected")
+    ids = [ledger._id(kind, draft) for draft in drafts for kind in kinds]
+    events = {row.id: row for row in await session.scalars(
+        select(AuditLog).where(AuditLog.id.in_(ids))
+    )}
+    rows = await session.execute(
+        select(
+            SendAttempt.reply_draft_id, SendAttempt.id, SendAttempt.status,
+            SendAttempt.finished_at.is_not(None), SendAttempt.provider_message_id,
+            and_(
+                SendAttempt.account_id == ReplyDraft.account_id,
+                SendAttempt.project_id == ReplyDraft.project_id,
+                SendAttempt.reply_task_id == ReplyTask.id,
+                SendAttempt.conversation_id == Conversation.id,
+                SendAttempt.target_chat_id == Conversation.chat_id,
+                SendAttempt.business_connection_id == Conversation.business_connection_id,
+                SendAttempt.account_id == Conversation.account_id,
+                SendAttempt.project_id == Conversation.project_id,
+            ),
+        )
+        .select_from(SendAttempt)
+        .outerjoin(ReplyDraft, ReplyDraft.id == SendAttempt.reply_draft_id)
+        .outerjoin(ReplyTask, ReplyTask.id == ReplyDraft.reply_task_id)
+        .outerjoin(Conversation, Conversation.id == ReplyTask.conversation_id)
+        .where(SendAttempt.reply_draft_id.in_(drafts))
+    )
+    attempts = {row[0]: row for row in rows}
+    incomplete = ""
+    for index, draft in enumerate(drafts, 1):
+        prior, result, pending, projected = (events.get(ledger._id(k, draft)) for k in kinds)
+        attempt = attempts.get(draft)
+        if not any((prior, result, pending, projected, attempt)):
+            incomplete = incomplete or f"approved_{index}_unreserved"
+            continue
+        if incomplete or prior is None or not _event(prior, "reserved") or attempt is None:
+            return fallback
+        _, key, state, finished, provider_id, matches = attempt
+        if not matches:
+            return fallback
+        received = provider_id is not None
+        if received and (
+            not re.fullmatch("[1-9][0-9]{0,9}", provider_id) or int(provider_id) >= 2**31
+        ):
+            return fallback
+        marker = {"attempt": str(key)}
+        if prior.metadata_ != {"plan": plan, **marker}:
+            return fallback
+        if result is None:
+            if finished or received or state != "unknown" or pending or projected:
+                return fallback
+            incomplete = f"approved_{index}_reserved"
+        elif not finished or result.metadata_ != prior.metadata_ or not _event(result, state):
+            return fallback
+        elif state in ("unknown", "rejected") and not (received or pending or projected):
+            incomplete = f"approved_{index}_{state}"
+        elif state != "sent" or not received or pending is None:
+            return fallback
+        elif not _event(pending, "projection_pending") or pending.metadata_ != marker:
+            return fallback
+        elif projected is None:
+            incomplete = f"approved_{index}_projection_pending"
+        elif not _event(projected, "projected") or projected.metadata_ != marker:
+            return fallback
+    return incomplete or "approved_texts_confirmed"
 
 
 class TrialSupervisor:
@@ -120,22 +225,23 @@ class TrialSupervisor:
             self._pending = None
 
     async def status(self) -> str:
-        """One indexed read, no locks, proposal scan, content or recovery of proof."""
-        keys = ("revoke", "decision", "notice", "notice_result")
+        """Bounded indexed reads, no locks, proposal scan, content or recovery of proof."""
+        keys = ("revoke", "decision", "notice", "notice_result", "binding")
         async with self._factory() as session:
-            events = set(await session.scalars(
-                select(AuditLog.action).where(
-                    AuditLog.actor == ledger._ACTOR,
-                    AuditLog.id.in_([ledger._id(key, TASK) for key in keys]),
-                )
-            ))
-            if ledger._ACTOR + ".revoked" in events:
+            events = {row.id: row for row in await session.scalars(
+                select(AuditLog).where(AuditLog.id.in_([ledger._id(key, TASK) for key in keys]))
+            )}
+            if _event(events.get(ledger._id("revoke", TASK)), "revoked"):
                 return "revoked"
-            if ledger._ACTOR + ".notice_sent" in events:
+            if _event(events.get(ledger._id("notice_result", TASK)), "notice_sent"):
                 return "notice_confirmed"
-            if ledger._ACTOR + ".notice" in events:
+            if _event(events.get(ledger._id("notice", TASK)), "notice"):
                 return "notice_unconfirmed"
-            if ledger._ACTOR + ".approved" in events:
+            decision = events.get(ledger._id("decision", TASK))
+            if decision is not None and _event(decision, "approved"):
+                binding = events.get(ledger._id("binding", TASK))
+                if binding is not None and _event(binding, "binding"):
+                    return await _progress(session, decision, binding)
                 return "approved_check_receipts"
             if events:
                 return "unknown"
