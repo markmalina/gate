@@ -241,6 +241,7 @@ class Search:
                 session=self.db,
             )
         result = envelope["result"]
+        self.summary = result["content"][0]["text"]
         data = result["structuredContent"]
         if error:
             assert result["isError"] and data["error"] == error
@@ -396,3 +397,18 @@ async def test_guard_detects_attempts_even_if_suppressed(guarded, attempted):
     with pytest.raises(pytest.fail.Exception, match="unexpected search effect"):
         await db.execute(Hold.__table__.update().values(reserved_microusd=21))
     assert attempted.pop("SQL") == 1
+
+
+async def test_empty_middle_page_does_not_negate_previous_matches(search):
+    search.provider = history.FakeTelegram(
+        *(history.message(i, SELF, out=True, text="needle" if i == 101 else "other")
+          for i in range(1, 102))
+    )
+    first = await search.call("messages", peer_ref=history.target(SELF, "saved"), text="needle")
+    assert [item["message_id"] for item in first["items"]] == [101]
+    middle = await search.call("messages", cursor=first["next_cursor"])
+    assert middle["scanned_total"] == 100 and not middle["items"] and middle["next_cursor"]
+    assert "На этой странице результатов нет." in search.summary
+    last = await search.call("messages", cursor=middle["next_cursor"])
+    assert last["coverage"] == "complete" and last["scanned_total"] == 101
+    assert search.rpc == {"GetHistoryRequest": 4}

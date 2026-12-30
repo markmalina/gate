@@ -269,7 +269,7 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
             if isinstance(parsed, (HistoryPage, DialogPage, InboxPage)):
                 detail += f" Просмотрено — {parsed.scanned_total or parsed.scanned}."
                 if not parsed.items and parsed.coverage != "complete":
-                    detail += " В просмотренной части совпадений пока нет."
+                    detail += " На этой странице результатов нет."
                 if parsed.resume_cursor:
                     detail += " Для следующего окна передайте resume_cursor в cursor."
                 elif parsed.next_cursor:

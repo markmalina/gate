@@ -1474,7 +1474,7 @@ async def dialog_product_call(
             if page.scanned_total is not None:
                 text += f" Просмотрено — {page.scanned_total}."
                 if not page.items and page.coverage != "complete":
-                    text += " В просмотренной части совпадений пока нет."
+                    text += " На этой странице результатов нет."
                 if page.resume_cursor:
                     text += " Передайте resume_cursor в cursor для продолжения."
                 elif page.next_cursor:

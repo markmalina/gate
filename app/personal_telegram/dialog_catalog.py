@@ -428,8 +428,7 @@ async def _scan(
         seen.add(peer_id)
         entity = entities.get(peer_id)
         if entity is None:
-            if extended:
-                state["coverage"] = "telegram_changed"
+            state["coverage"] = "telegram_changed"
             continue
         kind = _classify(entity, owner_id)
         if kind is None or (filters["kind"] is not None and kind != filters["kind"]):
@@ -453,57 +452,49 @@ async def _scan(
             ))
         state["pending"].append(pending)
     state["seen"] = sorted(seen)
+    # Old v1 cursors did not track the number consumed in each folder.
+    # Only the archive of a combined scan has an unknown starting count.
+    if not extended and not state.get("folder_count"):
+        if offset and state["folder"] == "archive" and filters["folder"] == "all":
+            state["coverage"] = "telegram_changed"
+        state["folder_count"] = state["scanned"] if offset else 0
     state["scanned"] += min(len(response.dialogs), limit)
-    if extended:
-        # Telegram may prepend pins outside the requested limit. Advance only
-        # through the consumed prefix so unprocessed ordinary rows return again.
-        # An unseen pin cannot be recovered with exclude_pinned on the next RPC.
-        overflow = response.dialogs[limit:]
-        if any(not isinstance(item, types.Dialog) or item.pinned for item in overflow):
-            state["coverage"], state["exhausted"] = "telegram_changed", True
-            return
-        # A later terminal page can shrink silently after a deletion or move.
-        # Keep the largest observed lower bound across windows, per folder.
-        expected = state.pop("folder_expected", 0)
-        if overflow:
-            expected = max(expected, state["folder_count"] + len(response.dialogs))
-        if isinstance(response, types.messages.DialogsSlice):
-            expected = max(expected, response.count)
-        state["folder_count"] += min(len(response.dialogs), limit)
-        more = bool(overflow) or (
-            isinstance(response, types.messages.DialogsSlice)
-            and (len(response.dialogs) >= limit or response.count > state["folder_count"])
-        )
-        # A satisfied bound need not travel with every pending card or the next folder.
-        if state["folder_count"] < expected:
-            if more:
-                state["folder_expected"] = expected
-            else:
-                state["coverage"] = "telegram_changed"
-        if more:
-            next_offset = _offset_from_page(rows, response.messages, entities)
-            if next_offset is None or next_offset == offset or not rows:
-                state["coverage"], state["exhausted"] = "telegram_changed", True
-            else:
-                state["offset"] = next_offset
-        elif state["folder"] == "main" and filters["folder"] == "all":
-            state.update(folder="archive", offset=None, folder_count=0)
-        else:
-            state["exhausted"] = True
+    # Telegram may prepend pins outside the requested limit. Advance only
+    # through the consumed prefix so unprocessed ordinary rows return again.
+    # An unseen pin cannot be recovered with exclude_pinned on the next RPC.
+    overflow = response.dialogs[limit:]
+    if any(not isinstance(item, types.Dialog) or item.pinned for item in overflow):
+        state["coverage"], state["exhausted"] = "telegram_changed", True
         return
-    if isinstance(response, types.messages.DialogsSlice) and len(response.dialogs) >= limit:
+    # A later terminal page can shrink silently after a deletion or move.
+    # Keep the largest observed lower bound across windows, per folder.
+    expected = state.pop("folder_expected", 0)
+    if overflow:
+        expected = max(expected, state["folder_count"] + len(response.dialogs))
+    if isinstance(response, types.messages.DialogsSlice):
+        expected = max(expected, response.count)
+    state["folder_count"] += min(len(response.dialogs), limit)
+    more = bool(overflow) or (
+        isinstance(response, types.messages.DialogsSlice)
+        and (len(response.dialogs) >= limit or response.count > state["folder_count"])
+    )
+    # A satisfied bound need not travel with every pending card or the next folder.
+    if state["folder_count"] < expected:
+        if more:
+            state["folder_expected"] = expected
+        else:
+            state["coverage"] = "telegram_changed"
+    to_archive = state["folder"] == "main" and filters["folder"] == "all"
+    if not extended and state["scanned"] >= SCAN_LIMIT and (more or to_archive):
+        state["coverage"], state["exhausted"] = "scan_limit", True
+    elif more:
         next_offset = _offset_from_page(rows, response.messages, entities)
-        if state["scanned"] >= SCAN_LIMIT:
-            state["coverage"], state["exhausted"] = "scan_limit", True
-        elif next_offset is None or next_offset == offset:
+        if next_offset is None or next_offset == offset or not rows:
             state["coverage"], state["exhausted"] = "telegram_changed", True
         else:
             state["offset"] = next_offset
-    elif state["folder"] == "main" and filters["folder"] == "all":
-        if state["scanned"] >= SCAN_LIMIT:
-            state["coverage"], state["exhausted"] = "scan_limit", True
-        else:
-            state["folder"], state["offset"] = "archive", None
+    elif to_archive:
+        state.update(folder="archive", offset=None, folder_count=0)
     else:
         state["exhausted"] = True
 

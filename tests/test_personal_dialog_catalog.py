@@ -306,10 +306,17 @@ async def test_product_discovery_and_owner_only_bridge(monkeypatch):
         (bridge, {"cursor": cursor, "folder": "all"}),
     ]
 
+    reply.update(coverage="more", next_cursor=cursor, scanned_total=102)
+    result = await product.dialog_product_call(
+        settings, 4, DIALOGS_TOOL, {"cursor": cursor}, "Bearer fixture",
+    )
+    summary = result["result"]["content"][0]["text"]
+    assert "На этой странице результатов нет." in summary and "102" in summary
+
     owner.workspace_id = "foreign"
-    result = await product.dialog_product_call(settings, 4, DIALOGS_TOOL, {}, "Bearer fixture")
+    result = await product.dialog_product_call(settings, 5, DIALOGS_TOOL, {}, "Bearer fixture")
     assert result["result"]["structuredContent"]["error"] == "ru_scope_denied"
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 def catalog_segment(offset, size, total, match, *, final=False):
@@ -348,13 +355,14 @@ async def test_resume_across_dialog_window(archive):
 
 
 @pytest.mark.anyio
-async def test_short_dialog_slice_repeated_anchor_is_not_complete():
+@pytest.mark.parametrize("extended", [False, True])
+async def test_short_dialog_slice_repeated_anchor_is_not_complete(extended):
     segment = catalog_segment(0, 3, 5, -1)
     telegram = Telegram(segment, segment)
-    page = await read(telegram, continue_scan=True, folder="main")
+    page = await read(telegram, continue_scan=extended, folder="main")
     assert page.next_cursor and page.coverage == "more"
     page = await read(telegram, cursor=page.next_cursor)
-    assert page.coverage == "telegram_changed" and not page.items
+    assert page.coverage == "telegram_changed" and not page.items and not page.next_cursor
 
 
 @pytest.mark.anyio
@@ -510,3 +518,62 @@ async def test_catalog_bounds_only_when_unseen_rows_remain_in_current_folder():
     last = await read(telegram, cursor=archive.next_cursor, page_size=1)
     assert last.coverage == "complete" and last.scanned_total == 7
     assert len(telegram.requests) == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("repeat_filters", [False, True])
+async def test_legacy_short_slices_finish_each_folder_before_switching(repeat_filters):
+    telegram = Telegram(
+        catalog_segment(0, 2, 3, 0), catalog_segment(2, 1, 3, 2),
+        catalog_segment(3, 1, 2, -1), catalog_segment(4, 1, 2, 4, final=True),
+    )
+    filters = dict(query="needle", folder="all", kind="bot", owner_view=True)
+    page = await read(telegram, **filters)
+    found = []
+    for _ in range(4):
+        found.extend((c.folder, tokens().decode(c.peer_ref)["peer"]) for c in page.items)
+        assert not page.resume_cursor and page.scanned_total is None
+        if not page.next_cursor:
+            break
+        with pytest.raises(CommandRuntimeError, match="dialog_cursor_invalid"):
+            await read(telegram, cursor=page.next_cursor, query="other")
+        page = await read(telegram, cursor=page.next_cursor, **(filters if repeat_filters else {}))
+    assert page.coverage == "complete" and page.scanned == 5 and not page.next_cursor
+    assert found == [("main", 20000), ("main", 20002), ("archive", 20004)]
+    assert [(r.folder_id, r.offset_id) for r in telegram.requests] == [
+        (0, 0), (0, 8999), (1, 0), (1, 8997),
+    ]
+
+
+@pytest.mark.anyio
+async def test_legacy_short_slice_shrink_and_missing_anchor_are_not_complete():
+    first = catalog_segment(0, 2, 4, -1)
+    telegram = Telegram(first, catalog_segment(2, 1, 3, 2, final=True))
+    page = await read(telegram, query="needle", folder="main")
+    assert page.next_cursor
+    last = await read(telegram, cursor=page.next_cursor)
+    assert last.coverage == "telegram_changed" and len(last.items) == 1 and not last.next_cursor
+    first.messages.clear()
+    stopped = await read(Telegram(first), query="needle", folder="main")
+    assert stopped.coverage == "telegram_changed" and not stopped.next_cursor
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("folder", ["main", "archive", "all"])
+async def test_pre_change_v1_cursor_respects_existing_offset_and_unknown_archive_count(folder):
+    main = [catalog_segment(0, 1, 1, -1, final=True)] if folder == "all" else []
+    start = len(main)
+    telegram = Telegram(
+        *main, catalog_segment(start, 50, 51, -1), catalog_segment(start + 50, 1, 51, start + 50),
+    )
+    page = await read(telegram, query="needle", folder=folder)
+    if main:
+        page = await read(telegram, cursor=page.next_cursor)
+    old = tokens().decode(page.next_cursor)
+    old.update(folder_count=0)
+    old.pop("folder_expected", None)
+    last = await read(telegram, cursor=tokens().encode(old))
+    assert len(last.items) == 1 and not last.next_cursor
+    assert last.coverage == ("telegram_changed" if main else "complete")
+    assert telegram.requests[-1].offset_id == 9000 - start - 49
+    assert len(telegram.requests) == start + 2
