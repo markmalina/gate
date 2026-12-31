@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
@@ -351,6 +352,22 @@ class RuCloudWorker:
         self._shared: tuple[RuntimeClient, LeaseToken] | None = None
         self._shared_lock = asyncio.Lock()
         self.shared_mode = False
+        self._read_connect_timeout: float | None = None
+
+    def interactive_reader(self) -> RuCloudWorker:
+        """Only for the 25s/44s read bridges. Keep the same session owner and lock."""
+        from copy import copy
+
+        if (
+            self.shared_mode or self.startup_timeout != 7 or self.disconnect_timeout != 3
+            or self.ttl != timedelta(seconds=30)
+        ):
+            return self
+        reader = copy(self)
+        # 12s verified startup + 7s legacy read + 3s cleanup. MTProto reads
+        # already supply their own operation limit within the longer bridge.
+        reader._read_connect_timeout = 12
+        return reader
 
     async def run_until(self, stop: asyncio.Event) -> WorkerExit:
         if not self.enabled:
@@ -657,16 +674,24 @@ class RuCloudWorker:
     ) -> T:
         token = await self.store.acquire_owner(now=self.clock(), ttl=self.ttl)
         client: RuntimeClient | None = None
+        phase = "session"
+        if self._read_connect_timeout is not None and operation_timeout is None:
+            operation_timeout = self.startup_timeout
         try:
-            async with asyncio.timeout(self.startup_timeout) as deadline:
+            startup = self._read_connect_timeout or self.startup_timeout
+            async with asyncio.timeout(startup) as deadline:
                 client = self.client_factory(await self._open_session(token))
+                phase = "connect_verified"
                 await self._connect_verified(client)
+                phase = "renew"
                 await self.store.renew_owner(
                     token, now=self.clock(), ttl=self.ttl, health="ready", verified=True
                 )
                 if operation_timeout is not None:
                     deadline.reschedule(asyncio.get_running_loop().time() + operation_timeout)
+                phase = "operation"
                 result = await operation(client)
+                phase = "complete"
                 await self.store.renew_owner(token, now=self.clock(), ttl=self.ttl, health="ready")
                 return result
         except CommandRuntimeError:
@@ -674,6 +699,11 @@ class RuCloudWorker:
         except Exception as exc:
             if isinstance(exc, passthrough):
                 raise
+            if self._read_connect_timeout is not None:
+                logging.getLogger(__name__).warning(
+                    "ru_read_phase=%s reason=%s", phase,
+                    "timeout" if isinstance(exc, TimeoutError) else "unavailable",
+                )
             raise CommandRuntimeError("saved_messages_read_unavailable") from None
         finally:
             if not await self._disconnect_and_release(client, token):

@@ -20,25 +20,27 @@ from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import (
-    CheckConstraint,
-    DateTime,
-    ForeignKey,
-    Index,
-    Integer,
-    LargeBinary,
-    String,
-    UniqueConstraint,
-    Uuid,
-    select,
-    update,
-)
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase, Mapped, aliased, mapped_column
 
 from app.core.mcp_security import Principal
-from app.models.domain import TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram import command_transitions
+from app.personal_telegram.command_rows import (
+    LeaseToken as LeaseToken,
+)
+from app.personal_telegram.command_rows import (
+    PersonalRuntimeBase as PersonalRuntimeBase,
+)
+from app.personal_telegram.command_rows import (
+    RuntimeAttemptRow as RuntimeAttemptRow,
+)
+from app.personal_telegram.command_rows import (
+    RuntimeBindingRow as RuntimeBindingRow,
+)
+from app.personal_telegram.command_rows import (
+    RuntimeOperationRow as RuntimeOperationRow,
+)
 from app.personal_telegram.command_scope import (
     RU_TEXT_CAPABILITY,
     CommandDelegation,
@@ -53,126 +55,6 @@ from app.personal_telegram.session_persistence import EncryptedSessionRecord, Se
 
 if TYPE_CHECKING:
     from app.personal_telegram.grant_registry import SqlGrantRegistry
-
-
-class PersonalRuntimeBase(DeclarativeBase):
-    """Schema for the RU command journal and its installation-scoped permissions."""
-
-
-class RuntimeBindingRow(PersonalRuntimeBase):
-    __tablename__ = "personal_command_bindings"
-    __table_args__ = (
-        CheckConstraint(
-            f"account_id = '{TELEGRAM_MARK_RU_ACCOUNT_ID}'", name="ck_personal_command_ru_only"
-        ),
-        UniqueConstraint("workspace", "account_id", name="uq_personal_command_workspace_ru"),
-        CheckConstraint(
-            "custody_state <> 'synthetic' OR (length(ciphertext) = 0 AND lease_owner IS NULL)",
-            name="ck_personal_command_synthetic_binding",
-        ),
-        CheckConstraint(
-            "revision >= 0 AND session_generation > 0 AND lease_generation >= 0",
-            name="ck_personal_command_generations",
-        ),
-        CheckConstraint(
-            "custody_state IN ('prepared','transition','revoked','synthetic')",
-            name="ck_personal_command_custody_state",
-        ),
-    )
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
-    workspace: Mapped[str] = mapped_column(String(128))
-    account_id: Mapped[str] = mapped_column(String(36))
-    owner_subject: Mapped[str] = mapped_column(String(256))
-    session_generation: Mapped[int] = mapped_column(Integer)
-    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
-    revision: Mapped[int] = mapped_column(Integer)
-    key_version: Mapped[str] = mapped_column(String(64))
-    custody_state: Mapped[str] = mapped_column(String(32))
-    lease_owner: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
-    lease_generation: Mapped[int] = mapped_column(Integer, default=0)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    health_state: Mapped[str] = mapped_column(String(32), default="disconnected")
-    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    last_verified_generation: Mapped[int | None] = mapped_column(Integer)
-
-
-class RuntimeOperationRow(PersonalRuntimeBase):
-    __tablename__ = "personal_command_operations"
-    __table_args__ = (
-        Index("ix_personal_command_peer_state", "binding_id", "peer_key", "state"),
-        Index("ix_personal_command_queue", "binding_id", "state", "available_at", "created_at"),
-        UniqueConstraint(
-            "binding_id",
-            "owner_subject",
-            "client_namespace",
-            "request_key",
-            name="uq_personal_command_intent",
-        ),
-        UniqueConstraint(
-            "binding_id",
-            "permit_approval_ref",
-            name="uq_personal_command_s3_permit_approval",
-        ),
-        CheckConstraint(
-            "state IN ('prepared','queued','running','succeeded','rejected',"
-            "'cancelled','expired','unknown')",
-            name="ck_personal_command_state",
-        ),
-        CheckConstraint(
-            "(permit_approval_ref IS NULL AND permit_source_revision IS NULL "
-            "AND permit_text_sha256 IS NULL AND permit_expires_at IS NULL) OR "
-            "(permit_approval_ref IS NOT NULL AND permit_source_revision IS NOT NULL "
-            "AND permit_text_sha256 IS NOT NULL AND permit_expires_at IS NOT NULL "
-            "AND length(permit_approval_ref) BETWEEN 1 AND 128 "
-            "AND length(permit_source_revision) = 40 "
-            "AND length(permit_text_sha256) = 64)",
-            name="ck_personal_command_s3_permit_bundle",
-        ),
-    )
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
-    binding_id: Mapped[UUID] = mapped_column(ForeignKey(RuntimeBindingRow.id), index=True)
-    owner_subject: Mapped[str] = mapped_column(String(256))
-    client_namespace: Mapped[str] = mapped_column(String(128))
-    request_key: Mapped[str] = mapped_column(String(128))
-    fingerprint: Mapped[str] = mapped_column(String(64))
-    capability: Mapped[str] = mapped_column(String(64))
-    peer_key: Mapped[str] = mapped_column(String(64))
-    payload_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
-    delegation_id: Mapped[UUID] = mapped_column(Uuid)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    state: Mapped[str] = mapped_column(String(16))
-    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    receipt_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    telegram_sent_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    attempt_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
-    permit_approval_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    permit_source_revision: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    permit_text_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    permit_expires_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-
-
-class RuntimeAttemptRow(PersonalRuntimeBase):
-    __tablename__ = "personal_command_attempts"
-    __table_args__ = (UniqueConstraint("operation_id", name="uq_personal_command_one_attempt"),)
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
-    operation_id: Mapped[UUID] = mapped_column(ForeignKey(RuntimeOperationRow.id))
-    lease_owner: Mapped[UUID] = mapped_column(Uuid)
-    lease_generation: Mapped[int] = mapped_column(Integer)
-    random_id: Mapped[str] = mapped_column(String(20))
-    state: Mapped[str] = mapped_column(String(16))
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-
-
-@dataclass(frozen=True, slots=True)
-class LeaseToken:
-    owner: UUID
-    generation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,36 +335,13 @@ class SqlCommandStore:
         started = monotonic_ns()
         async with self.sessions.begin() as session:
             row = await self._binding(session)
-            # Expiry is not proof that the old TCP owner has stopped.
-            if row.lease_owner is not None or row.custody_state != "prepared":
-                raise CommandRuntimeError("session_owner_unavailable")
-            if (
-                self.expected_session_generation is not None
-                and row.session_generation != self.expected_session_generation
-            ):
-                raise CommandRuntimeError("ru_recovery_generation_conflict")
-            owner = uuid4()
-            generation = await session.scalar(
-                update(RuntimeBindingRow)
-                .where(
-                    RuntimeBindingRow.id == row.id,
-                    RuntimeBindingRow.lease_owner.is_(None),
-                    RuntimeBindingRow.custody_state == "prepared",
-                    RuntimeBindingRow.session_generation == row.session_generation,
-                )
-                .values(
-                    lease_owner=owner,
-                    lease_generation=RuntimeBindingRow.lease_generation + 1,
-                    lease_expires_at=now + ttl,
-                    health_state="connecting",
-                )
-                .returning(RuntimeBindingRow.lease_generation)
+            token = await command_transitions.acquire(
+                session, row, now=now, ttl=ttl,
+                expected_session_generation=self.expected_session_generation,
             )
-            if generation is None:
-                raise CommandRuntimeError("session_owner_unavailable")
             if _after_wait(now, started) >= now + ttl:
                 raise CommandRuntimeError("session_ownership_lost")
-            return LeaseToken(owner, generation)
+            return token
 
     @staticmethod
     def _require_owner(row: RuntimeBindingRow, token: LeaseToken, now: datetime) -> None:
@@ -824,33 +683,10 @@ class SqlCommandStore:
         async with self._owned(token, now) as (session, binding, checked_at):
             if binding.health_state != "ready":
                 raise CommandRuntimeError("runtime_not_ready")
-            quarantine = aliased(RuntimeOperationRow)
-            blocked_peer = (
-                select(quarantine.id)
-                .where(
-                    quarantine.binding_id == RuntimeOperationRow.binding_id,
-                    quarantine.peer_key == RuntimeOperationRow.peer_key,
-                    quarantine.state.in_(("running", "unknown")),
-                )
-                .exists()
+            row = await command_transitions.select_queued(
+                session, binding_id=self.scope.binding_id, now=now,
+                operation_id=operation_id, has_permit=permit is not None,
             )
-            queued = (
-                select(RuntimeOperationRow)
-                .where(
-                    RuntimeOperationRow.binding_id == self.scope.binding_id,
-                    RuntimeOperationRow.state == "queued",
-                    RuntimeOperationRow.available_at <= now,
-                    ~blocked_peer,
-                )
-                .order_by(RuntimeOperationRow.created_at, RuntimeOperationRow.id)
-                .with_for_update(skip_locked=True)
-                .limit(1)
-            )
-            if operation_id is not None:
-                queued = queued.where(RuntimeOperationRow.id == operation_id)
-            if permit is None:
-                queued = queued.where(RuntimeOperationRow.permit_approval_ref.is_(None))
-            row = await session.scalar(queued)
             if row is None:
                 return None
             current = checked_at()
@@ -1046,32 +882,13 @@ class SqlCommandStore:
         receipt_ref: str | None = None,
         error_code: str | None = None,
     ) -> OperationStatus:
-        if state not in {"succeeded", "rejected", "unknown"}:
-            raise CommandRuntimeError("command_outcome_invalid")
-        if state == "succeeded" and not receipt_ref:
-            raise CommandRuntimeError("command_receipt_required")
-        if (
-            error_code is not None
-            and not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error_code)
-            or receipt_ref is not None
-            and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", receipt_ref)
-        ):
-            raise CommandRuntimeError("command_outcome_invalid")
+        command_transitions.validate_outcome(state, receipt_ref, error_code)
         async with self._owned(token, now) as (session, _, _):
             row = await self._operation(session, command.operation_id)
-            attempt = await session.get(RuntimeAttemptRow, command.attempt_id)
-            if (
-                row.attempt_id != command.attempt_id
-                or attempt is None
-                or attempt.lease_owner != token.owner
-                or attempt.lease_generation != token.generation
-                or row.state not in {"running", "unknown"}
-            ):
-                raise CommandRuntimeError("command_attempt_conflict")
-            row.state = state
-            row.receipt_ref = receipt_ref
-            row.error_code = error_code
-            attempt.state = state
+            await command_transitions.finish_attempt(
+                session, row, token=token, attempt_id=command.attempt_id,
+                state=state, receipt_ref=receipt_ref, error_code=error_code,
+            )
             return _status(row)
 
 

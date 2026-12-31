@@ -56,7 +56,6 @@ def inventory(root: Path = ROOT) -> str:
             continue
         name = field.target.id
         annotation = ast.unparse(field.annotation).replace("|", "&#124;")
-        sensitive = SECRET.search(name) or "Secret" in annotation
         value = field.value
         alias = name
         if isinstance(value, ast.Call):
@@ -65,6 +64,7 @@ def inventory(root: Path = ROOT) -> str:
                 alias = ast.literal_eval(args["validation_alias"])
                 assert isinstance(alias, str) and alias.isidentifier()
             value = args.get("default")
+        sensitive = SECRET.search(name) or SECRET.search(alias.lower()) or "Secret" in annotation
         default = "скрыто"
         if not sensitive and isinstance(value, ast.Constant):
             if isinstance(value.value, bool | int | float) or value.value is None:
@@ -83,4 +83,4 @@ def inventory(root: Path = ROOT) -> str:
 
 
 if __name__ == "__main__":
-    (ROOT / "docs/operations/CONFIG-INVENTORY.md").write_text(inventory())
+    (ROOT / "docs/operations/CONFIG-INVENTORY.md").write_text(inventory(), encoding="utf-8")
