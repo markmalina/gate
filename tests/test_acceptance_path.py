@@ -12,6 +12,7 @@ from app.application.telegram_processing import AcceptTelegramReceiptCommand
 from app.core.config import Settings
 from app.infrastructure import acceptance_run as run
 from app.infrastructure.acceptance_text import execute_text
+from app.infrastructure.dialog_snapshots import dialog_event_revision
 from app.infrastructure.reply_drafts import SqlReplyDraftWriter
 from app.infrastructure.telegram_processing import SqlTelegramReceiptStore
 from app.models.domain import AuditLog, Conversation, ReplyTask, SendAttempt
@@ -33,6 +34,10 @@ async def _drafts(seed, request):
     async with sessions.begin() as s:
         task = (await s.scalars(select(ReplyTask))).one()
         await s.execute(update(Conversation).values(last_inbound_at=datetime.now(UTC)))
+        revision = None
+        if getattr(request, "revision", False):
+            dialog = await s.get(Conversation, task.conversation_id)
+            revision = await dialog_event_revision(s, conversation=dialog)
         ids = []
         for pos in range(1, getattr(request, "param", 1) + 1):
             draft = await SaveReplyDraftService(SqlReplyDraftWriter(s)).execute(
@@ -41,6 +46,7 @@ async def _drafts(seed, request):
                     task_id=task.id,
                     text=synthetic_text(TASK, pos),
                     expected_context_snapshot="77",
+                    expected_context_revision=revision,
                 )
             )
             ids.append(draft.draft_id)

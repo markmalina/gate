@@ -14,7 +14,7 @@ from app.infrastructure import acceptance_run as run
 from app.infrastructure.acceptance_followup import CONTROL_TEXT
 from app.infrastructure.acceptance_identity import TrialLifetime
 from app.infrastructure.acceptance_supervisor import TrialSupervisor
-from app.models.domain import AuditLog, Message, ReplyDraft, SendAttempt
+from app.models.domain import AuditLog, Conversation, Message, ReplyDraft, SendAttempt
 from sqlalchemy import select, update
 
 from test_acceptance_entry import settings
@@ -66,12 +66,13 @@ async def separate(trial):  # noqa: F811
         await s.execute(update(ReplyDraft).values(trigger_message_id=prior.id))
         old.received_at = datetime.now(UTC)
         old.text = CONTROL_TEXT
-    _, fresh, _ = await _drafts(trial, SimpleNamespace(param=2))
+    _, historical, _ = await _drafts(trial, SimpleNamespace(param=2))
+    _, fresh, _ = await _drafts(trial, SimpleNamespace(param=2, revision=True))
     async with factory.begin() as s:
         for i, key in enumerate(fresh, 1):
             draft = await s.get(ReplyDraft, key)
             draft.draft_text = synthetic_text(run.FOLLOWUP, i)
-    return factory, ids, fresh, ingress, now, command, previous
+    return factory, ids, fresh, ingress, now, command, previous, historical
 
 
 @pytest.mark.anyio
@@ -80,7 +81,7 @@ async def separate(trial):  # noqa: F811
     ["revoke", "notice", "attempt", "old", "same", "one", "mixed", "content", "open", "corrupt"],
 )
 async def test_prior_fences(separate, mode):
-    factory, ids, fresh, ingress, now, _, _ = separate
+    factory, ids, fresh, ingress, now, _, _, _ = separate
     if mode == "revoke":
         await ingress(912, f"/gate_test_stop {TASK}")
     async with factory.begin() as s:
@@ -115,7 +116,7 @@ async def test_prior_fences(separate, mode):
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["denied", "exception", "stop", "old_stop"])
 async def test_separate_preview_race_and_durable_outcome(separate, monkeypatch, mode):
-    factory, _, fresh, ingress, now, command, previous = separate
+    factory, _, fresh, ingress, now, command, previous, _ = separate
     ready = asyncio.Event()
 
     async def pause(seconds):
@@ -171,6 +172,45 @@ async def test_separate_preview_race_and_durable_outcome(separate, monkeypatch, 
             await reader.stop()
 
 
+async def history(factory, key, mode):
+    async with factory.begin() as s:
+        draft = await s.get(ReplyDraft, key)
+        dialog = await s.get(Conversation, draft.conversation_id)
+        draft.prompt_context = {"reply_sequence": {
+            "id": str(uuid4()), "state": "scheduled", "expected_account": "RU",
+            "expected_recipient_chat_id": dialog.chat_id, "workspace_id": "mark-personal",
+            "principal_subject": OWNER.subject,
+        }}
+        if mode == "pending":
+            return
+        receipt = {"missing": None, "invalid": "0", "overflow": "2147483648", "bad": "9x"}
+        s.add(SendAttempt(
+            reply_draft_id=key, reply_task_id=draft.reply_task_id,
+            conversation_id=dialog.id, account_id=draft.account_id,
+            project_id=draft.project_id, account_label="RU",
+            principal_subject="other" if mode == "other" else OWNER.subject,
+            business_connection_id="old" if mode == "wrong" else dialog.business_connection_id,
+            target_chat_id="999" if mode == "chat" else dialog.chat_id,
+            status=mode if mode in {"sending", "unknown", "rejected"} else "sent",
+            finished_at=None if mode == "unfinished" else datetime.now(UTC),
+            provider_message_id=receipt.get(mode, "65"),
+        ))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", [
+    "pending", "sending", "unknown", "rejected", "missing", "invalid", "overflow", "bad",
+    "unfinished", "wrong", "chat", "other",
+])
+async def test_busy_before_review_including_unproven_tail(separate, mode):
+    factory, _, fresh, _, now, _, _, ids = separate
+    await history(factory, ids[0], "sent")
+    await history(factory, ids[1], mode)
+    async with factory.begin() as s:
+        with pytest.raises(AdmissionDenied, match="sequence_busy"):
+            await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
+
+
 @pytest.mark.anyio
 async def test_new_pair_once_and_one_notice(separate):
     from app.application.acceptance_plan import NOTICE
@@ -178,7 +218,8 @@ async def test_new_pair_once_and_one_notice(separate):
 
     from test_acceptance_text import _ack, _probe
 
-    factory, _, fresh, ingress, now, _, previous = separate
+    factory, _, fresh, ingress, now, _, previous, ids = separate
+    await history(factory, ids[0], "sent")
     async with factory.begin() as s:
         pending, _ = await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
     await ingress(920, "/gate_test " + pending.plan.fingerprint())
@@ -233,3 +274,62 @@ async def test_new_pair_once_and_one_notice(separate):
         assert await s.get(AuditLog, ledger._id("notice", TASK)) is None
         with pytest.raises(AdmissionDenied):
             await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
+
+
+@pytest.mark.anyio
+async def test_live_queue_change_and_read_only_diagnostics(separate):
+    factory, _, fresh, ingress, now, _, _, ids = separate
+    telegram = AsyncMock()
+    worker = TrialSupervisor(factory, settings(), telegram)
+    assert await worker.diagnostics() == "ru_by=empty"
+    async with factory.begin() as s:
+        pending, _ = await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
+    await ingress(920, "/gate_test " + pending.plan.fingerprint())
+    async with factory.begin() as s:
+        decision = await ledger._locked(s, run.FOLLOWUP)
+        active = await run.approved_execution(s, pending, decision)
+
+    # A peer series starts after review. The final fence must still stop the first RPC.
+    from app.infrastructure.acceptance_dispatch import dispatch
+
+    await history(factory, ids[0], "pending")
+    reasons = []
+    assert await dispatch(
+        factory, active, settings(), telegram,
+        authenticate=AsyncMock(return_value=OWNER), on_stop=reasons.append,
+    ) == "blocked"
+    assert reasons == ["sequence_busy"]
+    await worker._record_stop(pending, reasons[0])
+    assert await worker.diagnostics() == "sequence_busy"
+    await history(factory, ids[0], "sent")
+    for _ in range(2):
+        assert await worker.diagnostics() == "ru_by=settled drafts=checked_2"
+        assert await worker.status() == "approved_1_unreserved_sequence_busy"
+    async with factory.begin() as s:
+        assert (await s.scalars(select(SendAttempt.reply_draft_id))).all() == [ids[0]]
+        await s.execute(update(Conversation).values(requires_reply=False))
+    assert await worker.diagnostics() == "ru_by=settled drafts=draft_unavailable"
+    assert not telegram.mock_calls
+
+
+@pytest.mark.anyio
+async def test_no_owner_prompt_or_proposal_during_pause(separate):
+    from app.application.reply_sends import ReplySendError
+
+    factory, _, fresh, _, now, _, _, _ = separate
+    telegram = AsyncMock()
+    worker = TrialSupervisor(factory, settings(), telegram)
+    async with factory.begin() as s:
+        dialog = (await s.scalars(select(Conversation))).one()
+        s.add(AuditLog(
+            actor="telegram", action="business_send_retry_after", bot_id=dialog.bot_id,
+            metadata_={"until": (datetime.now(UTC) + timedelta(minutes=3)).isoformat()},
+        ))
+        await s.flush()
+        before = set(await s.scalars(select(AuditLog.id)))
+    with pytest.raises(ReplySendError, match="Paused"):
+        await worker.preview(fresh, AsyncMock(return_value=OWNER), TrialLifetime(now + 3600))
+    async with factory.begin() as s:
+        assert set(await s.scalars(select(AuditLog.id))) == before
+    assert worker._pending is worker._task is None
+    assert not telegram.mock_calls
