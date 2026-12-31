@@ -143,6 +143,17 @@ def test_provider_acknowledgement_must_match_scoped_document() -> None:
     assert attachment[0]["filename"] == "bundle.zip"
     assert attachment[0]["mime_type"] == "application/zip"
     assert "file_id" not in attachment[0]
+    for extra in (
+        {"text": "unexpected"},
+        {"photo": [{"file_id": "other"}]},
+        {"media_group_id": "unexpected"},
+        {"caption_entities": [{"type": "bold", "offset": 0, "length": 1}]},
+        {"document": {**result["result"]["document"], "file_size": 19.0}},
+    ):
+        with pytest.raises(RuntimeError):
+            _validate_document_provider_result(
+                {"result": {**result["result"], **extra}}, context, "business"
+            )
     result["result"]["document"]["file_name"] = "different.zip"
     with pytest.raises(RuntimeError):
         _validate_document_provider_result(result, context, "business")

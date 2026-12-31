@@ -151,6 +151,12 @@ class RichTelegram:
             result.pop("rich_message")
         elif self.outcome == "empty_rich":
             result["rich_message"] = {"blocks": []}
+        elif self.outcome == "changed_rich":
+            result["rich_message"]["blocks"][0]["text"] = "different"
+        elif self.outcome == "reordered_rich":
+            result["rich_message"]["blocks"].reverse()
+        elif self.outcome == "rich_wrong_type":
+            result["rich_message"]["blocks"][0]["size"] = True
         elif self.outcome == "missing_message_id":
             result.pop("message_id")
         elif self.outcome == "invalid_message_id":
@@ -353,6 +359,9 @@ async def test_concurrent_exact_replay_never_calls_provider_twice() -> None:
         "wrong_connection",
         "missing_rich",
         "empty_rich",
+        "changed_rich",
+        "reordered_rich",
+        "rich_wrong_type",
         "missing_message_id",
         "invalid_message_id",
     ],
