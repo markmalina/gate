@@ -7,7 +7,14 @@ from urllib.parse import quote
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from app.application.acceptance_plan import MAX_ACTIONS, NOTICE, TASK, AcceptancePlan, require
+from app.application.acceptance_plan import (
+    FOLLOWUP,
+    MAX_ACTIONS,
+    NOTICE,
+    TASK,
+    AcceptancePlan,
+    require,
+)
 from app.core.owner_trial_command import owner_approval
 from app.models.domain import (
     DEFAULT_PROJECT_ID,
@@ -112,6 +119,8 @@ def trial_command(payload: object) -> str | None:
         return None
     if text == f"/gate_test_stop {TASK}":
         return "stop"
+    if text == f"/gate_test_stop {FOLLOWUP}":
+        return "stop_followup"
     if owner_approval(text):
         return text.split()[1]
     return None

@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.acceptance_plan import (
+    FOLLOWUP,
     MAX_SECONDS,
     NOTICE,
     TASK,
@@ -30,6 +31,7 @@ from app.application.telegram_ack import clean_success, text_receipt_matches
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.infrastructure import acceptance_ledger as ledger
+from app.infrastructure.acceptance_followup import unused
 from app.infrastructure.acceptance_owner import (
     apply_owner_receipt,
     prepare_trial,
@@ -57,7 +59,7 @@ class Execution:
 
 def _check_plan(plan: AcceptancePlan) -> None:
     validate_trial(plan)
-    require(plan.task == TASK and bool(plan.notice_owner_sha256), "wrong_assignment")
+    require(plan.task in (TASK, FOLLOWUP) and bool(plan.notice_owner_sha256), "wrong_assignment")
 
 
 def _proposal_id(fingerprint: str) -> UUID:
@@ -69,14 +71,6 @@ async def _now(session: AsyncSession) -> int:
     return int(now.timestamp())
 
 
-async def _unused(session: AsyncSession) -> None:
-    decision = await ledger._locked(session, TASK)
-    require(
-        decision is None and await session.get(AuditLog, ledger._id("revoke", TASK)) is None,
-        "already_decided",
-    )
-
-
 async def prepare(
     session: AsyncSession,
     principal: Principal,
@@ -85,13 +79,14 @@ async def prepare(
     review_expiry: int | None = None,
 ) -> tuple[Execution, str]:
     """Server-only. Return only the rendered second element to the owner."""
-    await _unused(session)
+    task, _ = await unused(session, drafts, await _now(session))
+    require(task == TASK or review_expiry is not None, "review_required")
     proof = secrets.token_bytes(32)
     plan = await prepare_trial(
         session,
         principal=principal,
         proof=proof,
-        task=TASK,
+        task=task,
         drafts=drafts,
         expires=await _now(session) + MAX_SECONDS if review_expiry is None else review_expiry,
         review=review_expiry is not None,
@@ -105,6 +100,7 @@ async def prepare(
             _proposal_id(fingerprint),
             "proposal",
             plan=fingerprint,
+            assignment=str(task),
             worker=plan.worker,
             expires=str(plan.expires),
             review_until=str(plan.review_until),
@@ -121,7 +117,7 @@ def retirement_id(fingerprint: str) -> UUID:
 
 async def retire(session: AsyncSession, plan: AcceptancePlan) -> None:
     """Close only an undecided review on clean shutdown. Never reset a budget."""
-    if await ledger._locked(session, TASK) is not None:
+    if await ledger._locked(session, plan.task) is not None:
         return
     key = retirement_id(plan.fingerprint())
     if await session.get(AuditLog, key) is None:
@@ -142,13 +138,16 @@ async def rebuild(session: AsyncSession, fingerprint: str) -> AcceptancePlan:
     )
     assert row is not None
     data = row.metadata_
+    drafts = tuple(UUID(item) for item in data["drafts"].split(","))
+    task, _ = await unused(session, drafts, await _now(session))
+    require(data.get("assignment", str(TASK)) == str(task), "assignment_mismatch")
     plan = await rebuild_trial(
         session,
         worker=data["worker"],
-        task=TASK,
+        task=task,
         expires=int(data["expires"]),
         review=bool(int(data.get("review_until", "0"))),
-        drafts=tuple(UUID(item) for item in data["drafts"].split(",")),
+        drafts=drafts,
     )
     _check_plan(plan)
     require(
@@ -165,7 +164,7 @@ async def approved_execution(
     """Recheck the journal binding using only the original in-memory execution."""
     plan = execution.plan
     if plan.review_until:
-        row = await session.get(AuditLog, ledger._id("binding", TASK))
+        row = await session.get(AuditLog, ledger._id("binding", plan.task))
         require(
             row is not None and row.actor == ledger._ACTOR
             and row.action == ledger._ACTOR + ".binding"
@@ -180,19 +179,20 @@ async def approved_execution(
 
 async def approve(session: AsyncSession, receipt_id: UUID, fingerprint: str) -> None:
     """Trusted ingress. The hash selects a preview; it cannot grant consent."""
-    await _unused(session)
     plan = await rebuild(session, fingerprint)
     await apply_owner_receipt(session, receipt_id=receipt_id, plan=plan)
 
 
 async def stop(session: AsyncSession, receipt_id: UUID) -> None:
     await stop_trial(session, receipt_id=receipt_id, task=TASK)
+    await ledger.revoke(session, FOLLOWUP)
 
 
 @dataclass(frozen=True, repr=False)
 class Notice:
     attempt: UUID
     owner: int
+    task: UUID = TASK
 
     def confirmed(self, response: object) -> bool:
         if not isinstance(response, dict) or not clean_success(response):
@@ -227,9 +227,9 @@ async def reserve_notice(
     execution.check(principal)
     plan = execution.plan
     fingerprint = plan.fingerprint()
-    decision = await ledger._locked(session, TASK)
+    decision = await ledger._locked(session, plan.task)
     require(decision is not None and decision.metadata_ == {"plan": fingerprint}, "inactive")
-    require(await session.get(AuditLog, ledger._id("revoke", TASK)) is None, "revoked")
+    require(await session.get(AuditLog, ledger._id("revoke", plan.task)) is None, "revoked")
     owner = await ledger._bindings(session, plan)
     require(digest(owner) == plan.notice_owner_sha256, "owner_changed")
     require(
@@ -267,7 +267,7 @@ async def reserve_notice(
                 and projected.metadata_ == {"attempt": prior.metadata_.get("attempt")},
                 "projection_unverified",
             )
-    key = ledger._id("notice", TASK)
+    key = ledger._id("notice", plan.task)
     require(await session.get(AuditLog, key) is None, "notice_consumed")
     require(await _now(session) < plan.expires, "expired")
     attempt = uuid4()
@@ -275,13 +275,13 @@ async def reserve_notice(
         ledger._event(key, "notice", plan=fingerprint, attempt=str(attempt), owner=digest(owner))
     )
     await session.flush()
-    return Notice(attempt, owner)
+    return Notice(attempt, owner, plan.task)
 
 
 async def settle_notice(session: AsyncSession, token: Notice, response: object) -> None:
     """Only for the trusted transport. An unknown outcome never enables retry."""
-    await ledger._locked(session, TASK)
-    row = await session.get(AuditLog, ledger._id("notice", TASK))
+    await ledger._locked(session, token.task)
+    row = await session.get(AuditLog, ledger._id("notice", token.task))
     require(
         row is not None
         and row.actor == ledger._ACTOR
@@ -290,7 +290,7 @@ async def settle_notice(session: AsyncSession, token: Notice, response: object) 
         and row.metadata_.get("owner") == digest(token.owner),
         "unknown_notice",
     )
-    key = ledger._id("notice_result", TASK)
+    key = ledger._id("notice_result", token.task)
     state = "notice_sent" if token.confirmed(response) else "notice_unknown"
     meta = {"attempt": str(token.attempt)}
     if state == "notice_sent":
@@ -315,6 +315,8 @@ async def decide(session: AsyncSession, receipt_id: UUID, decision: str) -> None
         async with session.begin_nested():
             if decision == "stop":
                 await stop(session, receipt_id)
+            elif decision == "stop_followup":
+                await stop_trial(session, receipt_id=receipt_id, task=FOLLOWUP)
             else:
                 await approve(session, receipt_id, decision)
     except AdmissionDenied:
@@ -342,12 +344,12 @@ async def execute_notice(
         "runtime_send_disabled",
     )
     async with session.begin():
-        decision = await ledger._locked(session, TASK)
+        decision = await ledger._locked(session, execution.plan.task)
         require(
             decision is not None
             and decision.metadata_ == {"plan": execution.plan.fingerprint()}
-            and await session.get(AuditLog, ledger._id("revoke", TASK)) is None
-            and await session.get(AuditLog, ledger._id("notice", TASK)) is None
+            and await session.get(AuditLog, ledger._id("revoke", execution.plan.task)) is None
+            and await session.get(AuditLog, ledger._id("notice", execution.plan.task)) is None
             and await _now(session) < execution.plan.expires,
             "notice_unavailable",
         )

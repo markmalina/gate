@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.application.acceptance_plan import (
+    FOLLOWUP,
     PAIR,
     TASK,
     AcceptancePlan,
@@ -698,7 +699,7 @@ async def execute_text(
 ) -> str:
     """One private worker step. The worker supplies trusted, single-call transport ports."""
     validate_trial(plan)
-    require(plan.task == TASK and bool(plan.notice_owner_sha256), "wrong_assignment")
+    require(plan.task in (TASK, FOLLOWUP) and bool(plan.notice_owner_sha256), "wrong_assignment")
     require(
         executor(principal, proof) == plan.worker
         and DEFAULT_PROJECT_ID in principal.access_scope.project_ids

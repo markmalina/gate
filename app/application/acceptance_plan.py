@@ -16,6 +16,7 @@ from app.models.domain import (
 )
 
 TASK = uuid5(NAMESPACE_URL, "https://github.com/markmalina/gate/issues/1008/owner-test/v1")
+FOLLOWUP = uuid5(TASK, "1012/2026-12-31/d2-new")
 PAIR = frozenset((TELEGRAM_MARK_RU_ACCOUNT_ID, TELEGRAM_MARK_BY_ACCOUNT_ID))
 MAX_ACTIONS = 8
 MAX_SECONDS = 1800
