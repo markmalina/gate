@@ -352,3 +352,46 @@ async def test_postgres_concurrent_claim_cannot_double_dispatch_same_peer(pg_run
     assert sum(command is not None for command in claims) == 1
     async with pg_runtime.sessions() as session:
         assert await session.scalar(select(func.count()).select_from(RuntimeAttemptRow)) == 1
+
+
+@pytest.mark.anyio
+async def test_postgres_finish_failure_rolls_back_both_rows(pg_runtime, monkeypatch):
+    from app.personal_telegram import command_transitions
+    from app.personal_telegram.command_store import RuntimeOperationRow
+
+    runtime = pg_runtime
+    receipt = await prepare(runtime, "rollback-finish")
+    await runtime.store.execute(
+        receipt.operation_id, principal=runtime.principal, delegation=runtime.delegation, now=NOW,
+    )
+    token = await runtime.store.acquire_owner(now=NOW, ttl=TTL)
+    await runtime.store.renew_owner(token, now=NOW, ttl=TTL, health="ready")
+    command = await runtime.store.claim(token, now=NOW)
+    assert command is not None
+    original = command_transitions.finish_attempt
+
+    async def interrupt(session, row, **kwargs):
+        await original(session, row, **kwargs)
+        await session.flush()
+        raise RuntimeError("interrupted_after_flush")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(command_transitions, "finish_attempt", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted_after_flush"):
+            await runtime.store.finish(
+                command, token, state="succeeded", now=NOW, receipt_ref="verified",
+            )
+    async with runtime.sessions() as session:
+        operation = await session.get(RuntimeOperationRow, receipt.operation_id)
+        attempt = await session.get(RuntimeAttemptRow, command.attempt_id)
+        assert operation.state == "running" and operation.receipt_ref is None
+        assert attempt.state == "unknown"
+    assert await runtime.store.claim(token, now=NOW) is None
+    # Reconcile the original attempt, without dispatching it again.
+    result = await runtime.store.finish(
+        command, token, state="succeeded", now=NOW, receipt_ref="verified",
+    )
+    assert result.receipt_ref == "verified"
+    async with runtime.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(RuntimeAttemptRow)) == 1
+        assert (await session.get(RuntimeAttemptRow, command.attempt_id)).state == "succeeded"
