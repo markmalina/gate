@@ -1529,3 +1529,57 @@ async def test_search_evidence_expired_damaged_and_nonprogressing_cursor():
 
     with pytest.raises(CommandRuntimeError, match="history_provider_order_invalid"):
         await read(stalled, cursor=cursor)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("inclusive", [True, False])
+@pytest.mark.parametrize("order", ["oldest_first", "newest_first"])
+@pytest.mark.parametrize("fraction", [0, 1])
+async def test_history_inclusive_second_survives_provider_offset_and_pagination(
+    inclusive, order, fraction,
+):
+    class DateSource(FakeTelegram):
+        async def __call__(self, request):
+            if inclusive and getattr(request, "offset_date", None):
+                request.offset_date += timedelta(microseconds=1)
+            return await super().__call__(request)
+
+    saved = types.PeerUser(OWNER)
+    source = DateSource(*(
+        message(i, saved, out=True, date=NOW + timedelta(seconds=second))
+        for i, second in enumerate([-1, 0, 0, 1, 61], start=1)
+    ))
+    start = NOW + timedelta(microseconds=fraction)
+    page = await read(
+        source, peer_ref=target(saved, "saved"), order=order, page_size=1,
+        **{"from": start}, until=NOW + timedelta(seconds=61),
+    )
+    seen = []
+    calls = 0
+    for _ in range(8):
+        seen.extend(item.message_id for item in page.items)
+        calls += page.history_rpc_count
+        if not page.next_cursor:
+            break
+        page = await read(source, cursor=page.next_cursor)
+    expected = [4] if fraction else [2, 3, 4]
+    assert seen == (expected if order == "oldest_first" else expected[::-1])
+    assert page.coverage == "complete" and not page.next_cursor
+    assert calls == len(source.calls)
+
+
+@pytest.mark.anyio
+async def test_history_unstable_date_anchor_never_claims_complete():
+    class IgnoredDate(FakeTelegram):
+        async def __call__(self, request):
+            if getattr(request, "offset_date", None):
+                request.offset_date = None
+            return await super().__call__(request)
+
+    saved = types.PeerUser(OWNER)
+    source = IgnoredDate(message(1, saved, out=True, date=NOW))
+    with pytest.raises(CommandRuntimeError, match="history_provider_order_invalid"):
+        await read(
+            source, peer_ref=target(saved, "saved"), order="oldest_first", **{"from": NOW},
+        )
+    assert len(source.calls) == 3
