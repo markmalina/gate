@@ -110,6 +110,8 @@ async def test_owner_gets_only_coarse_status(monkeypatch):
     supervisor = TrialSupervisor(None, cfg, None)
     status = AsyncMock(return_value="pending_here")
     monkeypatch.setattr(supervisor, "status", status)
+    diagnostics = AsyncMock(return_value="ru_by=settled")
+    monkeypatch.setattr(supervisor, "diagnostics", diagnostics)
     app = application(cfg, supervisor, None, None, "service")
     app.dependency_overrides[get_db_session] = lambda: object()
     actor = replace(OWNER, scopes=OWNER.scopes | {"gate:personal:owner", "gate:status:read"})
@@ -124,6 +126,9 @@ async def test_owner_gets_only_coarse_status(monkeypatch):
     assert result["structuredContent"] == {"ok": True}
     assert "owner_trial_review: v2 pending_here" in str(result["content"])
     status.assert_awaited_once()
+    diagnostics.assert_awaited_once()
+    assert "owner_trial_preflight: read_only ru_by=settled" in str(result["content"])
     auth.return_value = replace(actor, subject="other")
     assert "owner_trial_review" not in str(await call(app, "gate_get_status", {}))
     status.assert_awaited_once()
+    diagnostics.assert_awaited_once()

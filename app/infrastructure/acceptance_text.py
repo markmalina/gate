@@ -32,6 +32,7 @@ from app.application.telegram_ack import clean_success
 from app.application.telegram_formatting import FORMAT_KEY, FormattingError, stored_preview
 from app.core.mcp_security import AccessScope, Principal
 from app.infrastructure import acceptance_ledger as ledger
+from app.infrastructure.acceptance_queue import check_queue
 from app.infrastructure.dialog_snapshots import (
     dialog_event_revision,
     lock_dialog_ingress,
@@ -300,6 +301,8 @@ async def review_snapshots(
     """Bound a pending review by the earliest actual Business window."""
     pair = await _pair(session)
     snapshots = [await _read(session, draft, pair) for draft in drafts]
+    for account, peer in {(item.action.sender, item.action.recipient) for item in snapshots}:
+        await check_queue(session, account, peer, pair[account].label)
     now: datetime = (await session.execute(select(func.clock_timestamp()))).scalar_one()
     require(all(item.last_inbound <= now for item in snapshots), "business_window_closed")
     end = min(item.last_inbound for item in snapshots) + timedelta(hours=24)
@@ -386,11 +389,15 @@ def _receipt(response: object, step: TestAction, owner: _Owner, text: str) -> st
 async def _check_time(session: AsyncSession, snapshot: _Snapshot, expires: int) -> datetime:
     now: datetime = (await session.execute(select(func.clock_timestamp()))).scalar_one()
     require(now.timestamp() < expires, "expired")
+    check_window(snapshot, now)
+    return now
+
+
+def check_window(snapshot: _Snapshot, now: datetime) -> None:
     require(
         timedelta(0) <= now - snapshot.last_inbound < timedelta(hours=24),
         "business_window_closed",
     )
-    return now
 
 
 async def _guards(sender: SqlTelegramReplySender, snapshot: _Snapshot, owner: _Owner) -> None:
@@ -413,29 +420,7 @@ async def _guards(sender: SqlTelegramReplySender, snapshot: _Snapshot, owner: _O
         account_id=step.sender,
         target_chat_id=str(step.recipient),
     )
-    # Do not stop or interfere with an existing series, or cross an ambiguous
-    # Business attempt for the same peer under a previous conversation ID.
-    sequence = ReplyDraft.prompt_context["reply_sequence"]
-    busy = await session.scalar(
-        select(ReplyDraft.id)
-        .where(
-            ReplyDraft.account_id == step.sender,
-            sequence["state"].as_string() == "scheduled",
-            sequence["expected_recipient_chat_id"].as_string() == str(step.recipient),
-        )
-        .limit(1)
-    )
-    require(busy is None, "sequence_busy")
-    prior = await session.scalar(
-        select(SendAttempt.id)
-        .where(
-            SendAttempt.account_id == step.sender,
-            SendAttempt.target_chat_id == str(step.recipient),
-            SendAttempt.status.in_(("reserved", "sending", "unknown")),
-        )
-        .limit(1)
-    )
-    require(prior is None, "peer_busy")
+    await check_queue(session, step.sender, step.recipient, owner.label)
     await sender._require_no_pause(snapshot.bot)
 
 

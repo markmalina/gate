@@ -118,7 +118,9 @@ async def review_status(request: Request | None, principal: Principal) -> str | 
     if not isinstance(supervisor, TrialSupervisor):
         return None
     try:
-        return await supervisor.status()
+        status = await supervisor.status()
+        check = await supervisor.diagnostics()
+        return f"{status}\n- owner_trial_preflight: read_only {check}"
     except Exception:
         return "unknown"
 

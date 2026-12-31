@@ -6,11 +6,19 @@ from collections.abc import Awaitable, Callable
 from contextvars import Context
 from uuid import UUID
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.application.acceptance_plan import FOLLOWUP, MAX_SECONDS, REVIEW_SECONDS, TASK, require
+from app.application.acceptance_plan import (
+    FOLLOWUP,
+    MAX_SECONDS,
+    REVIEW_SECONDS,
+    TASK,
+    AdmissionDenied,
+    require,
+)
 from app.application.acceptance_trial import MAX_TEXTS, render_trial
+from app.application.reply_sends import ReplySendError
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.infrastructure import acceptance_ledger as ledger
@@ -19,12 +27,28 @@ from app.infrastructure.acceptance_dispatch import STOP_CODES, dispatch
 from app.infrastructure.acceptance_followup import unused
 from app.infrastructure.acceptance_identity import TrialLifetime
 from app.infrastructure.acceptance_owner import _reserve_seconds
-from app.models.domain import AuditLog, Conversation, ReplyDraft, ReplyTask, SendAttempt
+from app.infrastructure.acceptance_queue import check_queue
+from app.infrastructure.acceptance_text import _guards, _Owner, _pair, _read, check_window
+from app.infrastructure.reply_sends import SqlTelegramReplySender
+from app.models.domain import (
+    TELEGRAM_MARK_BY_ACCOUNT_ID,
+    TELEGRAM_MARK_RU_ACCOUNT_ID,
+    AuditLog,
+    Conversation,
+    ReplyDraft,
+    ReplyTask,
+    SendAttempt,
+)
 from app.services.telegram import TelegramClient
 
 _wait = asyncio.sleep
 
 Authenticate = Callable[[], Awaitable[Principal]]
+
+
+def _safe_reason(error: AdmissionDenied | ReplySendError) -> str:
+    code = error.code if isinstance(error, ReplySendError) else str(error)
+    return code if code in STOP_CODES else "unavailable"
 
 
 def _event(row: AuditLog | None, kind: str) -> bool:
@@ -187,6 +211,16 @@ class TrialSupervisor:
                 execution, preview = await run.prepare(
                     session, principal, drafts, review_expiry=lifetime.expires
                 )
+                # No live proposal survives a failed local check. The worker repeats
+                # all checks after owner ingress and under the final reservation lock.
+                pair = await _pair(session)
+                sender = SqlTelegramReplySender(
+                    session=session, telegram=self._telegram, settings=self._settings,
+                )
+                for action in execution.plan.actions:
+                    snapshot = await _read(session, action.draft, pair)
+                    require(snapshot.action == action, "step_mismatch")
+                    await _guards(sender, snapshot, pair[action.sender])
             # No request object, checked-out connection, token on disk or global retry.
             require(not self._closing, "closing")
             self._pending = execution
@@ -254,6 +288,60 @@ class TrialSupervisor:
         except Exception:
             # Lost telemetry cannot turn into a second dispatch.
             return
+
+    async def diagnostics(self) -> str:
+        """A current owner-only DB check, isolated from the historical outcome."""
+        try:
+            async with asyncio.timeout(4), self._factory.begin() as session:
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                )
+                pair = await _pair(session)
+                ru, by = TELEGRAM_MARK_RU_ACCOUNT_ID, TELEGRAM_MARK_BY_ACCOUNT_ID
+                queue = await check_queue(session, ru, pair[by].identity, pair[ru].label)
+                state = f"ru_by={queue}"
+                halt = await session.get(AuditLog, ledger._id("halt", FOLLOWUP))
+                if not halt or not _event(halt, "halt"):
+                    return state
+                try:
+                    result = await self._inspect_halted(session, halt, pair)
+                except (AdmissionDenied, ReplySendError) as error:
+                    result = _safe_reason(error)
+                return f"{state} drafts={result}"
+        except (AdmissionDenied, ReplySendError) as error:
+            return _safe_reason(error)
+        except Exception:
+            return "unknown"
+
+    async def _inspect_halted(
+        self, session: AsyncSession, halt: AuditLog, pair: dict[UUID, _Owner],
+    ) -> str:
+        """Current checks only. No proof, decision mutation, provider probe or retry."""
+        decision = await session.get(AuditLog, ledger._id("decision", FOLLOWUP))
+        binding = await session.get(AuditLog, ledger._id("binding", FOLLOWUP))
+        if (
+            not decision or not _event(decision, "approved")
+            or not binding or not _event(binding, "binding")
+            or halt.metadata_.get("plan") != decision.metadata_.get("plan")
+            or await session.get(AuditLog, ledger._id("revoke", FOLLOWUP)) is not None
+            or await _progress(session, decision, binding) != "approved_1_unreserved"
+        ):
+            return "unavailable"
+        proposal = await session.get(AuditLog, run._proposal_id(binding.metadata_["review"]))
+        if not proposal or proposal.metadata_.get("assignment") != str(FOLLOWUP):
+            return "unavailable"
+        drafts = proposal.metadata_["drafts"].split(",")
+        require(len(drafts) == 2)
+        sender = SqlTelegramReplySender(
+            session=session, telegram=self._telegram, settings=self._settings,
+        )
+        now = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+        for key in drafts:
+            snapshot = await _read(session, UUID(key), pair)
+            require(snapshot.action.sender == TELEGRAM_MARK_RU_ACCOUNT_ID)
+            await _guards(sender, snapshot, pair[snapshot.action.sender])
+            check_window(snapshot, now)
+        return "checked_2"
 
     async def status(self) -> str:
         """Bounded indexed reads, no locks, proposal scan, content or recovery of proof."""

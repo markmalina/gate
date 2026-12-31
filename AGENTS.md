@@ -208,6 +208,21 @@ legal actions; content publication; destructive history/data operations; new
 external-user processing; and provider/message effects outside exact owner-only
 caps in the current Work.
 
+### Owner pair checks from Work
+
+For routine owner-pair regression, run the disposable PostgreSQL tests and read
+the owner-only preflight in gate_get_status. Do not start a Telegram approval,
+ask for a device, or wait for a human acknowledgement to check a result.
+Use the journal and both histories to verify a live outcome. Treat a simulation,
+a current preflight and a verified delivery as three separate results.
+
+For a new ordinary live series use the standard scheduled Business queue with
+one explicit Work approval of the entire exact preview. No bot command is
+needed for that route. Never transfer an earlier trial decision to this queue,
+replay a stopped trial or change routes to evade a required tool confirmation.
+Reserve gate_prepare_owner_trial for testing the private Telegram consent
+mechanism itself. [Procedure](docs/operations/ACCEPTANCE-TRIAL.md#work).
+
 ### One owner authorization for a bounded Telegram test
 
 When Mark directly authorizes all control messages for a named test between
