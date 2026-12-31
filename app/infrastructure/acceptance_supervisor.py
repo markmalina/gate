@@ -9,13 +9,14 @@ from uuid import UUID
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.application.acceptance_plan import MAX_SECONDS, REVIEW_SECONDS, TASK, require
+from app.application.acceptance_plan import FOLLOWUP, MAX_SECONDS, REVIEW_SECONDS, TASK, require
 from app.application.acceptance_trial import MAX_TEXTS, render_trial
 from app.core.config import Settings
 from app.core.mcp_security import Principal
 from app.infrastructure import acceptance_ledger as ledger
 from app.infrastructure import acceptance_run as run
-from app.infrastructure.acceptance_dispatch import dispatch
+from app.infrastructure.acceptance_dispatch import STOP_CODES, dispatch
+from app.infrastructure.acceptance_followup import unused
 from app.infrastructure.acceptance_identity import TrialLifetime
 from app.infrastructure.acceptance_owner import _reserve_seconds
 from app.models.domain import AuditLog, Conversation, ReplyDraft, ReplyTask, SendAttempt
@@ -155,8 +156,8 @@ class TrialSupervisor:
             require(not self._closing, "closing")
             async with self._factory.begin() as session:
                 # The same advisory lock orders all replicas, activation and revocation.
-                await run._unused(session)
                 now = await run._now(session)
+                _, previous = await unused(session, drafts, now)
                 require(lifetime.expires > now, "expired")
                 if self._task is not None and not self._task.done():
                     pending = self._pending
@@ -176,7 +177,7 @@ class TrialSupervisor:
                 )
                 for proposal in proposals:
                     end = int(proposal.get("review_until", "0")) or int(proposal["expires"])
-                    if end > now:
+                    if end > now and proposal.get("plan") != previous:
                         retired = await session.get(AuditLog, run.retirement_id(proposal["plan"]))
                         require(
                             retired is not None and retired.actor == ledger._ACTOR
@@ -195,18 +196,23 @@ class TrialSupervisor:
             return preview
 
     async def _watch(self, execution: run.Execution, authenticate: Authenticate) -> str:
+        task = execution.plan.task
+        approved = False
+        reasons: list[str] = []
         try:
             async with asyncio.timeout(REVIEW_SECONDS + MAX_SECONDS):
                 while True:
                     async with self._factory.begin() as session:
-                        decision = await ledger._locked(session, TASK)
-                        if await session.get(AuditLog, ledger._id("revoke", TASK)) is not None:
+                        decision = await ledger._locked(session, task)
+                        if await session.get(AuditLog, ledger._id("revoke", task)) is not None:
                             return "revoked"
                         now = await run._now(session)
                         if decision is not None:
+                            approved = True
                             active = await run.approved_execution(session, execution, decision)
                             remaining = active.plan.expires - now
                             if remaining <= 0:
+                                reasons.append("expired")
                                 return "expired"
                             break
                         remaining = execution.plan.review_until - now
@@ -216,32 +222,71 @@ class TrialSupervisor:
                 async with asyncio.timeout(min(remaining, MAX_SECONDS)):
                     return await dispatch(
                         self._factory, active, self._settings, self._telegram,
-                        authenticate=authenticate,
+                        authenticate=authenticate, on_stop=reasons.append,
                     )
+        except TimeoutError:
+            reasons.append("worker_timeout")
+            return "unknown"
         except Exception:
+            reasons.append("approval_error" if approved else "worker_error")
             # Lost acknowledgement or a failed check never schedules a second attempt.
             return "unknown"
         finally:
             self._pending = None
+            if approved and reasons:
+                await self._record_stop(execution, reasons[0])
+
+    async def _record_stop(self, execution: run.Execution, code: str) -> None:
+        """A separate bounded transaction. Never store payloads or exception strings."""
+        if code not in STOP_CODES:
+            return
+        task = execution.plan.task
+        try:
+            async with asyncio.timeout(5), self._factory.begin() as session:
+                decision = await ledger._locked(session, task)
+                key = ledger._id("halt", task)
+                if decision is None or await session.get(AuditLog, key) is not None:
+                    return
+                binding = await session.get(AuditLog, ledger._id("binding", task))
+                if not binding or binding.metadata_.get("review") != execution.plan.fingerprint():
+                    return
+                session.add(ledger._event(key, "halt", code=code, plan=decision.metadata_["plan"]))
+        except Exception:
+            # Lost telemetry cannot turn into a second dispatch.
+            return
 
     async def status(self) -> str:
         """Bounded indexed reads, no locks, proposal scan, content or recovery of proof."""
-        keys = ("revoke", "decision", "notice", "notice_result", "binding")
+        keys = ("revoke", "decision", "notice", "notice_result", "binding", "halt")
         async with self._factory() as session:
+            task = TASK
+            if (self._pending is not None and self._pending.plan.task == FOLLOWUP) or (
+                await session.scalar(select(AuditLog.id).where(AuditLog.id.in_(
+                    [ledger._id(k, FOLLOWUP) for k in keys]
+                ))) is not None
+            ):
+                task = FOLLOWUP
             events = {row.id: row for row in await session.scalars(
-                select(AuditLog).where(AuditLog.id.in_([ledger._id(key, TASK) for key in keys]))
+                select(AuditLog).where(AuditLog.id.in_([ledger._id(key, task) for key in keys]))
             )}
-            if _event(events.get(ledger._id("revoke", TASK)), "revoked"):
+            if _event(events.get(ledger._id("revoke", task)), "revoked"):
                 return "revoked"
-            if _event(events.get(ledger._id("notice_result", TASK)), "notice_sent"):
+            if _event(events.get(ledger._id("notice_result", task)), "notice_sent"):
                 return "notice_confirmed"
-            if _event(events.get(ledger._id("notice", TASK)), "notice"):
+            if _event(events.get(ledger._id("notice", task)), "notice"):
                 return "notice_unconfirmed"
-            decision = events.get(ledger._id("decision", TASK))
+            decision = events.get(ledger._id("decision", task))
             if decision is not None and _event(decision, "approved"):
-                binding = events.get(ledger._id("binding", TASK))
+                binding = events.get(ledger._id("binding", task))
                 if binding is not None and _event(binding, "binding"):
-                    return await _progress(session, decision, binding)
+                    state = await _progress(session, decision, binding)
+                    halt = events.get(ledger._id("halt", task))
+                    if halt and _event(halt, "halt") and state.endswith("_unreserved"):
+                        code = halt.metadata_.get("code")
+                        if (isinstance(code, str) and code in STOP_CODES
+                                and halt.metadata_.get("plan") == decision.metadata_.get("plan")):
+                            return f"{state}_{code}"
+                    return state
                 return "approved_check_receipts"
             if events:
                 return "unknown"
