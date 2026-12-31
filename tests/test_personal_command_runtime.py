@@ -1212,3 +1212,94 @@ async def test_elapsed_wait_honors_permit_and_readback_deadlines(runtime, monkey
     else:
         with pytest.raises(CommandRuntimeError, match="command_permit_inactive"):
             await store.require_dispatch(command, token, now=NOW)
+
+
+def test_interactive_ru_deadlines_exclude_mutations_and_short_bridges():
+    from app.personal_telegram import mtproto_contract as mt
+    from app.personal_telegram import product_bridge as bridge
+
+    for name in mt.READS:
+        assert bridge._interactive_read(mt.PATH, name)
+    for name in mt.WRITES:
+        assert not bridge._interactive_read(mt.PATH, name)
+    for path in (bridge.DIALOGS_PATH, bridge.GROUP_DIRECTORY_PATH, bridge.HISTORY_PATH):
+        assert bridge._interactive_read(path, "messages")
+    for path in (bridge.TEXT_PATH, bridge.OWNER_MEDIA_PATH, bridge.GROUP_BRIDGE_PATH, "/"):
+        assert not bridge._interactive_read(path, "messages")
+
+
+def production_reader(runtime, client):
+    raw = worker(runtime, client)
+    assert raw.interactive_reader() is raw
+    raw.startup_timeout = 7
+    raw.disconnect_timeout = 3
+    return raw
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("limit", "expected"), [(None, 7), (24, 24), (90, 27)])
+async def test_ru_interactive_read_has_fresh_bounded_budget(runtime, monkeypatch, limit, expected):
+    client = FakeClient(asyncio.Event())
+    raw = production_reader(runtime, client)
+    reader = raw.interactive_reader()
+    assert reader._on_demand_lock is raw._on_demand_lock
+    assert raw._read_connect_timeout is None and raw.startup_timeout == 7
+    assert reader.ttl == raw.ttl and reader._read_connect_timeout == 12
+    deadlines = []
+    timeout = asyncio.timeout
+
+    def trace(seconds):
+        timer = timeout(seconds)
+        if seconds == 12:
+            deadlines.append(timer)
+        return timer
+
+    async def read(current):
+        assert current is client and current.is_connected()
+        assert len(deadlines) == 1
+        left = deadlines[0].when() - asyncio.get_running_loop().time()
+        assert expected - 1 < left <= expected
+        return "ok"
+
+    monkeypatch.setattr(asyncio, "timeout", trace)
+    assert await reader._run_read(read, operation_timeout=limit) == "ok"
+    assert client.connect_count == 1 and not client.is_connected()
+    raw.shared_mode = True
+    assert raw.interactive_reader() is raw
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("phase", ["connect_verified", "operation"])
+async def test_ru_interactive_timeout_is_private_and_never_replayed(runtime, caplog, phase):
+    client = FakeClient(asyncio.Event())
+    reader = production_reader(runtime, client).interactive_reader()
+    calls = []
+
+    async def fail(*args):
+        calls.append(phase)
+        raise TimeoutError("synthetic-private-input")
+
+    if phase == "connect_verified":
+        client.is_user_authorized = fail
+    with pytest.raises(CommandRuntimeError, match="saved_messages_read_unavailable"):
+        await reader._run_read(fail)
+    assert calls == [phase] and client.connect_count == 1
+    assert not client.is_connected() and not reader._on_demand_lock.locked()
+    assert f"ru_read_phase={phase} reason=timeout" in caplog.text
+    assert "synthetic-private-input" not in caplog.text
+    token = await runtime.store.acquire_owner(now=NOW, ttl=TTL)
+    await runtime.store.release_disconnected_owner(token)
+
+
+@pytest.mark.anyio
+async def test_ru_interactive_read_still_refuses_wrong_owner(runtime, caplog):
+    client = FakeClient(asyncio.Event(), owner=43)
+    reader = production_reader(runtime, client).interactive_reader()
+
+    async def forbidden(current):
+        pytest.fail("operation before identity check")
+
+    with pytest.raises(CommandRuntimeError, match="ru_session_owner_mismatch"):
+        await reader._run_read(forbidden)
+    assert not client.is_connected()
+    assert "ru_read_phase" not in caplog.text

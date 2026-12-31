@@ -66,6 +66,7 @@ from app.personal_telegram.group_directory import (
 from app.personal_telegram.mtproto import Session as MtSession
 from app.personal_telegram.mtproto_contract import INPUTS as MT_INPUTS
 from app.personal_telegram.mtproto_contract import PATH as MT_PATH
+from app.personal_telegram.mtproto_contract import READS as MT_READS
 from app.personal_telegram.mtproto_contract import search_arguments
 from app.personal_telegram.owner_media_bridge import OwnerMediaBridge
 from app.personal_telegram.owner_media_contract import (
@@ -802,6 +803,13 @@ async def bridge(request: Request) -> dict[str, Any]:
         return {"error": "personal_worker_unavailable"}
 
 
+def _interactive_read(path: str, name: str) -> bool:
+    # Called after validation against the exact route's model allowlist.
+    if path == MT_PATH:
+        return name in MT_READS
+    return path in {DIALOGS_PATH, GROUP_DIRECTORY_PATH, HISTORY_PATH}
+
+
 @router.post(MT_PATH, include_in_schema=False)
 @router.post(TEXT_PATH, include_in_schema=False)
 @router.post(HISTORY_PATH, include_in_schema=False)
@@ -884,6 +892,8 @@ async def dialog_bridge(request: Request, response: Response) -> dict[str, Any]:
                 # worker. No BY URL, peer, filename or attachment reaches RU.
                 return {"hosts": list(config.rx_file_hosts or ("files.oaiusercontent.com",))}
             worker = journal._read_worker(config, state.environment)
+            if type(worker) is RuCloudWorker and _interactive_read(request.url.path, name):
+                worker = worker.interactive_reader()
             if shared:
                 async def use_ru[T](action: Callable[[TelegramRuText], Awaitable[T]]) -> T:
                     seconds = VIDEO_SESSION_TIMEOUT
