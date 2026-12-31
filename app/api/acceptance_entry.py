@@ -3,6 +3,9 @@
 from typing import Protocol
 from uuid import UUID
 
+from fastapi import Request
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.api.mcp_results import JsonObject, tool_error_result, tool_result
 from app.application.acceptance_plan import exact_trial_scope, require
 from app.application.acceptance_trial import MAX_TEXTS
@@ -11,8 +14,6 @@ from app.core.config_profiles import BusinessSwitches, TelegramWorkers
 from app.core.mcp_security import Principal
 from app.infrastructure.acceptance_identity import TrialLifetime, authenticate_trial
 from app.infrastructure.acceptance_supervisor import TrialSupervisor
-from fastapi import Request
-from sqlalchemy.ext.asyncio import AsyncSession
 
 NAME = "gate_prepare_owner_trial"
 

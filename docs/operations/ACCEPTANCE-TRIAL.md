@@ -13,7 +13,7 @@
 «готово», разрешение на рассылку или доступ к чужим диалогам.
 
 ```bash
-python -m pytest tests/test_acceptance_followup.py tests/test_acceptance_review.py
+python -m pytest tests/test_acceptance_{followup,review,work}.py
 ```
 
 В строке owner_trial_review остаётся исторический исход. Отдельная строка
