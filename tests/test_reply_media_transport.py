@@ -437,6 +437,10 @@ class MediaTelegram:
             messages[0]["chat"]["id"] += 1
         elif self.outcome == "wrong_connection":
             messages[0]["business_connection_id"] = "wrong"
+        elif self.outcome == "contradiction":
+            return {"ok": False, "result": messages, "error_code": 400}
+        elif self.outcome == "mixed_content":
+            messages[0]["document"] = {"file_id": "unexpected"}
         elif self.outcome == "wrong_group":
             messages[1]["media_group_id"] = "another-group"
         return {"ok": True, "result": messages if mode == "album" else messages[0]}
@@ -562,6 +566,8 @@ async def test_durable_media_modes_restarted_replay_exact_n_outward_no_tasks(mod
         "wrong_chat",
         "wrong_connection",
         "wrong_group",
+        "contradiction",
+        "mixed_content",
         "timeout",
         "400",
     ],
@@ -577,6 +583,13 @@ async def test_album_inconsistent_or_ambiguous_receipt_never_resends(outcome: st
         assert first.status == ("failed" if outcome == "400" else "unknown")
         assert second.status == first.status and len(telegram.calls) == 1
         assert first.media == second.media
+        if outcome == "contradiction":
+            assert first.media["confirmed_message_count"] == 0
+            assert first.media["confirmed_item_count"] == 0
+            assert first.media["unknown_item_count"] == 3
+        if outcome == "mixed_content":
+            assert first.media["confirmed_item_count"] == 2
+            assert first.media["unknown_item_count"] == 1
         if outcome == "short":
             assert first.media["provider_message_ids"] == ["742", "744"]
             assert first.media["confirmed_message_count"] == 2

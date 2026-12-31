@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from app.personal_telegram.command_scope import CommandRuntimeError
@@ -228,6 +228,11 @@ async def _stream(
     return HistoryStream(dialog, position, bounded, ends)
 
 
+def _strictly_before(row: Any, cutoff: datetime) -> bool:
+    date = getattr(row, "date", None)
+    return isinstance(date, datetime) and date.utcoffset() is not None and date < cutoff
+
+
 async def _read_history(
     client: Any, requested: HistoryQuery, tokens: RxTokens, *,
     owner_id: int, by_id: int | None, bot_id: int | None, group_peer_id: int | None,
@@ -390,6 +395,19 @@ async def _read_history(
                     prior, _ = await _history_rows(
                         client, dialog.peer, offset=0, limit=1, date=lower_date,
                     )
+                    # Some providers return a row ON the requested second.
+                    # Its ID is not a safe exclusive anchor: other messages can
+                    # share that second. Seek one second earlier in that case.
+                    if prior and not _strictly_before(prior[0], lower_date):
+                        earlier = _telegram_date(lower_date - timedelta(seconds=1))
+                        prior = []
+                        if earlier is not None:
+                            calls += 1
+                            prior, _ = await _history_rows(
+                                client, dialog.peer, offset=0, limit=1, date=earlier,
+                            )
+                            if prior and not _strictly_before(prior[0], lower_date):
+                                raise CommandRuntimeError("history_provider_order_invalid")
                     boundary = prior[0].id if prior else 0
                 exhausted = not snapshot or (reverse and boundary >= snapshot)
                 positions.append(HistoryPosition(snapshot, boundary, exhausted))
