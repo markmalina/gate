@@ -112,7 +112,10 @@ async def test_by_qr_attempt_limit_recovers_in_same_process(
 async def test_by_qr_is_private_and_saves_verified_owner_after_2fa(
     environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pytest.importorskip("qrcode")
+    # Exercise the actual PNG encoder from the BY image in the dev/CI suite.
+    import qrcode
+
+    assert callable(qrcode.make)
     environment["GATE_BY_OWNER_PHONE"] = ""
     config = by_web.read_config(environment)
     assert config is not None
@@ -170,6 +173,7 @@ async def test_by_qr_is_private_and_saves_verified_owner_after_2fa(
         assert (await guest.get("/qr")).status_code == 404
         qr = await owner.get("/qr")
         assert qr.status_code == 200 and qr.content.startswith(b"\x89PNG")
+        assert qr.headers["content-type"] == "image/png"
         assert qr.headers["cache-control"] == "no-store, private"
         scanned.set()
         async with asyncio.timeout(2):
@@ -181,6 +185,11 @@ async def test_by_qr_is_private_and_saves_verified_owner_after_2fa(
         )).status_code == 303
         await asyncio.wait_for(app.state.enrollment.task, 2)
         assert "Белорусский аккаунт подтверждён" in (await owner.get("/")).text
+        assert app.state.enrollment.image is None
+        for viewer in (owner, guest):
+            closed = await viewer.get("/qr")
+            assert closed.status_code == 404 and not closed.content
+            assert closed.headers["cache-control"] == "no-store, private"
     result = open_cloud_session(config.cipher, config.envelope_path.read_bytes())
     assert result.owner_user_id == 123 and result.session_ref == "session_gate_by"
 
