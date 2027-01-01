@@ -388,11 +388,36 @@ def _mark_changed(
         "folder_conflict", "archive_overlap", "duplicate_peer", "missing_entity",
         "legacy_count", "pin_overflow", "folder_shrank", "invalid_offset",
     ],
+    *,
+    summary: str = "",
 ) -> None:
     # Log only the first transition. Never include a peer, query, offset or cursor.
     if state["coverage"] != "telegram_changed":
-        logging.getLogger(__name__).warning("dialog_catalog_partial %s", reason)
+        logging.getLogger(__name__).warning("dialog_catalog_partial %s%s", reason, summary)
         state["coverage"] = "telegram_changed"
+
+
+def _archive_summary(
+    flags: list[tuple[bool, bool]], peer_ids: list[int], main: list[int], *,
+    sliced: bool, overflow: bool,
+) -> str:
+    # First consumed archive prefix only. Count each shared peer once, even
+    # if the same row appears twice. Never include identifiers in diagnostics.
+    archive = set(peer_ids)
+    shared = archive.intersection(main)
+    explicit: set[int] = set()
+    pinned: set[int] = set()
+    for (in_archive, is_pinned), peer in zip(flags, peer_ids, strict=True):
+        if peer in shared:
+            if in_archive:
+                explicit.add(peer)
+            if is_pinned:
+                pinned.add(peer)
+    return (
+        f" unique={len(archive)} shared={len(shared)} new={len(archive - shared)}"
+        f" repeats={len(peer_ids) - len(archive)} explicit={len(explicit)} pinned={len(pinned)}"
+        f" slice={int(sliced)} overflow={int(overflow)}"
+    )
 
 
 def _unmatched_peers(state: dict[str, Any]) -> set[int]:
@@ -464,11 +489,19 @@ async def _scan(
     } if filters.get("owner_view") else {}
     seen = set(state["seen"])
     unmatched = _unmatched_peers(state)
-    for row in rows:
-        peer_id = utils.get_peer_id(row.peer)
+    peer_ids: list[int] = [utils.get_peer_id(row.peer) for row in rows]
+    for row, peer_id in zip(rows, peer_ids, strict=True):
         if peer_id in seen:
             overlap = folder_id == 1 and offset is None and peer_id in state["seen"]
-            _mark_changed(state, "archive_overlap" if overlap else "duplicate_peer")
+            if overlap and state["coverage"] != "telegram_changed":
+                summary = _archive_summary(
+                    [(r.folder_id == 1, bool(r.pinned)) for r in rows], peer_ids, state["seen"],
+                    sliced=isinstance(response, types.messages.DialogsSlice),
+                    overflow=len(response.dialogs) > limit,
+                )
+                _mark_changed(state, "archive_overlap", summary=summary)
+            elif not overlap:
+                _mark_changed(state, "duplicate_peer")
             if peer_id not in unmatched:
                 continue
         entity = entities.get(peer_id)
@@ -526,10 +559,13 @@ async def _scan(
     if isinstance(response, types.messages.DialogsSlice):
         expected = max(expected, response.count)
     state["folder_count"] += min(len(response.dialogs), limit)
-    more = bool(overflow) or (
-        isinstance(response, types.messages.DialogsSlice)
-        and (len(response.dialogs) >= limit or response.count > state["folder_count"])
-    )
+    more = bool(overflow)
+    if isinstance(response, types.messages.DialogsSlice):
+        # A local duplicate can fill the reported count on a short page.
+        # A peer shared with main still counts once towards the archive.
+        # Keep raw scan budgets and the existing offset/cycle guards.
+        repeats = len(peer_ids) - len(set(peer_ids))
+        more = len(response.dialogs) >= limit or response.count > state["folder_count"] - repeats
     # A satisfied bound need not travel with every pending card or the next folder.
     if state["folder_count"] < expected:
         if more:

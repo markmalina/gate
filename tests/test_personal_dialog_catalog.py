@@ -606,12 +606,13 @@ async def test_legacy_window_preserves_anomaly_before_or_at_limit(changed_at, fo
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("cause", [None, "archive_overlap", "missing_entity", "folder_conflict"])
-async def test_combined_catalog_reports_only_first_anomaly_code(caplog, cause):
+@pytest.mark.parametrize("sliced", [False, True])
+async def test_combined_catalog_reports_only_first_anomaly_code(caplog, cause, sliced):
     main = [
         catalog_segment(i, min(50 if i < 400 else 20, 529 - i), 529, 0, final=i == 520)
         for i in [*range(0, 400, 50), *range(400, 529, 20)]
     ]
-    archive = catalog_segment(529, 2, 2, 530, final=True)
+    archive = catalog_segment(529, 2, 2, 530, final=not sliced)
     if cause == "archive_overlap":
         archive.dialogs[0] = main[0].dialogs[0]
         archive.messages[0] = main[0].messages[0]
@@ -637,7 +638,64 @@ async def test_combined_catalog_reports_only_first_anomaly_code(caplog, cause):
     assert page.coverage == ("telegram_changed" if cause else "complete")
     records = [r for r in caplog.records if r.name == "app.personal_telegram.dialog_catalog"]
     expected = [f"dialog_catalog_partial {cause}"] if cause else []
+    if cause == "archive_overlap":
+        expected[0] += (
+            f" unique=2 shared=1 new=1 repeats=0 explicit=0 pinned=0 slice={int(sliced)} overflow=0"
+        )
     assert [r.getMessage() for r in records] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("local_repeat", [False, True])
+async def test_archive_overlap_only_counts_distinct_peers(caplog, extended, local_repeat):
+    main = catalog_segment(0, 2, 2, -1, final=True)
+    archive = catalog_segment(0, 2, 2, -1, final=True)
+    archive.dialogs[0].folder_id = 1
+    archive.dialogs[0].pinned = True
+    if local_repeat:
+        archive.dialogs[1] = archive.dialogs[0]
+    telegram = Telegram(main, archive)
+    start = await read(telegram, query="needle", continue_scan=extended)
+    last = await read(telegram, cursor=start.next_cursor)
+    assert last.coverage == "telegram_changed" and not last.items
+    assert not last.next_cursor and not last.resume_cursor
+    assert [r.folder_id for r in telegram.requests] == [0, 1]
+    counts = (
+        "unique=1 shared=1 new=0 repeats=1" if local_repeat
+        else "unique=2 shared=2 new=0 repeats=0"
+    )
+    assert [r.getMessage() for r in caplog.records if r.name.endswith(".dialog_catalog")] == [
+        f"dialog_catalog_partial archive_overlap {counts} explicit=1 pinned=1 slice=0 overflow=0"
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("anchor", [True, False])
+async def test_short_archive_slice_local_duplicate_cannot_hide_tail(caplog, extended, anchor):
+    main = catalog_segment(0, 1, 1, -1, final=True)
+    archive = catalog_segment(0, 1, 2, -1)
+    archive.dialogs[0].folder_id = 1
+    archive.dialogs.append(archive.dialogs[0])
+    if not anchor:
+        archive.messages.clear()
+    telegram = Telegram(main, archive, catalog_segment(1, 1, 2, 1, final=True))
+    start = await read(telegram, query="needle", continue_scan=extended)
+    page = await read(telegram, cursor=start.next_cursor)
+    assert page.coverage == "telegram_changed" and page.scanned == 3 and not page.items
+    assert bool(page.next_cursor) is anchor
+    if anchor:
+        page = await read(telegram, cursor=page.next_cursor)
+        assert page.coverage == "telegram_changed" and page.scanned == 4
+        assert [tokens().decode(card.peer_ref)["peer"] for card in page.items] == [20001]
+        assert telegram.requests[-1].offset_id == archive.dialogs[0].top_message
+    assert not page.next_cursor and not page.resume_cursor
+    assert [r.folder_id for r in telegram.requests] == ([0, 1, 1] if anchor else [0, 1])
+    assert [r.getMessage() for r in caplog.records if r.name.endswith(".dialog_catalog")] == [
+        "dialog_catalog_partial archive_overlap unique=1 shared=1 new=0 repeats=1 "
+        "explicit=1 pinned=0 slice=1 overflow=0"
+    ]
 
 
 @pytest.mark.anyio
