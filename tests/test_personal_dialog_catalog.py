@@ -700,6 +700,76 @@ async def test_short_archive_slice_local_duplicate_cannot_hide_tail(caplog, exte
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("folder", ["archive", "main", "all"])
+async def test_local_repeats_survive_short_slices_and_reset_per_folder(extended, folder):
+    first = catalog_segment(0, 1, 3, -1)
+    first.dialogs.append(first.dialogs[0])
+    # Main and archive may share A. Count it once in each folder, including
+    # when the archive itself starts with a local duplicate.
+    prefix = [first, catalog_segment(1, 2, 3, -1)] if folder == "all" else []
+    telegram = Telegram(
+        *prefix, first, catalog_segment(1, 1, 3, -1), catalog_segment(2, 1, 3, 2),
+    )
+    page = await read(telegram, query="needle", folder=folder, continue_scan=extended)
+    if prefix:
+        page = await read(telegram, cursor=page.next_cursor)
+        checkpoint = tokens().decode(page.next_cursor)
+        assert checkpoint["folder"] == "archive" and checkpoint["folder_count"] == 0
+        assert "folder_expected" not in checkpoint
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.coverage == "telegram_changed" and not page.items
+    page = await read(telegram, cursor=page.next_cursor)
+    assert page.next_cursor and not page.items
+    assert tokens().decode(page.next_cursor)["folder_count"] == 2
+    page = await read(telegram, cursor=page.next_cursor)
+    assert [tokens().decode(card.peer_ref)["peer"] for card in page.items] == [20002]
+    assert page.coverage == "telegram_changed" and page.scanned == (8 if prefix else 4)
+    assert not page.next_cursor and not page.resume_cursor
+    expected = [0] * len(prefix) + [int(folder != "main")] * 3
+    assert [r.folder_id for r in telegram.requests] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("folder", ["main", "archive"])
+async def test_same_folder_repeat_across_slices_does_not_consume_tail(extended, folder):
+    telegram = Telegram(
+        catalog_segment(0, 1, 3, -1), catalog_segment(0, 2, 3, -1), catalog_segment(2, 1, 3, 2),
+    )
+    page = await read(telegram, query="needle", folder=folder, continue_scan=extended)
+    page = await read(telegram, cursor=page.next_cursor)
+    assert page.next_cursor and page.scanned == 3 and not page.items
+    last = await read(telegram, cursor=page.next_cursor)
+    assert [tokens().decode(card.peer_ref)["peer"] for card in last.items] == [20002]
+    assert last.coverage == "telegram_changed" and not last.next_cursor and not last.resume_cursor
+    assert last.scanned == 4 and len(telegram.requests) == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+async def test_duplicate_count_survives_resume_without_extending_window(extended):
+    pages = [catalog_segment(i, 50, 401, -1) for i in range(0, 400, 50)]
+    pages[0].dialogs[1] = pages[0].dialogs[0]
+    telegram = Telegram(*pages, catalog_segment(400, 1, 401, -1), catalog_segment(401, 1, 401, 401))
+    page = await read(telegram, query="needle", folder="archive", continue_scan=extended)
+    for _ in range(7):
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.scanned == 400 and page.coverage == "telegram_changed" and not page.next_cursor
+    assert len(telegram.requests) == 8
+    if not extended:
+        assert not page.resume_cursor
+        return
+    assert tokens().decode(page.resume_cursor)["folder_count"] == 399
+    page = await read(telegram, cursor=page.resume_cursor)
+    assert page.next_cursor and page.scanned_total == 401 and not page.items
+    page = await read(telegram, cursor=page.next_cursor)
+    assert [tokens().decode(card.peer_ref)["peer"] for card in page.items] == [20401]
+    assert page.scanned_total == 402 and page.scanned == 2 and len(telegram.requests) == 10
+    assert page.coverage == "telegram_changed" and not page.next_cursor and not page.resume_cursor
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
 async def test_offset_never_uses_another_dialog_with_the_same_message_id(extended):
     segment = catalog_segment(0, 1, 2, 0)
     segment.messages[0].peer_id = types.PeerUser(20001)

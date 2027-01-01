@@ -490,6 +490,12 @@ async def _scan(
     seen = set(state["seen"])
     unmatched = _unmatched_peers(state)
     peer_ids: list[int] = [utils.get_peer_id(row.peer) for row in rows]
+    distinct = set(peer_ids)
+    # In a combined archive scan the saved IDs also include main. Only
+    # subtract repeats we can prove belong to the current folder.
+    if folder_id == 0 or filters["folder"] == "archive":
+        distinct.difference_update(seen)
+    repeats = len(peer_ids) - len(distinct)
     for row, peer_id in zip(rows, peer_ids, strict=True):
         if peer_id in seen:
             overlap = folder_id == 1 and offset is None and peer_id in state["seen"]
@@ -542,7 +548,8 @@ async def _scan(
         if offset and state["folder"] == "archive" and filters["folder"] == "all":
             _mark_changed(state, "legacy_count")
         state["folder_count"] = state["scanned"] if offset else 0
-    state["scanned"] += min(len(response.dialogs), limit)
+    consumed = min(len(response.dialogs), limit)
+    state["scanned"] += consumed
     # Telegram may prepend pins outside the requested limit. Advance only
     # through the consumed prefix so unprocessed ordinary rows return again.
     # An unseen pin cannot be recovered with exclude_pinned on the next RPC.
@@ -558,14 +565,12 @@ async def _scan(
         expected = max(expected, state["folder_count"] + len(response.dialogs))
     if isinstance(response, types.messages.DialogsSlice):
         expected = max(expected, response.count)
-    state["folder_count"] += min(len(response.dialogs), limit)
+    # Persist the correction across short slices and resume windows. Raw
+    # scan limits still charge every row, including duplicates.
+    state["folder_count"] += consumed - repeats
     more = bool(overflow)
     if isinstance(response, types.messages.DialogsSlice):
-        # A local duplicate can fill the reported count on a short page.
-        # A peer shared with main still counts once towards the archive.
-        # Keep raw scan budgets and the existing offset/cycle guards.
-        repeats = len(peer_ids) - len(set(peer_ids))
-        more = len(response.dialogs) >= limit or response.count > state["folder_count"] - repeats
+        more = len(response.dialogs) >= limit or response.count > state["folder_count"]
     # A satisfied bound need not travel with every pending card or the next folder.
     if state["folder_count"] < expected:
         if more:
