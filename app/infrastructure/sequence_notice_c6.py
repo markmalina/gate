@@ -113,9 +113,13 @@ async def enroll(
         raise denied from exc
 
     approved = datetime.now(UTC)
-    until = int((approved + WINDOW).timestamp())
-    if approved >= min(d.created_at for d in drafts) + REVIEW:
+    # Waiting for the pair and queues can expire START before either preview.
+    if (
+        approved >= trigger.received_at + REVIEW
+        or approved >= min(d.created_at for d in drafts) + REVIEW
+    ):
         raise denied
+    until = int((approved + WINDOW).timestamp())
     # Fixed PK, same transaction as the queue. Never release or recycle on expiry.
     session.add(AuditLog(
         id=SLOT, action=notices.C6, actor="gate", account_id=dialog.account_id,

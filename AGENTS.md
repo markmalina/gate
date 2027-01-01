@@ -210,6 +210,11 @@ caps in the current Work.
 
 ### Owner pair checks from Work
 
+[The isolated D2 trial is complete](https://github.com/markmalina/gate/issues/1012#issuecomment-8291176256).
+Use the owner-only d2_pair receipt and journal. Never regenerate that offer,
+ask for another Telegram click, or send an approval on the owner's behalf.
+A missing or inconsistent receipt calls for read-only reconciliation.
+
 For routine owner-pair regression, run the disposable PostgreSQL tests and read
 the owner-only preflight in gate_get_status. Do not start a Telegram approval,
 ask for a device, or wait for a human acknowledgement to check a result.

@@ -31,6 +31,7 @@ from app.infrastructure.acceptance_owner import _reserve_seconds
 from app.infrastructure.acceptance_queue import check_queue
 from app.infrastructure.acceptance_text import _guards, _Owner, _pair, _read, check_window
 from app.infrastructure.reply_sends import SqlTelegramReplySender
+from app.infrastructure.sequence_notice import C6_SLOT
 from app.models.domain import (
     TELEGRAM_MARK_BY_ACCOUNT_ID,
     TELEGRAM_MARK_RU_ACCOUNT_ID,
@@ -153,6 +154,48 @@ async def _progress(session: AsyncSession, decision: AuditLog, binding: AuditLog
         elif not _event(projected, "projected") or projected.metadata_ != marker:
             return fallback
     return incomplete or "approved_texts_confirmed"
+
+
+async def _pair_receipt(session: AsyncSession, offer: AuditLog) -> str:
+    """Verify the isolated run without reconstructing its capability or contacting Telegram."""
+    incomplete = "reconcile"
+    review = offer.metadata_.get("plan")
+    if not (_event(offer, "offer") and isinstance(review, str)
+            and re.fullmatch("[0-9a-f]{64}", review)):
+        return incomplete
+    kinds = ("decision", "binding", "notice", "notice_result", "halt", "revoke")
+    keys = [ledger._id(kind, D2_PAIR) for kind in kinds]
+    keys.append(run._proposal_id(review))
+    rows = {r.id: r for r in await session.scalars(select(AuditLog).where(AuditLog.id.in_(keys)))}
+    decision, binding, notice, result, halt, revoke, proposal = (rows.get(k) for k in keys)
+    if halt or revoke or not (
+        decision and _event(decision, "approved")
+        and binding and _event(binding, "binding") and binding.metadata_.get("review") == review
+        and proposal and _event(proposal, "proposal")
+        and proposal.metadata_.get("assignment") == str(D2_PAIR)
+        and notice and _event(notice, "notice")
+        and notice.metadata_.get("plan") == decision.metadata_.get("plan")
+        and result and _event(result, "notice_sent")
+    ):
+        return incomplete
+    drafts = proposal.metadata_.get("drafts")
+    attempt = notice.metadata_.get("attempt")
+    message = result.metadata_.get("provider_message_id")
+    if not (
+        isinstance(drafts, str) and drafts.count(",") == 1
+        and isinstance(attempt, str) and result.metadata_.get("attempt") == attempt
+        and isinstance(message, str) and re.fullmatch("[1-9][0-9]{0,9}", message)
+        and int(message) < 2**31
+    ):
+        return incomplete
+    try:
+        if str(UUID(attempt)) != attempt:
+            return incomplete
+    except ValueError:
+        return incomplete
+    if await _progress(session, decision, binding) != "approved_texts_confirmed":
+        return incomplete
+    return "texts_and_notice_confirmed"
 
 
 class TrialSupervisor:
@@ -310,8 +353,12 @@ class TrialSupervisor:
                 state = f"ru_by={queue}"
                 await check_queue(session, by, pair[ru].identity, pair[by].label)
                 task = FOLLOWUP
-                if await session.get(AuditLog, ledger._id("offer", D2_PAIR)) is not None:
+                offer = await session.get(AuditLog, ledger._id("offer", D2_PAIR))
+                if offer is not None:
                     task = D2_PAIR
+                    outcome = await _pair_receipt(session, offer)
+                    slot = "unused" if await session.get(AuditLog, C6_SLOT) is None else "used"
+                    state += f" d2_pair={outcome} c6_slot={slot}"
                 halt = await session.get(AuditLog, ledger._id("halt", task))
                 if not halt or not _event(halt, "halt"):
                     return state
