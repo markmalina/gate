@@ -65,6 +65,7 @@ from app.infrastructure.reply_attempts import SqlAttemptRepository
 from app.infrastructure.reply_sequence_state import (
     ScheduledBinding,
     receipt_status,
+    require_c6_window,
     sequence_peer,
     stop_sequences,
 )
@@ -565,6 +566,7 @@ class SqlTelegramReplySender:
             # Expiry/hashes still apply after waiting for the final fence,
             # including documents, not only the media transport branch.
             self._validate_context_delivery(reservation.context)
+            require_c6_window((draft.prompt_context or {}).get("reply_sequence"))
 
     async def _require_reserved_execution_budget(
         self, command: SendApprovedReplyCommand, reservation: _Reservation,
@@ -1059,6 +1061,7 @@ class SqlTelegramReplySender:
                 },
             )
         )
+        require_c6_window(sequence)
         return _Reservation(
             context=current,
             attempt=_snapshot_attempt(attempt),

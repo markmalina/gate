@@ -24,6 +24,7 @@ from app.application.reply_sequences import (
 )
 from app.application.telegram_formatting import FORMAT_KEY, FormattingError, stored_preview
 from app.application.telegram_rich_media import is_media_draft
+from app.infrastructure import sequence_notice_c6
 from app.infrastructure.dialog_snapshots import lock_dialog_ingress, require_saved_dialog_snapshot
 from app.infrastructure.reply_sequence_state import DIALOG_STOP_REASONS, continuation_deadline
 from app.infrastructure.sequence_notice import enrollment
@@ -53,9 +54,13 @@ _QUEUEABLE_TASK_STATUSES = {
 class SqlReplySequenceWriter:
     """Atomically bind ordered drafts to one confirmed 60-second schedule."""
 
-    def __init__(self, session: AsyncSession, *, now: datetime | None = None) -> None:
+    def __init__(
+        self, session: AsyncSession, *, now: datetime | None = None,
+        notice_owner: str | None = None,
+    ) -> None:
         self._session = session
         self._now = now
+        self._notice_owner = notice_owner
 
     async def queue(self, command: QueueApprovedReplySequenceCommand) -> QueuedReplySequence:
         validate_sequence_draft_ids(
@@ -239,7 +244,17 @@ class SqlReplySequenceWriter:
                 payload_digests.append(None)
 
         sequence_id = uuid4()
-        notice = enrollment(scope.workspace_id, first_draft.account_id, account.telegram_user_id)
+        notice: dict[str, str | int]
+        if first_draft.draft_text == sequence_notice_c6.TEXTS[0]:
+            notice = await sequence_notice_c6.enroll(
+                self._session, command, [draft for draft, *_ in ordered],
+                first_conversation, first_message, sequence_id,
+                owner_subject=self._notice_owner,
+            )
+        else:
+            notice = dict(enrollment(
+                scope.workspace_id, first_draft.account_id, account.telegram_user_id,
+            ))
         root_sequence_id = None
         deadline = None
         if command.continues_sequence_id is not None:
