@@ -2,7 +2,7 @@
 
 import hashlib
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
@@ -34,6 +34,7 @@ from app.application.reply_receipt import (
     canonical_json_fingerprint as _canonical_json_fingerprint,
 )
 from app.application.reply_receipt import (
+    _bound_media,
     conversation_status,
     draft_changed,
     project_receipt,
@@ -629,7 +630,7 @@ class SqlTelegramReplySender:
                 self._validate_attempt_binding(existing, context)
                 await self._validate_saved_payload_binding(existing, context)
                 replay = self._attempt_result(
-                    attempt=_snapshot_attempt(existing),
+                    attempt=self._replay_snapshot(existing, context),
                     context=context,
                     idempotent_replay=True,
                 )
@@ -833,7 +834,7 @@ class SqlTelegramReplySender:
                     self._validate_attempt_binding(existing, current)
                     await self._validate_saved_payload_binding(existing, current)
                     replay = self._attempt_result(
-                        attempt=_snapshot_attempt(existing),
+                        attempt=self._replay_snapshot(existing, current),
                         context=current,
                         idempotent_replay=True,
                     )
@@ -1096,7 +1097,7 @@ class SqlTelegramReplySender:
             self._validate_attempt_binding(concurrent, context)
             await self._validate_saved_payload_binding(concurrent, context)
             return self._attempt_result(
-                attempt=_snapshot_attempt(concurrent),
+                attempt=self._replay_snapshot(concurrent, context),
                 context=context,
                 idempotent_replay=True,
             )
@@ -2303,6 +2304,25 @@ class SqlTelegramReplySender:
     def _require_provider_outside_transaction(self) -> None:
         if self._session.in_transaction():
             raise RuntimeError("Telegram provider I/O inside database transaction")
+
+    def _replay_snapshot(
+        self, attempt: SendAttempt, context: _SendContextSnapshot,
+    ) -> _AttemptSnapshot:
+        snapshot = _snapshot_attempt(attempt)
+        package = context.media
+        if (
+            attempt.status == "sent" and snapshot.status == "unknown"
+            and attempt.finished_at is None and package is not None
+            and "context_snapshot" not in package["snapshot"]
+        ):
+            # Pre-snapshot media used an exact package receipt, without a finish time.
+            # Only the existing binding check may corroborate this historical row.
+            proof = self._media_receipts.get(package["package_id"])
+            if isinstance(proof, dict) and "attempt_id" not in proof:
+                historical = replace(snapshot, status=attempt.status)
+                if _bound_media(historical, context, proof) is not None:
+                    return historical
+        return snapshot
 
     def _attempt_result(
         self,
