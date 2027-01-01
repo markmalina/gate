@@ -376,7 +376,56 @@ async def test_new_pair_once_and_one_notice(scenario, separate, trial):  # noqa:
     assert await send() == "sent", seen
     assert await send() == "blocked"
     assert seen == [synthetic_text(target, i) for i in [1, 2]] + [NOTICE]
-    assert await TrialSupervisor(factory, settings(), telegram).status() == "notice_confirmed"
+    reader = TrialSupervisor(factory, settings(), telegram)
+    assert await reader.status() == "notice_confirmed"
+    telegram.reset_mock()
+    if scenario == "isolated":
+        from app.infrastructure.sequence_notice import C6_SLOT
+
+        good = " d2_pair=texts_and_notice_confirmed c6_slot="
+        for _ in range(2):
+            assert (await reader.diagnostics()).endswith(good + "unused")
+        async with factory.begin() as s:
+            s.add(AuditLog(id=C6_SLOT, actor="gate", action="test", metadata_={}))
+        assert (await reader.diagnostics()).endswith(good + "used")
+
+        # A stale status on its own cannot prove the identity or either delivery.
+        for key, field, value in [
+            (ledger._id("offer", target), "plan", "a" * 64),
+            (ledger._id("binding", target), "review", "b" * 64),
+            (run._proposal_id(pending.plan.fingerprint()), "assignment", str(TASK)),
+            (ledger._id("result", fresh[0]), "attempt", str(uuid4())),
+            (ledger._id("projected", fresh[1]), "attempt", str(uuid4())),
+            (ledger._id("notice", target), "plan", "c" * 64),
+            (ledger._id("notice", target), "owner", "d" * 64),
+            (run._proposal_id(pending.plan.fingerprint()), "drafts",
+             ",".join(str(k) for k in reversed(fresh))),
+            (ledger._id("notice_result", target), "attempt", str(uuid4())),
+            (ledger._id("notice_result", target), "provider_message_id", "0"),
+        ]:
+            async with factory.begin() as s:
+                row = await s.get(AuditLog, key)
+                original = row.metadata_.copy()
+                row.metadata_ = {**original, field: value}
+            assert await reader.status() == "notice_confirmed"
+            assert (await reader.diagnostics()).endswith(" d2_pair=reconcile c6_slot=used")
+            async with factory.begin() as s:
+                (await s.get(AuditLog, key)).metadata_ = original
+        async with factory.begin() as s:
+            delivered = (await s.scalars(select(Message).where(
+                Message.text == synthetic_text(target, 2),
+                Message.direction == "outbound",
+            ))).one()
+            delivered.text = "changed"
+        assert (await reader.diagnostics()).endswith(" d2_pair=reconcile c6_slot=used")
+        async with factory.begin() as s:
+            await s.execute(update(Message).where(
+                Message.direction == "outbound", Message.text == "changed",
+            ).values(text=synthetic_text(target, 2)))
+        assert (await reader.diagnostics()).endswith(good + "used")
+    else:
+        assert "d2_pair=" not in await reader.diagnostics()
+    assert not telegram.mock_calls
     async with factory.begin() as s:
         assert (await ledger._locked(s, TASK)).metadata_ == previous
         assert await s.get(AuditLog, ledger._id("notice", TASK)) is None

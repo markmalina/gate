@@ -186,6 +186,39 @@ async def test_trial_rejects_without_enrollment(previews, reason, monkeypatch):
     assert notices._trial_key() is None
 
 
+@pytest.mark.anyio
+async def test_start_expires_during_queue_checks_without_spending_slot(previews, monkeypatch):
+    sessions, seed, command = previews
+    async with sessions.begin() as s:
+        task = await s.get(ReplyTask, seed.task_id)
+        trigger = await s.get(Message, task.trigger_message_id)
+        deadline = trigger.received_at + c6.REVIEW
+        # Both drafts still have an hour left at the START deadline.
+        await s.execute(update(ReplyDraft).where(ReplyDraft.id.in_(command.draft_ids)).values(
+            created_at=trigger.received_at + timedelta(hours=1),
+        ))
+
+    now = deadline - timedelta(microseconds=1)
+    check_queue = c6.check_queue
+
+    async def delayed_check(session, account, peer, label):
+        nonlocal now
+        result = await check_queue(session, account, peer, label)
+        if label == "BY":
+            now = deadline
+        return result
+
+    monkeypatch.setattr(c6, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr(c6, "check_queue", delayed_check)
+    with pytest.raises(ReplySequenceError) as failure:
+        await queue(sessions, command)
+    assert now == deadline and failure.value.code == "c6_unavailable"
+    async with sessions() as s:
+        assert await s.get(AuditLog, c6.SLOT) is None
+        assert all(notices.KEY not in d.prompt_context for d in await s.scalars(select(ReplyDraft)))
+        assert await s.scalar(select(SendAttempt)) is None
+
+
 class OwnerBot:
     def __init__(self, mode):
         self.mode = mode
