@@ -256,6 +256,10 @@ def _seal(state: dict[str, Any], tokens: RxTokens, resume: bool) -> str:
             state["previous"] += state["scanned"]
             state["scanned"] = 0
     token = tokens.encode(state)
+    if len(token) > 32000 and "unmatched" in state:
+        # Preserve the old capacity and conservative duplicate handling.
+        # Reuse the packed state so a resume window is counted only once.
+        token = tokens.encode({key: value for key, value in state.items() if key != "unmatched"})
     if len(token) > 32000:
         raise CommandRuntimeError("dialog_cursor_capacity")
     return token

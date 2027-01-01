@@ -1,6 +1,7 @@
 """Provider-free exact dialog catalog and owner-scope checks."""
 
 from datetime import UTC, datetime
+from random import Random
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,9 @@ from app.personal_telegram.dialog_catalog import (
     CONTROL_GROUP_TITLE,
     DIALOGS_TOOL,
     DialogQuery,
+    _continuation,
+    _save_unmatched,
+    _seal,
     read_dialog_catalog,
 )
 from app.personal_telegram.rx_operations import RxTokens
@@ -758,3 +762,32 @@ async def test_catalog_first_match_survives_resort_and_resume():
     assert [tokens().decode(card.peer_ref)["peer"] for card in last.items] == [20398]
     assert not last.next_cursor and not last.resume_cursor
     assert [r.folder_id for r in telegram.requests] == [0] * 8 + [1]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_optional_match_mask_preserves_cursor_capacity(resume):
+    issued = int(NOW.timestamp())
+    codec = tokens()
+    state = _continuation(DialogQuery(continue_scan=True, query="xx"), codec, issued)
+    ids = Random(236).sample(range(1, 10_000_000_000), 5000)
+    # Locate a near-full legacy cursor without pinning a specific zlib ratio.
+    state.update(previous=3200, scanned=400, coverage="telegram_changed")
+    for size in range(3000, 5000, 20):
+        state["seen"] = sorted(ids[:size])
+        original = _seal(state, codec, resume)
+        if len(original) >= 31500:
+            break
+    assert 31500 <= len(original) <= 32000
+    _save_unmatched(state, set(state["seen"]))
+    cursor = _seal(state, codec, resume)
+    assert len(cursor) <= 32000 and codec.decode(cursor) == codec.decode(original)
+    restored = _continuation(DialogQuery(cursor=cursor), codec, issued)
+    assert restored["coverage"] == "telegram_changed" and restored["seen"] == state["seen"]
+    assert restored["previous"] == (3600 if resume else 3200)
+    assert restored["scanned"] == (0 if resume else 400)
+    assert "unmatched" in state and "unmatched" not in restored
+
+    state["seen"] = sorted(ids)
+    _save_unmatched(state, set(ids))
+    with pytest.raises(CommandRuntimeError, match="dialog_cursor_capacity"):
+        _seal(state, codec, resume)
