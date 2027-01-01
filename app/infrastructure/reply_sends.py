@@ -34,7 +34,6 @@ from app.application.reply_receipt import (
     canonical_json_fingerprint as _canonical_json_fingerprint,
 )
 from app.application.reply_receipt import (
-    _bound_media,
     conversation_status,
     draft_changed,
     project_receipt,
@@ -1503,6 +1502,8 @@ class SqlTelegramReplySender:
             )
         if package.receipt_json:
             self._media_receipts[package.id] = deepcopy(package.receipt_json)
+        else:
+            self._media_receipts.pop(package.id, None)
         return {
             "package_id": package.id,
             "package_sha256": package.package_sha256,
@@ -2315,6 +2316,8 @@ class SqlTelegramReplySender:
             and attempt.finished_at is None and package is not None
             and "context_snapshot" not in package["snapshot"]
         ):
+            from app.application.reply_receipt import _bound_media
+
             # Pre-snapshot media used an exact package receipt, without a finish time.
             # Only the existing binding check may corroborate this historical row.
             proof = self._media_receipts.get(package["package_id"])
