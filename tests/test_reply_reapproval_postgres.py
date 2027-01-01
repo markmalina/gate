@@ -11,8 +11,10 @@ import pytest
 from app.api import mcp_routes
 from app.core.config import get_settings
 from app.infrastructure.reply_sends import SqlTelegramReplySender
+from app.models.domain import SendAttempt
 from fastapi import FastAPI
 from jsonschema import Draft202012Validator
+from sqlalchemy import select
 
 from test_dialog_snapshots_postgres import receive
 from test_reply_sends_postgres import _command, _postgres_sessions, _seed_reply, _settings
@@ -304,6 +306,48 @@ async def test_unknown_work_delivery_cannot_be_reapproved(monkeypatch):
             denied = await approve(call, seed, next_review, fresh, "work", previous=initial)
             assert denied["error"] == "continuation_unavailable"
             assert len(telegram.plain_calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("missing", ["provider_message_id", "finished_at"])
+async def test_incomplete_receipt_agrees_with_stop_without_resending(monkeypatch, missing):
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        telegram = Recorder()
+        async with mcp(sessions, seed, telegram, monkeypatch) as call:
+            review = await context(call, seed)
+            drafts = await prepare(call, seed, review, "A", "B")
+            initial = await approve(call, seed, review, drafts, "work")
+            assert (await send(call, drafts[0], initial))["sent"]
+            proven = await send(call, drafts[0], initial)
+            assert proven["idempotent_replay"] and proven["sent"]
+            assert sequence_status(await context(call, seed), initial)["sent_count"] == 1
+
+            async with sessions.begin() as session:
+                attempt = (await session.scalars(select(SendAttempt))).one()
+                assert attempt.status == "sent"
+                assert attempt.provider_message_id and attempt.finished_at
+                setattr(attempt, missing, None)
+
+            replay = await send(call, drafts[0], initial)
+            assert replay["idempotent_replay"] and not replay["sent"]
+            assert replay["status"] == "unknown"
+            await receive(sessions, seed, update_id=1011)
+            stopped = await call("gate_stop_reply_sequence", stop_request(seed, initial))
+            latest = await context(call, seed)
+            history = sequence_status(latest, initial)
+            for result in (stopped, history):
+                assert result["state"] == "stopped" and not result["auto_resume"]
+                assert result["unknown_count"] == 1 and result["sent_count"] == 0
+            assert history["items"][0]["state"] == "unknown"
+            assert history["ambiguous_count"] == 1
+            tail = await prepare(call, seed, latest, "B")
+            denied = await approve(call, seed, latest, tail, "work", previous=initial)
+            assert denied["error"] == "continuation_unavailable"
+            assert [item["text"] for item in telegram.plain_calls] == ["A"]
+            async with sessions() as session:
+                stored = (await session.scalars(select(SendAttempt))).one()
+                assert stored.status == "sent" and getattr(stored, missing) is None
 
 
 @pytest.mark.anyio

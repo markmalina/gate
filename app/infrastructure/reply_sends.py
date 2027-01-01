@@ -62,7 +62,12 @@ from app.infrastructure.dialog_snapshots import (
     require_saved_dialog_snapshot,
 )
 from app.infrastructure.reply_attempts import SqlAttemptRepository
-from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer, stop_sequences
+from app.infrastructure.reply_sequence_state import (
+    ScheduledBinding,
+    receipt_status,
+    sequence_peer,
+    stop_sequences,
+)
 from app.infrastructure.sequence_notice import failed_attempt
 from app.models.domain import (
     Account,
@@ -2322,7 +2327,7 @@ def _snapshot_attempt(attempt: SendAttempt) -> _AttemptSnapshot:
         project_id=attempt.project_id,
         account_label=attempt.account_label,
         target_chat_id=attempt.target_chat_id,
-        status=attempt.status,
+        status=receipt_status(attempt),
         provider_message_id=attempt.provider_message_id,
         error_code=attempt.error_code,
         error_detail=attempt.error_detail,
