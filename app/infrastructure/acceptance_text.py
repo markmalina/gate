@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.application.acceptance_plan import (
+    D2_PAIR,
     FOLLOWUP,
     PAIR,
     TASK,
@@ -301,7 +302,8 @@ async def review_snapshots(
     """Bound a pending review by the earliest actual Business window."""
     pair = await _pair(session)
     snapshots = [await _read(session, draft, pair) for draft in drafts]
-    for account, peer in {(item.action.sender, item.action.recipient) for item in snapshots}:
+    for account in pair:
+        peer = pair[next(iter(PAIR - {account}))].identity
         await check_queue(session, account, peer, pair[account].label)
     now: datetime = (await session.execute(select(func.clock_timestamp()))).scalar_one()
     require(all(item.last_inbound <= now for item in snapshots), "business_window_closed")
@@ -507,8 +509,17 @@ async def _preflight(
         snapshot = await _read(session, step.draft, pair, own=own)
         require(snapshot.action == step, "step_mismatch")
         await _guards(sender, snapshot, pair[step.sender])
+        if plan.task == D2_PAIR:
+            await _reverse_queue(session, pair, step)
         await _check_time(session, snapshot, plan.expires)
         return pair, snapshot
+
+
+async def _reverse_queue(
+    session: AsyncSession, pair: dict[UUID, _Owner], step: TestAction
+) -> None:
+    other = next(iter(PAIR - {step.sender}))
+    await check_queue(session, other, pair[step.sender].identity, pair[other].label)
 
 
 async def _admit(
@@ -544,6 +555,8 @@ async def _admit(
         require(current == previous, "step_mismatch")
         owner = pair[step.sender]
         await _guards(sender, current, owner)
+        if plan.task == D2_PAIR:
+            await _reverse_queue(session, pair, step)
         token = await ledger.reserve(session, plan, principal, proof, current.action)
         now = await _check_time(session, current, plan.expires)
         # A committed reservation already fences every other path. Crashing
@@ -684,7 +697,10 @@ async def execute_text(
 ) -> str:
     """One private worker step. The worker supplies trusted, single-call transport ports."""
     validate_trial(plan)
-    require(plan.task in (TASK, FOLLOWUP) and bool(plan.notice_owner_sha256), "wrong_assignment")
+    require(
+        plan.task in (TASK, FOLLOWUP, D2_PAIR) and bool(plan.notice_owner_sha256),
+        "wrong_assignment",
+    )
     require(
         executor(principal, proof) == plan.worker
         and DEFAULT_PROJECT_ID in principal.access_scope.project_ids

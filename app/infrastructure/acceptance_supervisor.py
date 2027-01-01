@@ -10,6 +10,7 @@ from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.acceptance_plan import (
+    D2_PAIR,
     FOLLOWUP,
     MAX_SECONDS,
     REVIEW_SECONDS,
@@ -24,7 +25,7 @@ from app.core.mcp_security import Principal
 from app.infrastructure import acceptance_ledger as ledger
 from app.infrastructure import acceptance_run as run
 from app.infrastructure.acceptance_dispatch import STOP_CODES, dispatch
-from app.infrastructure.acceptance_followup import unused
+from app.infrastructure.acceptance_followup import pair_history, unused
 from app.infrastructure.acceptance_identity import TrialLifetime
 from app.infrastructure.acceptance_owner import _reserve_seconds
 from app.infrastructure.acceptance_queue import check_queue
@@ -181,7 +182,7 @@ class TrialSupervisor:
             async with self._factory.begin() as session:
                 # The same advisory lock orders all replicas, activation and revocation.
                 now = await run._now(session)
-                _, previous = await unused(session, drafts, now)
+                task, previous = await unused(session, drafts, now)
                 require(lifetime.expires > now, "expired")
                 if self._task is not None and not self._task.done():
                     pending = self._pending
@@ -193,6 +194,13 @@ class TrialSupervisor:
                     # proof, authentication callback, snapshot or deadline.
                     current = await run.rebuild(session, pending.plan.fingerprint())
                     return render_trial(current)
+                spent = {previous}
+                if task == D2_PAIR:
+                    # Both predecessor decisions were validated under the ordered locks.
+                    binding = await session.get(AuditLog, ledger._id("binding", TASK))
+                    if binding is None:
+                        raise AdmissionDenied("binding_mismatch")
+                    spent.add(binding.metadata_["review"])
                 proposals = await session.scalars(
                     select(AuditLog.metadata_).where(
                         AuditLog.actor == ledger._ACTOR,
@@ -201,7 +209,7 @@ class TrialSupervisor:
                 )
                 for proposal in proposals:
                     end = int(proposal.get("review_until", "0")) or int(proposal["expires"])
-                    if end > now and proposal.get("plan") != previous:
+                    if end > now and proposal.get("plan") not in spent:
                         retired = await session.get(AuditLog, run.retirement_id(proposal["plan"]))
                         require(
                             retired is not None and retired.actor == ledger._ACTOR
@@ -300,13 +308,24 @@ class TrialSupervisor:
                 ru, by = TELEGRAM_MARK_RU_ACCOUNT_ID, TELEGRAM_MARK_BY_ACCOUNT_ID
                 queue = await check_queue(session, ru, pair[by].identity, pair[ru].label)
                 state = f"ru_by={queue}"
-                halt = await session.get(AuditLog, ledger._id("halt", FOLLOWUP))
+                await check_queue(session, by, pair[ru].identity, pair[by].label)
+                task = FOLLOWUP
+                if await session.get(AuditLog, ledger._id("offer", D2_PAIR)) is not None:
+                    task = D2_PAIR
+                halt = await session.get(AuditLog, ledger._id("halt", task))
                 if not halt or not _event(halt, "halt"):
                     return state
                 try:
-                    result = await self._inspect_halted(session, halt, pair)
+                    result = await self._inspect_halted(session, halt, pair, task)
                 except (AdmissionDenied, ReplySendError) as error:
                     result = _safe_reason(error)
+                if task == FOLLOWUP:
+                    try:
+                        await pair_history(session, await run._now(session))
+                    except AdmissionDenied:
+                        pass
+                    else:
+                        state += " pair_history=checked"
                 return f"{state} drafts={result}"
         except (AdmissionDenied, ReplySendError) as error:
             return _safe_reason(error)
@@ -315,20 +334,21 @@ class TrialSupervisor:
 
     async def _inspect_halted(
         self, session: AsyncSession, halt: AuditLog, pair: dict[UUID, _Owner],
+        task: UUID,
     ) -> str:
         """Current checks only. No proof, decision mutation, provider probe or retry."""
-        decision = await session.get(AuditLog, ledger._id("decision", FOLLOWUP))
-        binding = await session.get(AuditLog, ledger._id("binding", FOLLOWUP))
+        decision = await session.get(AuditLog, ledger._id("decision", task))
+        binding = await session.get(AuditLog, ledger._id("binding", task))
         if (
             not decision or not _event(decision, "approved")
             or not binding or not _event(binding, "binding")
             or halt.metadata_.get("plan") != decision.metadata_.get("plan")
-            or await session.get(AuditLog, ledger._id("revoke", FOLLOWUP)) is not None
+            or await session.get(AuditLog, ledger._id("revoke", task)) is not None
             or await _progress(session, decision, binding) != "approved_1_unreserved"
         ):
             return "unavailable"
         proposal = await session.get(AuditLog, run._proposal_id(binding.metadata_["review"]))
-        if not proposal or proposal.metadata_.get("assignment") != str(FOLLOWUP):
+        if not proposal or proposal.metadata_.get("assignment") != str(task):
             return "unavailable"
         drafts = proposal.metadata_["drafts"].split(",")
         require(len(drafts) == 2)
@@ -348,12 +368,14 @@ class TrialSupervisor:
         keys = ("revoke", "decision", "notice", "notice_result", "binding", "halt")
         async with self._factory() as session:
             task = TASK
-            if (self._pending is not None and self._pending.plan.task == FOLLOWUP) or (
-                await session.scalar(select(AuditLog.id).where(AuditLog.id.in_(
-                    [ledger._id(k, FOLLOWUP) for k in keys]
-                ))) is not None
-            ):
-                task = FOLLOWUP
+            for candidate in (D2_PAIR, FOLLOWUP):
+                if (self._pending is not None and self._pending.plan.task == candidate) or (
+                    await session.scalar(select(AuditLog.id).where(AuditLog.id.in_(
+                        [ledger._id(k, candidate) for k in (*keys, "offer")]
+                    ))) is not None
+                ):
+                    task = candidate
+                    break
             events = {row.id: row for row in await session.scalars(
                 select(AuditLog).where(AuditLog.id.in_([ledger._id(key, task) for key in keys]))
             )}
@@ -381,6 +403,8 @@ class TrialSupervisor:
             execution = self._pending
             if execution is None:
                 # The worker may live on a different replica or have been lost.
+                if task == D2_PAIR:
+                    return "offer_consumed"
                 return "no_decision"
             if execution.plan.review_until <= await run._now(session):
                 return "expired"

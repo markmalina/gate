@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.acceptance_plan import (
+    D2_PAIR,
     FOLLOWUP,
     MAX_SECONDS,
     NOTICE,
@@ -59,7 +60,10 @@ class Execution:
 
 def _check_plan(plan: AcceptancePlan) -> None:
     validate_trial(plan)
-    require(plan.task in (TASK, FOLLOWUP) and bool(plan.notice_owner_sha256), "wrong_assignment")
+    require(
+        plan.task in (TASK, FOLLOWUP, D2_PAIR) and bool(plan.notice_owner_sha256),
+        "wrong_assignment",
+    )
 
 
 def _proposal_id(fingerprint: str) -> UUID:
@@ -94,6 +98,10 @@ async def prepare(
     execution = Execution(plan, proof)
     execution.check(principal)
     fingerprint = plan.fingerprint()
+    if task == D2_PAIR:
+        key = ledger._id("offer", task)
+        require(await session.get(AuditLog, key) is None, "already_offered")
+        session.add(ledger._event(key, "offer", plan=fingerprint))
     # Draft references are internal. No text, recipient, connection or raw proof.
     session.add(
         ledger._event(
@@ -141,6 +149,15 @@ async def rebuild(session: AsyncSession, fingerprint: str) -> AcceptancePlan:
     drafts = tuple(UUID(item) for item in data["drafts"].split(","))
     task, _ = await unused(session, drafts, await _now(session))
     require(data.get("assignment", str(TASK)) == str(task), "assignment_mismatch")
+    if task == D2_PAIR:
+        offer = await session.get(AuditLog, ledger._id("offer", task))
+        require(
+            offer is not None and offer.actor == ledger._ACTOR
+            and offer.action == ledger._ACTOR + ".offer"
+            and offer.metadata_ == {"plan": fingerprint}
+            and int(data.get("review_until", "0")) > 0,
+            "assignment_mismatch",
+        )
     plan = await rebuild_trial(
         session,
         worker=data["worker"],
@@ -186,6 +203,7 @@ async def approve(session: AsyncSession, receipt_id: UUID, fingerprint: str) -> 
 async def stop(session: AsyncSession, receipt_id: UUID) -> None:
     await stop_trial(session, receipt_id=receipt_id, task=TASK)
     await ledger.revoke(session, FOLLOWUP)
+    await ledger.revoke(session, D2_PAIR)
 
 
 @dataclass(frozen=True, repr=False)
@@ -256,6 +274,12 @@ async def reserve_notice(
             "not_complete",
         )
         pending = await session.get(AuditLog, ledger._id("projection", step.draft))
+        if plan.task == D2_PAIR:
+            require(
+                pending is not None and pending.actor == ledger._ACTOR
+                and pending.action == ledger._ACTOR + ".projection_pending",
+                "projection_unverified",
+            )
         if pending is not None:
             projected = await session.get(AuditLog, ledger._id("projected", step.draft))
             require(
@@ -317,6 +341,9 @@ async def decide(session: AsyncSession, receipt_id: UUID, decision: str) -> None
                 await stop(session, receipt_id)
             elif decision == "stop_followup":
                 await stop_trial(session, receipt_id=receipt_id, task=FOLLOWUP)
+                await ledger.revoke(session, D2_PAIR)
+            elif decision == "stop_pair":
+                await stop_trial(session, receipt_id=receipt_id, task=D2_PAIR)
             else:
                 await approve(session, receipt_id, decision)
     except AdmissionDenied:
