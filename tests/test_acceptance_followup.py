@@ -11,7 +11,7 @@ from app.application.acceptance_plan import TASK, AdmissionDenied
 from app.application.acceptance_trial import synthetic_text
 from app.infrastructure import acceptance_ledger as ledger
 from app.infrastructure import acceptance_run as run
-from app.infrastructure.acceptance_followup import CONTROL_TEXT
+from app.infrastructure.acceptance_followup import CONTROL_TEXT, PAIR_INPUT
 from app.infrastructure.acceptance_identity import TrialLifetime
 from app.infrastructure.acceptance_supervisor import TrialSupervisor
 from app.models.domain import AuditLog, Conversation, Message, ReplyDraft, SendAttempt
@@ -211,20 +211,128 @@ async def test_busy_before_review_including_unproven_tail(separate, mode):
             await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
 
 
+@pytest.fixture
+async def isolated(separate, trial):  # noqa: F811
+    return await _isolated(separate, trial)
+
+
+async def _isolated(separate, trial):  # noqa: F811
+    factory, ids, second, ingress, now, command, previous, historical = separate
+    async with factory.begin() as s:
+        pending, _ = await run.prepare(s, OWNER, second, review_expiry=now + 3600)
+    await ingress(917, "/gate_test " + pending.plan.fingerprint())
+    reader = TrialSupervisor(factory, settings(), AsyncMock())
+    await reader._record_stop(pending, "sequence_busy")
+    async with factory.begin() as s:
+        # Age both decisions only in the throwaway schema. Keep distinct sources.
+        for task, age in [(TASK, 4200), (run.FOLLOWUP, 2000)]:
+            binding = await s.get(AuditLog, ledger._id("binding", task))
+            binding.metadata_ = {**binding.metadata_, "sent": str(now - age)}
+            decision = await ledger._locked(s, task)
+            decision.created_at = datetime.fromtimestamp(now - age, UTC)
+        live = (await s.scalars(select(Message).where(Message.telegram_message_id == 77))).one()
+        prior = Message(
+            id=uuid4(), bot_id=live.bot_id, account_id=live.account_id,
+            project_id=live.project_id, direction="inbound", source="telegram",
+            event_type="business_message", chat_id=live.chat_id, sender_id=live.sender_id,
+            payload={}, telegram_message_id=74, received_at=decision.created_at,
+            text=CONTROL_TEXT,
+        )
+        s.add(prior)
+        await s.flush()
+        await s.execute(
+            update(ReplyDraft).where(ReplyDraft.id.in_(second)).values(trigger_message_id=prior.id)
+        )
+        live.text = PAIR_INPUT
+    assert "pair_history=checked" in await reader.diagnostics()
+    _, fresh, _ = await _drafts(trial, SimpleNamespace(param=2, revision=True))
+    async with factory.begin() as s:
+        for i, key in enumerate(fresh, 1):
+            draft = await s.get(ReplyDraft, key)
+            draft.draft_text = synthetic_text(run.D2_PAIR, i)
+    return factory, ids, fresh, ingress, now, command, previous, historical
+
+
 @pytest.mark.anyio
-async def test_new_pair_once_and_one_notice(separate):
+async def test_isolated_preview_cannot_restart(isolated):
+    factory, _, fresh, _, now, _, _, _ = isolated
+    telegram = AsyncMock()
+    readers = [TrialSupervisor(factory, settings(), telegram) for _ in range(2)]
+
+    async def preview(reader):
+        auth = AsyncMock(return_value=OWNER)
+        return await reader.preview(fresh, auth, TrialLifetime(now + 3600))
+
+    try:
+        results = await asyncio.gather(*(preview(r) for r in readers), return_exceptions=True)
+        assert sum(isinstance(item, str) for item in results) == 1, results
+        owner = next(r for r in readers if r._pending)
+        assert await owner.status() == "pending_here"
+        assert await preview(owner) in results
+    finally:
+        for reader in readers:
+            await reader.stop()
+    restarted = TrialSupervisor(factory, settings(), telegram)
+    assert await restarted.status() == "offer_consumed"
+    with pytest.raises(AdmissionDenied):
+        await preview(restarted)
+    assert not telegram.mock_calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["halt", "unknown", "changed", "stop", "retired", "race"])
+async def test_isolated_pair_budget(isolated, mode):
+    factory, first, fresh, ingress, now, old_command, _, _ = isolated
+    if mode == "unknown":
+        await history(factory, first[0], "unknown")
+    async with factory.begin() as s:
+        if mode == "halt":
+            halt = await s.get(AuditLog, ledger._id("halt", run.FOLLOWUP))
+            halt.metadata_ = {**halt.metadata_, "code": "other"}
+        if mode in {"halt", "unknown"}:
+            with pytest.raises(AdmissionDenied):
+                await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
+            return
+        pending, _ = await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
+        assert pending.plan.task == run.D2_PAIR
+        if mode == "changed":
+            await s.execute(update(Message).values(text=CONTROL_TEXT))
+        if mode == "retired":
+            await run.retire(s, pending.plan)
+    await ingress(921, old_command)
+    if mode == "stop":
+        await ingress(922, f"/gate_test_stop {run.D2_PAIR}")
+    async with factory.begin() as s:
+        assert await ledger._locked(s, run.D2_PAIR) is None
+        with pytest.raises(AdmissionDenied):
+            await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
+    command = "/gate_test " + pending.plan.fingerprint()
+    await asyncio.gather(ingress(923, command), ingress(924, command))
+    async with factory.begin() as s:
+        decision = await ledger._locked(s, run.D2_PAIR)
+        assert (decision is not None) == (mode == "race")
+        assert await s.scalar(select(SendAttempt.id)) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["separate", "isolated"])
+async def test_new_pair_once_and_one_notice(scenario, separate, trial):  # noqa: F811
     from app.application.acceptance_plan import NOTICE
     from app.infrastructure.acceptance_dispatch import dispatch
 
     from test_acceptance_text import _ack, _probe
 
+    target = run.FOLLOWUP
+    if scenario == "isolated":
+        separate = await _isolated(separate, trial)
+        target = run.D2_PAIR
     factory, _, fresh, ingress, now, _, previous, ids = separate
     await history(factory, ids[0], "sent")
     async with factory.begin() as s:
         pending, _ = await run.prepare(s, OWNER, fresh, review_expiry=now + 3600)
     await ingress(920, "/gate_test " + pending.plan.fingerprint())
     async with factory.begin() as s:
-        decision = await ledger._locked(s, run.FOLLOWUP)
+        decision = await ledger._locked(s, target)
         active = await run.approved_execution(s, pending, decision)
 
     telegram = AsyncMock()
@@ -267,7 +375,7 @@ async def test_new_pair_once_and_one_notice(separate):
 
     assert await send() == "sent", seen
     assert await send() == "blocked"
-    assert seen == [synthetic_text(run.FOLLOWUP, i) for i in [1, 2]] + [NOTICE]
+    assert seen == [synthetic_text(target, i) for i in [1, 2]] + [NOTICE]
     assert await TrialSupervisor(factory, settings(), telegram).status() == "notice_confirmed"
     async with factory.begin() as s:
         assert (await ledger._locked(s, TASK)).metadata_ == previous

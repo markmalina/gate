@@ -31,7 +31,8 @@ from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.reply_sequence_discovery import journal_pages
 from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer
 from app.infrastructure.reply_sequences import SEQUENCE_CONTEXT_KEY
-from app.infrastructure.sequence_notice import dispatch_notice, generation, record_stop
+from app.infrastructure.sequence_notice import generation, record_stop
+from app.infrastructure.sequence_notice_c6 import dispatch_notice
 from app.models.domain import (
     AuditLog,
     Conversation,

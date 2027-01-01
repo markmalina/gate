@@ -20,7 +20,13 @@ from app.application.reply_sends import ReplySendError
 from app.application.reply_sequences import next_sequence_time
 from app.application.telegram_formatting import FORMAT_KEY
 from app.core.mcp_security import AccessScope, Principal
-from app.infrastructure.sequence_notice import add_notice_status, record_stop
+from app.infrastructure.sequence_notice import (
+    C6,
+    C6_SLOT,
+    add_notice_status,
+    generation,
+    record_stop,
+)
 from app.models.domain import AuditLog, Message, ReplyDraft, SendAttempt
 
 KEY = "reply_sequence"
@@ -317,6 +323,19 @@ async def require_continuation_due(
         raise ReplySendError(code="sequence_not_due", message="Wait for the sequence deadline")
 
 
+def require_c6_window(sequence: object) -> None:
+    """Only the first position is authorized in the original C6 approval."""
+    if not isinstance(sequence, dict) or sequence.get("notice_generation") != C6:
+        return
+    until = sequence.get("notice_until")
+    if (
+        sequence.get("position") != 0 or sequence.get("dispatch_mode") != "work"
+        or sequence.get("size") != 2 or type(until) is not int
+        or datetime.now(UTC).timestamp() >= until or generation() is not None
+    ):
+        raise ReplySendError(code="context_changed", message="Inactive C6 approval")
+
+
 async def sequence_progress(
     session: AsyncSession, *, draft: ReplyDraft, current_attempt_id: UUID | None = None,
 ) -> tuple[set[UUID], set[str], datetime | None]:
@@ -332,6 +351,18 @@ async def sequence_progress(
     position = metadata.get("position")
     if type(position) is not int or not 0 <= position < 50:
         raise ReplySendError(code="context_changed", message="Invalid sequence position")
+    require_c6_window(metadata)
+    if metadata.get("notice_generation") == C6:
+        slot = await session.get(AuditLog, C6_SLOT)
+        if (
+            slot is None or slot.action != C6 or slot.account_id != draft.account_id
+            or slot.project_id != draft.project_id or slot.metadata_.get("sequence") != sequence_id
+            or slot.metadata_.get("drafts", [])[:1] != [str(draft.id)]
+            or slot.metadata_.get("revision") != draft.prompt_context.get(REVISION_KEY)
+            or slot.metadata_.get("first_payload") != metadata.get("payload_sha256")
+            or slot.metadata_.get("until") != metadata.get("notice_until")
+        ):
+            raise ReplySendError(code="context_changed", message="Changed C6 approval")
     rows = (await session.execute(
         select(ReplyDraft, SendAttempt)
         .outerjoin(SendAttempt, SendAttempt.reply_draft_id == ReplyDraft.id)

@@ -8,6 +8,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from app.application.acceptance_plan import (
+    D2_PAIR,
     FOLLOWUP,
     MAX_ACTIONS,
     NOTICE,
@@ -36,6 +37,12 @@ def synthetic_text(task: UUID, position: int) -> str:
 def validate_trial(plan: AcceptancePlan) -> None:
     plan.fingerprint()
     require(len(plan.actions) <= MAX_TEXTS, "notice_slot_required")
+    if plan.task == D2_PAIR:
+        require(
+            len(plan.actions) == 2
+            and all(a.sender == TELEGRAM_MARK_RU_ACCOUNT_ID for a in plan.actions),
+            "wrong_assignment",
+        )
     for position, action in enumerate(plan.actions, 1):
         content = synthetic_text(plan.task, position)
         require(
@@ -121,6 +128,8 @@ def trial_command(payload: object) -> str | None:
         return "stop"
     if text == f"/gate_test_stop {FOLLOWUP}":
         return "stop_followup"
+    if text == f"/gate_test_stop {D2_PAIR}":
+        return "stop_pair"
     if owner_approval(text):
         return text.split()[1]
     return None

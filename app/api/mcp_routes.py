@@ -354,6 +354,7 @@ async def _call_queue_approved_reply_sequence(call: ToolCall) -> JsonObject:
         arguments=call.arguments,
         principal=call.principal,
         session=call.session,
+        notice_owner=call.principal.subject if is_owner(call.settings, call.principal) else None,
     )
 
 
@@ -1798,6 +1799,7 @@ async def _queue_approved_reply_sequence_tool_result(
     arguments: JsonObject,
     principal: Principal,
     session: AsyncSession,
+    notice_owner: str | None = None,
 ) -> JsonObject:
     if arguments.keys() - {
         'draft_ids',
@@ -1861,7 +1863,11 @@ async def _queue_approved_reply_sequence_tool_result(
             message="Every draft_id and continues_sequence_id must be a UUID",
         )
 
-    service = QueueApprovedReplySequenceService(SqlReplySequenceWriter(session))
+    writer = (
+        SqlReplySequenceWriter(session, notice_owner=notice_owner)
+        if notice_owner else SqlReplySequenceWriter(session)
+    )
+    service = QueueApprovedReplySequenceService(writer)
     try:
         queued = await service.execute(
             QueueApprovedReplySequenceCommand(

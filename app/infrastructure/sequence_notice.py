@@ -6,13 +6,15 @@ Never lease a sending row to another sender, even after a crash.
 
 import hashlib
 import os
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session
 
 from app.application.telegram_ack import clean_success, text_receipt_matches
 from app.core.config import Settings
@@ -30,6 +32,31 @@ ACTION = "reply_sequence_owner_notice"
 KEY = "reply_sequence"
 WORKSPACE = "mark-personal"
 Factory = async_sessionmaker[AsyncSession]
+C6 = "gate-1008-c6-once"
+C6_SLOT = uuid5(NAMESPACE_URL, "https://github.com/markmalina/gate/issues/722/c6-once")
+C6Guard = Callable[[AsyncSession, UUID, tuple[str, int], object], Awaitable[bool]]
+# Production runs the webhook and worker in one process. A restart or a
+# separate process fails closed. Never reconstruct a wake-up from history.
+_wake: tuple[UUID, float] | None = None
+
+
+def _after_commit(session: Session, key: UUID, until: int) -> None:
+    outer = session.get_transaction()
+    if outer is None or session.in_nested_transaction():
+        return
+
+    def wake(committed: Session) -> None:
+        global _wake
+        if committed.get_transaction() is outer and not committed.in_nested_transaction():
+            _wake = key, until
+
+    event.listen(session, "after_commit", wake, once=True)
+
+
+def _trial_key() -> UUID | None:
+    if _wake and datetime.now(UTC).timestamp() < _wake[1]:
+        return _wake[0]
+    return None
 
 
 def generation() -> str | None:
@@ -69,11 +96,24 @@ async def record_stop(session: AsyncSession, draft: ReplyDraft, reason: str) -> 
     sequence = meta.get("id")
     if not isinstance(sequence, str):
         return
+    key = notice_key(draft.account_id, sequence)
     enabled = generation() == meta["notice_generation"]
+    extra: dict[str, Any] = {}
+    if meta["notice_generation"] == C6:
+        if reason != "recipient_replied" or meta.get("position") != 1:
+            return
+        until = meta.get("notice_until")
+        if not isinstance(until, int):
+            return
+        extra = {"until": until, "event": meta.get("stop_event_ref")}
+        enabled = generation() is None and datetime.now(UTC).timestamp() < until
+        if enabled:
+            _after_commit(session.sync_session, key, until)
     await session.execute(insert(AuditLog).values(
-        id=notice_key(draft.account_id, sequence), actor="gate", action=ACTION,
+        id=key, actor="gate", action=ACTION,
         account_id=draft.account_id, project_id=draft.project_id,
         metadata_={
+            **extra,
             "owner": meta.get("notice_owner"),
             "sequence": sequence, "generation": meta["notice_generation"],
             "state": "pending" if enabled else "disabled", "attempts": 0,
@@ -110,7 +150,10 @@ async def add_notice_status(
     for row in rows:
         meta = row.metadata_
         state = meta["state"]
-        if state == "pending" and meta.get("generation") != generation():
+        if state == "pending" and meta.get("generation") == C6:
+            if generation() or _trial_key() != row.id:
+                state = "disabled"
+        elif state == "pending" and meta.get("generation") != generation():
             state = "disabled"
         if state == "sending" and meta["started"] < datetime.now(UTC).timestamp() - 120:
             state = "unknown"
@@ -179,12 +222,13 @@ async def render(
 
 
 async def claim(
-    factory: Factory, active: str,
+    factory: Factory, active: str, *, key: UUID | None = None,
 ) -> tuple[UUID, tuple[str, int], str] | None:
     async with factory.begin() as session:
         now = datetime.now(UTC)
         data = AuditLog.metadata_
         row = await session.scalar(select(AuditLog).where(
+            *((AuditLog.id == key,) if key is not None else ()),
             AuditLog.action == ACTION, AuditLog.account_id == TELEGRAM_MARK_RU_ACCOUNT_ID,
             data["state"].as_string() == "pending",
             data["generation"].as_string() == active,
@@ -214,13 +258,25 @@ async def claim(
         return row.id, binding, message
 
 
-async def dispatch_notice(factory: Factory, telegram: TelegramClient, settings: Settings) -> None:
+async def dispatch_notice(
+    factory: Factory, telegram: TelegramClient, settings: Settings,
+    *, trial_guard: C6Guard | None = None,
+) -> None:
+    global _wake
     active = generation()
+    key = _trial_key() if active is None and trial_guard is not None else None
+    trial = key is not None
+    if key is not None:
+        active = C6
     if not (active and settings.gate_send_enabled and settings.gate_account_ru_send_enabled
             and settings.gate_workspace_id == WORKSPACE
             and settings.telegram_bot_username == "gate_m_bot"):
         return
-    item = await claim(factory, active)
+    try:
+        item = await claim(factory, active, key=key)
+    finally:
+        if trial:
+            _wake = None
     if not item:
         return
     identifier, binding, message = item
@@ -232,7 +288,11 @@ async def dispatch_notice(factory: Factory, telegram: TelegramClient, settings: 
         live = await telegram.get_business_connection(business_connection_id=binding[0])
         async with factory() as session:
             current = await owner_binding(session)
-        if current == binding and matches(live, binding) and generation() == active:
+            allowed = not trial
+            if trial and trial_guard is not None:
+                allowed = await trial_guard(session, identifier, binding, live)
+        if (allowed and current == binding and matches(live, binding)
+                and generation() == (None if trial else active)):
             started = True
             response = await telegram.send_message(chat_id=str(binding[1]), text=message)
             result = response.get("result")
@@ -257,6 +317,6 @@ async def dispatch_notice(factory: Factory, telegram: TelegramClient, settings: 
             return
         now = datetime.now(UTC).timestamp()
         meta = {**row.metadata_, "state": state, "receipt": receipt, "finished": now}
-        if wait and meta["attempts"] < 3:
+        if wait and meta["attempts"] < 3 and not trial:
             meta.update(state="pending", after=now + wait)
         row.metadata_ = meta
