@@ -706,3 +706,55 @@ async def test_duplicate_only_page_before_new_match_does_not_end_the_scan():
     last = await read(telegram, cursor=repeated.next_cursor)
     assert last.coverage == "telegram_changed" and not last.next_cursor
     assert [tokens().decode(card.peer_ref)["peer"] for card in last.items] == [20004]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_catalog_first_match_after_rename_and_move(extended, legacy):
+    main = catalog_segment(0, 2, 2, 1, final=True)
+    archive = catalog_segment(0, 3, 3, 0, final=True)
+    for user in archive.users:
+        user.first_name = "needle"
+    for entry in archive.dialogs:
+        entry.folder_id = 1
+    telegram = Telegram(main, archive)
+    page = await read(telegram, query="needle", continue_scan=extended)
+    assert [tokens().decode(card.peer_ref)["peer"] for card in page.items] == [20001]
+    cursor = page.next_cursor
+    if legacy:
+        # Old cursors can't tell which prior cards were already returned.
+        data = tokens().decode(cursor)
+        data.pop("unmatched", None)
+        cursor = tokens().encode(data)
+    found = []
+    while cursor:
+        assert len(cursor) <= 32000
+        page = await read(telegram, cursor=cursor, page_size=1)
+        assert page.coverage == "telegram_changed"
+        found.extend((tokens().decode(card.peer_ref)["peer"], card.folder) for card in page.items)
+        cursor = page.next_cursor
+    assert found == ([(20002, "archive")] if legacy else [(20000, "archive"), (20002, "archive")])
+    assert [r.folder_id for r in telegram.requests] == [0, 1]
+
+
+@pytest.mark.anyio
+async def test_catalog_first_match_survives_resort_and_resume():
+    # Lower IDs arrive after higher ones. Move both a previously matched
+    # and a previously filtered peer to the archive after a full window.
+    pages = [catalog_segment(i, 50, 400, 399, final=i == 0) for i in range(350, -1, -50)]
+    archive = catalog_segment(398, 2, 2, 398, final=True)
+    archive.users[1].first_name = "needle"
+    telegram = Telegram(*pages, archive)
+    page = await read(telegram, query="needle", continue_scan=True)
+    assert [tokens().decode(card.peer_ref)["peer"] for card in page.items] == [20399]
+    for _ in range(7):
+        assert len(page.next_cursor) <= 32000
+        page = await read(telegram, cursor=page.next_cursor)
+        assert not page.items
+    assert page.coverage == "scan_limit" and len(page.resume_cursor) <= 32000
+    last = await read(telegram, cursor=page.resume_cursor)
+    assert last.coverage == "telegram_changed" and last.scanned_total == 402
+    assert [tokens().decode(card.peer_ref)["peer"] for card in last.items] == [20398]
+    assert not last.next_cursor and not last.resume_cursor
+    assert [r.folder_id for r in telegram.requests] == [0] * 8 + [1]

@@ -391,6 +391,30 @@ def _mark_changed(
         state["coverage"] = "telegram_changed"
 
 
+def _unmatched_peers(state: dict[str, Any]) -> set[int]:
+    # Older cursors only recorded visits. Never assume that a card wasn't
+    # returned when the mask is absent or an older worker grew the seen set.
+    saved = state.pop("unmatched", None)
+    if saved is None or saved[0] != len(state["seen"]):
+        return set()
+    mask = base64.b64decode(saved[1], validate=True)
+    return {
+        peer for index, peer in enumerate(state["seen"])
+        if mask[index // 8] & (1 << (index % 8))
+    }
+
+
+def _save_unmatched(state: dict[str, Any], unmatched: set[int]) -> None:
+    # One bit per sorted peer in the sealed cursor, no second list of IDs.
+    if unmatched:
+        count = len(state["seen"])
+        mask = bytearray((count + 7) // 8)
+        for index, peer in enumerate(state["seen"]):
+            if peer in unmatched:
+                mask[index // 8] |= 1 << (index % 8)
+        state["unmatched"] = [count, base64.b64encode(mask).decode()]
+
+
 async def _scan(
     client: Any, state: dict[str, Any], *, owner_id: int, by_id: int | None, bot_id: int | None,
     group_peer_id: int | None, include_channel_names: bool,
@@ -435,17 +459,20 @@ async def _scan(
         if isinstance(item, (types.Message, types.MessageService))
     } if filters.get("owner_view") else {}
     seen = set(state["seen"])
+    unmatched = _unmatched_peers(state)
     for row in rows:
         peer_id = utils.get_peer_id(row.peer)
         if peer_id in seen:
             overlap = folder_id == 1 and offset is None and peer_id in state["seen"]
             _mark_changed(state, "archive_overlap" if overlap else "duplicate_peer")
-            continue
+            if peer_id not in unmatched:
+                continue
         entity = entities.get(peer_id)
         if entity is None:
             _mark_changed(state, "missing_entity")
             continue
         seen.add(peer_id)
+        unmatched.add(peer_id)
         kind = _classify(entity, owner_id)
         if kind is None or (filters["kind"] is not None and kind != filters["kind"]):
             continue
@@ -467,9 +494,11 @@ async def _scan(
                 kind, entity, latest, include_channel_names=include_channel_names,
             ))
         state["pending"].append(pending)
+        unmatched.remove(peer_id)
     progressed = len(seen) > len(state["seen"])
     stall = state.pop("stall", None)
     state["seen"] = sorted(seen)
+    _save_unmatched(state, unmatched)
     # Old v1 cursors did not track the number consumed in each folder.
     # Only the archive of a combined scan has an unknown starting count.
     if not extended and not state.get("folder_count"):
