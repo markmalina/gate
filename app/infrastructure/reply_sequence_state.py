@@ -442,6 +442,13 @@ async def sequence_progress(
     return ignored_messages, ignored_receipts, previous_finished_at
 
 
+def receipt_status(attempt: SendAttempt) -> str:
+    """Match Stop and continuation checks without changing the durable send fence."""
+    if attempt.status == "sent" and (not attempt.provider_message_id or not attempt.finished_at):
+        return "unknown"
+    return attempt.status
+
+
 async def scoped_sequence_status(
     session: AsyncSession, *, scope: AccessScope, task_id: UUID, principal_subject: str | None,
 ) -> list[dict[str, Any]]:
@@ -477,7 +484,8 @@ async def scoped_sequence_status(
         if metadata.get("stop_reason") or metadata.get("state") in ("stopped", "cancelled"):
             group.update(state="stopped", stop_reason=metadata.get("stop_reason")
                          or metadata.get("error_code"))
-        if attempt is not None and attempt.status in ("unknown", "failed"):
+        state = receipt_status(attempt) if attempt is not None else metadata["state"]
+        if attempt is not None and state in ("unknown", "failed"):
             group.update(state="stopped", stop_reason=group["stop_reason"]
                          or attempt.error_code or "ambiguous_attempt")
         item = {
@@ -486,7 +494,7 @@ async def scoped_sequence_status(
             "stop_reason": metadata.get("stop_reason"),
             "dispatch_mode": metadata.get("dispatch_mode", "scheduled"),
             "scheduled_at": metadata.get("scheduled_at"),
-            "state": attempt.status if attempt else metadata["state"],
+            "state": state,
             "attempt_id": str(attempt.id) if attempt else None,
             "provider_message_id": attempt.provider_message_id if attempt else None,
             "error_code": attempt.error_code if attempt else metadata.get("error_code"),

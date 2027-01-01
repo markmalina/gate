@@ -2,7 +2,7 @@
 
 import hashlib
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
@@ -62,7 +62,12 @@ from app.infrastructure.dialog_snapshots import (
     require_saved_dialog_snapshot,
 )
 from app.infrastructure.reply_attempts import SqlAttemptRepository
-from app.infrastructure.reply_sequence_state import ScheduledBinding, sequence_peer, stop_sequences
+from app.infrastructure.reply_sequence_state import (
+    ScheduledBinding,
+    receipt_status,
+    sequence_peer,
+    stop_sequences,
+)
 from app.infrastructure.sequence_notice import failed_attempt
 from app.models.domain import (
     Account,
@@ -624,7 +629,7 @@ class SqlTelegramReplySender:
                 self._validate_attempt_binding(existing, context)
                 await self._validate_saved_payload_binding(existing, context)
                 replay = self._attempt_result(
-                    attempt=_snapshot_attempt(existing),
+                    attempt=self._replay_snapshot(existing, context),
                     context=context,
                     idempotent_replay=True,
                 )
@@ -828,7 +833,7 @@ class SqlTelegramReplySender:
                     self._validate_attempt_binding(existing, current)
                     await self._validate_saved_payload_binding(existing, current)
                     replay = self._attempt_result(
-                        attempt=_snapshot_attempt(existing),
+                        attempt=self._replay_snapshot(existing, current),
                         context=current,
                         idempotent_replay=True,
                     )
@@ -1091,7 +1096,7 @@ class SqlTelegramReplySender:
             self._validate_attempt_binding(concurrent, context)
             await self._validate_saved_payload_binding(concurrent, context)
             return self._attempt_result(
-                attempt=_snapshot_attempt(concurrent),
+                attempt=self._replay_snapshot(concurrent, context),
                 context=context,
                 idempotent_replay=True,
             )
@@ -1497,6 +1502,8 @@ class SqlTelegramReplySender:
             )
         if package.receipt_json:
             self._media_receipts[package.id] = deepcopy(package.receipt_json)
+        else:
+            self._media_receipts.pop(package.id, None)
         return {
             "package_id": package.id,
             "package_sha256": package.package_sha256,
@@ -2299,6 +2306,27 @@ class SqlTelegramReplySender:
         if self._session.in_transaction():
             raise RuntimeError("Telegram provider I/O inside database transaction")
 
+    def _replay_snapshot(
+        self, attempt: SendAttempt, context: _SendContextSnapshot,
+    ) -> _AttemptSnapshot:
+        snapshot = _snapshot_attempt(attempt)
+        package = context.media
+        if (
+            attempt.status == "sent" and snapshot.status == "unknown"
+            and attempt.finished_at is None and package is not None
+            and "context_snapshot" not in package["snapshot"]
+        ):
+            from app.application.reply_receipt import _bound_media
+
+            # Pre-snapshot media used an exact package receipt, without a finish time.
+            # Only the existing binding check may corroborate this historical row.
+            proof = self._media_receipts.get(package["package_id"])
+            if isinstance(proof, dict) and "attempt_id" not in proof:
+                historical = replace(snapshot, status=attempt.status)
+                if _bound_media(historical, context, proof) is not None:
+                    return historical
+        return snapshot
+
     def _attempt_result(
         self,
         *,
@@ -2322,7 +2350,7 @@ def _snapshot_attempt(attempt: SendAttempt) -> _AttemptSnapshot:
         project_id=attempt.project_id,
         account_label=attempt.account_label,
         target_chat_id=attempt.target_chat_id,
-        status=attempt.status,
+        status=receipt_status(attempt),
         provider_message_id=attempt.provider_message_id,
         error_code=attempt.error_code,
         error_detail=attempt.error_detail,

@@ -506,3 +506,30 @@ async def test_actual_prepare_refusal_keeps_original_error_without_private_conte
                 reader.assert_not_awaited()
             else:
                 reader.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_media_replay_forgets_a_receipt_missing_on_the_next_read():
+    from app.infrastructure.reply_sends import SqlTelegramReplySender
+    from app.models.reply_media import ReplyMediaPackage
+
+    from test_reply_media_transport import MediaTelegram, prepared
+
+    async with _postgres_sessions() as sessions:
+        seed = await _seed_reply(sessions)
+        _, command = await prepared(sessions, seed)
+        telegram = MediaTelegram()
+        async with sessions() as session:
+            sender = SqlTelegramReplySender(
+                session=session, telegram=telegram, settings=_settings()
+            )
+            package = await session.scalar(select(ReplyMediaPackage))
+            package.receipt_json = {"provider_message_ids": ["742"]}
+            await session.flush()
+            await sender._load_context_snapshot(command, for_update=False)
+            assert sender._media_receipts[package.id] == package.receipt_json
+            package.receipt_json = {}
+            await session.flush()
+            await sender._load_context_snapshot(command, for_update=False)
+            assert package.id not in sender._media_receipts
+            assert telegram.calls == []
