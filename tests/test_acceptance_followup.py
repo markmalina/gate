@@ -397,6 +397,9 @@ async def test_new_pair_once_and_one_notice(scenario, separate, trial):  # noqa:
             (ledger._id("result", fresh[0]), "attempt", str(uuid4())),
             (ledger._id("projected", fresh[1]), "attempt", str(uuid4())),
             (ledger._id("notice", target), "plan", "c" * 64),
+            (ledger._id("notice", target), "owner", "d" * 64),
+            (run._proposal_id(pending.plan.fingerprint()), "drafts",
+             ",".join(str(k) for k in reversed(fresh))),
             (ledger._id("notice_result", target), "attempt", str(uuid4())),
             (ledger._id("notice_result", target), "provider_message_id", "0"),
         ]:
@@ -408,6 +411,17 @@ async def test_new_pair_once_and_one_notice(scenario, separate, trial):  # noqa:
             assert (await reader.diagnostics()).endswith(" d2_pair=reconcile c6_slot=used")
             async with factory.begin() as s:
                 (await s.get(AuditLog, key)).metadata_ = original
+        async with factory.begin() as s:
+            delivered = (await s.scalars(select(Message).where(
+                Message.text == synthetic_text(target, 2),
+                Message.direction == "outbound",
+            ))).one()
+            delivered.text = "changed"
+        assert (await reader.diagnostics()).endswith(" d2_pair=reconcile c6_slot=used")
+        async with factory.begin() as s:
+            await s.execute(update(Message).where(
+                Message.direction == "outbound", Message.text == "changed",
+            ).values(text=synthetic_text(target, 2)))
         assert (await reader.diagnostics()).endswith(good + "used")
     else:
         assert "d2_pair=" not in await reader.diagnostics()

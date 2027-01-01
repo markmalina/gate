@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import Context
 from uuid import UUID
 
-from sqlalchemy import and_, func, select, text
+from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.acceptance_plan import (
@@ -16,9 +16,10 @@ from app.application.acceptance_plan import (
     REVIEW_SECONDS,
     TASK,
     AdmissionDenied,
+    digest,
     require,
 )
-from app.application.acceptance_trial import MAX_TEXTS, render_trial
+from app.application.acceptance_trial import MAX_TEXTS, render_trial, synthetic_text
 from app.application.reply_sends import ReplySendError
 from app.core.config import Settings
 from app.core.mcp_security import Principal
@@ -33,10 +34,12 @@ from app.infrastructure.acceptance_text import _guards, _Owner, _pair, _read, ch
 from app.infrastructure.reply_sends import SqlTelegramReplySender
 from app.infrastructure.sequence_notice import C6_SLOT
 from app.models.domain import (
+    DEFAULT_PROJECT_ID,
     TELEGRAM_MARK_BY_ACCOUNT_ID,
     TELEGRAM_MARK_RU_ACCOUNT_ID,
     AuditLog,
     Conversation,
+    Message,
     ReplyDraft,
     ReplyTask,
     SendAttempt,
@@ -156,7 +159,53 @@ async def _progress(session: AsyncSession, decision: AuditLog, binding: AuditLog
     return incomplete or "approved_texts_confirmed"
 
 
-async def _pair_receipt(session: AsyncSession, offer: AuditLog) -> str:
+async def _pair_projections(
+    session: AsyncSession, drafts: str, pair: dict[UUID, _Owner],
+) -> bool:
+    """Check both persisted messages in the reviewed order, without returning their text."""
+    ru = TELEGRAM_MARK_RU_ACCOUNT_ID
+    sender, recipient = pair[ru], str(pair[TELEGRAM_MARK_BY_ACCOUNT_ID].identity)
+    keys = [UUID(key) for key in drafts.split(",")]
+    rows = (await session.execute(
+        select(
+            SendAttempt.reply_draft_id, SendAttempt.reply_task_id, SendAttempt.conversation_id,
+            Message.telegram_message_id,
+        )
+        .select_from(SendAttempt)
+        .join(Message, and_(
+            Message.account_id == SendAttempt.account_id,
+            Message.project_id == SendAttempt.project_id,
+            Message.chat_id == SendAttempt.target_chat_id,
+            Message.business_connection_id == SendAttempt.business_connection_id,
+            Message.payload["_gate_send_attempt_id"].as_string() == cast(SendAttempt.id, String),
+        ))
+        .where(
+            SendAttempt.reply_draft_id.in_(keys),
+            SendAttempt.account_id == ru,
+            SendAttempt.project_id == DEFAULT_PROJECT_ID,
+            SendAttempt.target_chat_id == recipient,
+            SendAttempt.business_connection_id == sender.connection,
+            Message.source == "gate-approved-draft",
+            Message.direction == "outbound",
+            Message.sender_id == str(sender.identity),
+            Message.telegram_message_id > 0,
+            cast(Message.telegram_message_id, String) == SendAttempt.provider_message_id,
+            or_(*(and_(
+                SendAttempt.reply_draft_id == key,
+                Message.text == synthetic_text(D2_PAIR, position),
+            ) for position, key in enumerate(keys, 1))),
+        ).limit(3)
+    )).all()
+    return (
+        len(rows) == 2 and {r[0] for r in rows} == set(keys)
+        and len({(r[1], r[2]) for r in rows}) == 1
+        and len({r[3] for r in rows}) == 2
+    )
+
+
+async def _pair_receipt(
+    session: AsyncSession, offer: AuditLog, pair: dict[UUID, _Owner],
+) -> str:
     """Verify the isolated run without reconstructing its capability or contacting Telegram."""
     incomplete = "reconcile"
     review = offer.metadata_.get("plan")
@@ -175,6 +224,7 @@ async def _pair_receipt(session: AsyncSession, offer: AuditLog) -> str:
         and proposal.metadata_.get("assignment") == str(D2_PAIR)
         and notice and _event(notice, "notice")
         and notice.metadata_.get("plan") == decision.metadata_.get("plan")
+        and notice.metadata_.get("owner") == digest(pair[TELEGRAM_MARK_RU_ACCOUNT_ID].identity)
         and result and _event(result, "notice_sent")
     ):
         return incomplete
@@ -194,6 +244,8 @@ async def _pair_receipt(session: AsyncSession, offer: AuditLog) -> str:
     except ValueError:
         return incomplete
     if await _progress(session, decision, binding) != "approved_texts_confirmed":
+        return incomplete
+    if not await _pair_projections(session, drafts, pair):
         return incomplete
     return "texts_and_notice_confirmed"
 
@@ -356,7 +408,7 @@ class TrialSupervisor:
                 offer = await session.get(AuditLog, ledger._id("offer", D2_PAIR))
                 if offer is not None:
                     task = D2_PAIR
-                    outcome = await _pair_receipt(session, offer)
+                    outcome = await _pair_receipt(session, offer, pair)
                     slot = "unused" if await session.get(AuditLog, C6_SLOT) is None else "used"
                     state += f" d2_pair={outcome} c6_slot={slot}"
                 halt = await session.get(AuditLog, ledger._id("halt", task))
