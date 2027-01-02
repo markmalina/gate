@@ -9,8 +9,8 @@ log = logging.getLogger(__name__)
 
 
 def _pin_map(rows: list[Any], folder: int) -> dict[int, int] | None:
-    from telethon import utils
-    from telethon.tl import types
+    from telethon import utils  # type: ignore[import-untyped]
+    from telethon.tl import types  # type: ignore[import-untyped]
 
     pins: dict[int, int] = {}
     for row in rows:
