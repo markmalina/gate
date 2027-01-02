@@ -768,7 +768,7 @@ async def read_dialog_catalog(
     extended = state["purpose"] == "ru-dialog-page-v2"
     resume = (extended and has_next and not verifying and not state["pending"]
               and state["scanned"] == SCAN_LIMIT)
-    coverage = "more" if verifying else state["coverage"]
+    coverage: Coverage = "more" if verifying else state["coverage"]
     if resume and coverage == "more":
         coverage = "scan_limit"
     if not has_next and coverage == "more":
