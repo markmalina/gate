@@ -914,8 +914,72 @@ def test_optional_match_mask_preserves_cursor_capacity(resume):
     assert restored["previous"] == (3600 if resume else 3200)
     assert restored["scanned"] == (0 if resume else 400)
     assert "unmatched" in state and "unmatched" not in restored
+    state["archive_seen"] = state["unmatched"]
+    assert codec.decode(_seal(state, codec, resume)) == codec.decode(original)
 
     state["seen"] = sorted(ids)
     _save_unmatched(state, set(ids))
     with pytest.raises(CommandRuntimeError, match="dialog_cursor_capacity"):
         _seal(state, codec, resume)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_combined_archive_repeat_across_slices_keeps_last_match(extended, shared):
+    telegram = Telegram(
+        catalog_segment(0 if shared else 7, 1, 1, -1, final=True),
+        catalog_segment(0, 1, 3, -1),
+        catalog_segment(0, 2, 3, -1),
+        catalog_segment(2, 1, 3, 2),
+    )
+    page = await read(telegram, query="needle", continue_scan=extended)
+    for _ in range(2):
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.next_cursor and page.scanned == 4 and not page.items
+    assert tokens().decode(page.next_cursor)["folder_count"] == 2
+    last = await read(telegram, cursor=page.next_cursor)
+    assert [tokens().decode(card.peer_ref)["peer"] for card in last.items] == [20002]
+    assert last.coverage == "telegram_changed" and last.scanned == 5
+    assert not last.next_cursor and not last.resume_cursor
+    assert [req.folder_id for req in telegram.requests] == [0, 1, 1, 1]
+
+
+@pytest.mark.anyio
+async def test_combined_archive_repeat_survives_resume():
+    telegram = Telegram(
+        *(catalog_segment(i, 50, 399, -1) for i in range(0, 350, 50)),
+        catalog_segment(350, 49, 399, -1, final=True),
+        catalog_segment(0, 1, 3, -1),
+        catalog_segment(0, 2, 3, -1),
+        catalog_segment(500, 1, 3, 500),
+    )
+    page = await read(telegram, query="needle", continue_scan=True)
+    for _ in range(8):
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.resume_cursor and page.scanned_total == 400
+    page = await read(telegram, cursor=page.resume_cursor)
+    assert page.next_cursor and page.scanned_total == 402
+    last = await read(telegram, cursor=page.next_cursor)
+    assert [tokens().decode(card.peer_ref)["peer"] for card in last.items] == [20500]
+    assert last.coverage == "telegram_changed" and last.scanned_total == 403
+    assert not last.next_cursor and not last.resume_cursor
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [False, True])
+async def test_combined_archive_pages_count_shared_peer_once_in_each_folder(extended):
+    # The second archive page shares a peer with main only. Its first visit
+    # here counts towards the archive bound, without emitting a second card.
+    telegram = Telegram(
+        catalog_segment(0, 1, 1, 0, final=True),
+        catalog_segment(1, 1, 2, -1),
+        catalog_segment(0, 1, 2, 0),
+    )
+    first = await read(telegram, query="needle", continue_scan=extended)
+    assert len(first.items) == 1
+    page = await read(telegram, cursor=first.next_cursor)
+    last = await read(telegram, cursor=page.next_cursor)
+    assert last.coverage == "telegram_changed" and not last.items
+    assert not last.next_cursor and not last.resume_cursor
+    assert len(telegram.requests) == 3
