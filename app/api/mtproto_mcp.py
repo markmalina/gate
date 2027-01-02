@@ -45,6 +45,7 @@ DETAILS = {
                      "approval with confirm_publication=true. On uncertainty never retry or "
                      "switch routes. Poll gate_story_result.",
     "story_result": "Read the original Story receipt by account, route and operation_id. "
+                    "For RU MTProto public videos also read own active stories or archive. "
                     "Never publishes. Unknown is not permission to repeat.",
     "saved": "Select your Saved Messages directly. Use peer_ref for reading, search or writing.",
     "saved_list": "List Saved Messages. For lookup_required use saved then attachment "
@@ -152,7 +153,7 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
         if op in STORIES:
             tool["description"] = "Telegram Stories. Select RU or BY and route. " + hint
             tool["annotations"]["destructiveHint"] = execute
-            tool["annotations"]["openWorldHint"] = op != "story_result"
+            tool["annotations"]["openWorldHint"] = True
             tool["annotations"]["readOnlyHint"] = op in {"story_check", "story_result"}
         if "files" in schema["properties"]:
             work_file_tool(tool)
