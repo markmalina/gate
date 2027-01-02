@@ -256,6 +256,11 @@ def _seal(state: dict[str, Any], tokens: RxTokens, resume: bool) -> str:
             state["previous"] += state["scanned"]
             state["scanned"] = 0
     token = tokens.encode(state)
+    if len(token) > 32000 and "archive_seen" in state:
+        # Keep the original cursor capacity and first-match information.
+        # An absent mask falls back to counting only proven local repeats.
+        state = {key: value for key, value in state.items() if key != "archive_seen"}
+        token = tokens.encode(state)
     if len(token) > 32000 and "unmatched" in state:
         # Preserve the old capacity and conservative duplicate handling.
         # Reuse the packed state so a resume window is counted only once.
@@ -420,10 +425,9 @@ def _archive_summary(
     )
 
 
-def _unmatched_peers(state: dict[str, Any]) -> set[int]:
-    # Older cursors only recorded visits. Never assume that a card wasn't
-    # returned when the mask is absent or an older worker grew the seen set.
-    saved = state.pop("unmatched", None)
+def _read_mask(state: dict[str, Any], key: str) -> set[int]:
+    # Older workers may omit the mask or grow the sorted set without updating it.
+    saved = state.pop(key, None)
     if saved is None or saved[0] != len(state["seen"]):
         return set()
     mask = base64.b64decode(saved[1], validate=True)
@@ -433,15 +437,19 @@ def _unmatched_peers(state: dict[str, Any]) -> set[int]:
     }
 
 
-def _save_unmatched(state: dict[str, Any], unmatched: set[int]) -> None:
+def _save_mask(state: dict[str, Any], key: str, peers: set[int]) -> None:
     # One bit per sorted peer in the sealed cursor, no second list of IDs.
-    if unmatched:
+    if peers:
         count = len(state["seen"])
         mask = bytearray((count + 7) // 8)
         for index, peer in enumerate(state["seen"]):
-            if peer in unmatched:
+            if peer in peers:
                 mask[index // 8] |= 1 << (index % 8)
-        state["unmatched"] = [count, base64.b64encode(mask).decode()]
+        state[key] = [count, base64.b64encode(mask).decode()]
+
+
+def _save_unmatched(state: dict[str, Any], unmatched: set[int]) -> None:
+    _save_mask(state, "unmatched", unmatched)
 
 
 async def _scan(
@@ -488,14 +496,14 @@ async def _scan(
         if isinstance(item, (types.Message, types.MessageService))
     } if filters.get("owner_view") else {}
     seen = set(state["seen"])
-    unmatched = _unmatched_peers(state)
+    unmatched = _read_mask(state, "unmatched")
     peer_ids: list[int] = [utils.get_peer_id(row.peer) for row in rows]
+    # Main and archive share card deduplication but have separate count bounds.
+    # Only the combined archive needs another bit per peer across pages.
+    combined_archive = folder_id == 1 and filters["folder"] == "all"
+    archive_seen = _read_mask(state, "archive_seen") if combined_archive else set()
     distinct = set(peer_ids)
-    # In a combined archive scan the saved IDs also include main. Only
-    # subtract repeats we can prove belong to the current folder.
-    if folder_id == 0 or filters["folder"] == "archive":
-        distinct.difference_update(seen)
-    repeats = len(peer_ids) - len(distinct)
+    repeats = len(peer_ids) - len(distinct - (archive_seen if combined_archive else seen))
     for row, peer_id in zip(rows, peer_ids, strict=True):
         if peer_id in seen:
             overlap = folder_id == 1 and offset is None and peer_id in state["seen"]
@@ -599,6 +607,8 @@ async def _scan(
             state["exhausted"] = True
         else:
             state["offset"] = next_offset
+            if combined_archive:
+                _save_mask(state, "archive_seen", (archive_seen | distinct) & seen)
     elif to_archive:
         state.update(folder="archive", offset=None, folder_count=0)
     else:
