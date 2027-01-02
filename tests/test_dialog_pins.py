@@ -143,3 +143,72 @@ async def test_pin_verification_cursor_rejects_changed_scope():
     with pytest.raises(CommandRuntimeError, match="dialog_cursor_invalid"):
         await read(telegram, cursor=page.next_cursor, owner_view=True)
     assert len(telegram.requests) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extended", [True, False])
+@pytest.mark.parametrize("case", [
+    "main", "main_extra", "archive", "both", "neither", "split", "top", "partial", "ordinary",
+])
+async def test_archive_only_holds_cards_until_membership_is_known(extended, case):
+    main, archived, ordinary = [], [], pinned(0)
+    if case in {"main", "main_extra", "both", "split", "top"}:
+        main = pinned().dialogs
+    if case in {"archive", "both", "split", "partial", "ordinary"}:
+        archived = pinned().dialogs
+    if case == "main_extra":
+        extra = catalog_segment(5, 1, 1, -1).dialogs[0]
+        extra.pinned = True
+        main.append(extra)
+    elif case == "split":
+        main.pop()
+        archived.pop(0)
+    elif case == "top":
+        main[0].top_message += 9
+    elif case == "partial":
+        archived.pop()
+    elif case == "ordinary":
+        ordinary = catalog_segment(5, 1, 1, -1, final=True)
+
+    telegram = PinTelegram(pinned(), pins(main), pins(archived), ordinary)
+    page = await read(telegram, folder="archive", continue_scan=extended, page_size=1)
+    assert not page.items and page.next_cursor
+    for _ in range(3):
+        if not page.next_cursor:
+            break
+        held = tokens().decode(page.next_cursor)
+        assert not held["pending"] and held["exhausted"]
+        assert held["coverage"] == "telegram_changed" and "pin_check" not in held
+        page = await read(telegram, cursor=page.next_cursor, page_size=1)
+        assert page.catalog_rpc_count == 1 and page.scanned == 2
+    if case == "archive":
+        assert page.coverage == "more" and len(page.items) == 1
+        last = await read(telegram, cursor=page.next_cursor, page_size=1)
+        assert last.catalog_rpc_count == 0 and last.coverage == "complete"
+        assert not last.next_cursor and not last.resume_cursor
+        cards = page.items + last.items
+        assert [card.folder for card in cards] == ["archive", "archive"]
+        assert [tokens().decode(card.peer_ref)["peer"] for card in cards] == [20000, 20001]
+    else:
+        assert not page.next_cursor and not page.resume_cursor and not page.items
+        assert page.coverage == ("complete" if case in {"main", "main_extra"}
+                                 else "telegram_changed")
+    assert len(telegram.requests) <= 4
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("owner_view", [False, True])
+async def test_archive_only_preserves_initial_filters_and_metadata(owner_view):
+    source = pinned()
+    source.users[1].first_name = "needle"
+    telegram = PinTelegram(source, pins([]), pins(pinned().dialogs), pinned(0))
+    page = await read(
+        telegram, folder="archive", continue_scan=True, owner_view=owner_view, query="needle",
+    )
+    for _ in range(3):
+        assert page.next_cursor and not page.items
+        page = await read(telegram, cursor=page.next_cursor)
+    assert page.coverage == "complete" and len(page.items) == 1
+    assert tokens().decode(page.items[0].peer_ref)["peer"] == 20001
+    assert getattr(page.items[0], "display_name", None) == ("needle" if owner_view else None)
+    assert not page.next_cursor and not page.resume_cursor
