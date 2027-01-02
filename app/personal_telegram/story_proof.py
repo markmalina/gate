@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 from datetime import datetime
-from typing import Any
+from typing import TypedDict, cast
 from uuid import UUID
 
 from app.personal_telegram.command_scope import CommandRuntimeError, utc_now
@@ -13,7 +13,22 @@ from app.personal_telegram.ru_text_journal import RuTextJournal
 from app.personal_telegram.ru_text_telegram import TelegramRuText
 
 
-def candidate(item: Any, p: dict[str, Any], armed: datetime, known: object) -> bool:
+class Video(TypedDict):
+    width: int
+    height: int
+    duration: float
+    size: int
+    sha256: str
+
+
+class Story(TypedDict):
+    file: Video
+    caption: str
+    protect_content: bool
+    hours: int
+
+
+def candidate(item: object, p: Story, armed: datetime, known: object) -> bool:
     from telethon.tl import types  # type: ignore[import-untyped]
 
     if not isinstance(item, types.StoryItem) or item.min or item.edited or item.fwd_from:
@@ -41,8 +56,8 @@ def candidate(item: Any, p: dict[str, Any], armed: datetime, known: object) -> b
 
 
 async def observe(
-    tg: TelegramRuText, owner: int, p: dict[str, Any], armed: datetime, known: object,
-) -> dict[str, Any]:
+    tg: TelegramRuText, owner: int, p: Story, armed: datetime, known: object,
+) -> dict[str, object]:
     from telethon.tl import functions, types
 
     if tg.owner_id != owner:
@@ -60,13 +75,16 @@ async def observe(
         if not isinstance(bundle.peer, types.PeerUser) or bundle.peer.user_id != owner:
             raise CommandRuntimeError("story_account_mismatch")
         items = bundle.stories
+        if isinstance(items, list) and not items:
+            # Empty now does not prove a story was never published or later deleted.
+            return {"source": source, "status": "unconfirmed", "active_empty": True}
     matches = [i for i in items if candidate(i, p, armed, known)]
     if len(matches) != 1:
         return {"source": source, "status": "ambiguous" if matches else "unconfirmed"}
     item = matches[0]
     doc = item.media.document
     f = p["file"]
-    proof = dict(source=source, status="metadata_only")
+    proof: dict[str, object] = dict(source=source, status="metadata_only")
     if doc.size != f["size"] or not 0 < doc.size <= 30_000_000:
         return proof
     digest = hashlib.sha256()
@@ -103,7 +121,7 @@ async def verify(
     try:
         async with asyncio.timeout(25):
             evidence = await admission.run(lambda: connect(
-                lambda tg: observe(tg, owner, p, armed, receipt.get("story_id"))
+                lambda tg: observe(tg, owner, cast(Story, p), armed, receipt.get("story_id"))
             ))
     except CommandRuntimeError:
         raise
