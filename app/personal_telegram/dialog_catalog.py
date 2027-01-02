@@ -14,6 +14,7 @@ from typing import Any, Literal
 from pydantic import AwareDatetime, Field, ValidationError, field_validator, model_validator
 
 from app.personal_telegram.command_scope import CommandRuntimeError
+from app.personal_telegram.dialog_pins import _check_pins
 from app.personal_telegram.group_telegram import TelegramOwnerGroup
 from app.personal_telegram.rx_contract import RX, RxInput
 from app.personal_telegram.rx_operations import RxTokens
@@ -456,65 +457,6 @@ def _save_unmatched(state: dict[str, Any], unmatched: set[int]) -> None:
     _save_mask(state, "unmatched", unmatched)
 
 
-async def _check_pins(client: Any, state: dict[str, Any]) -> None:
-    """One read per continuation. Never emit cards from corroborating reads."""
-    from telethon import utils
-    from telethon.tl import functions, types
-
-    phase = state.pop("pin_check")
-    log = logging.getLogger(__name__)
-    if phase == "ordinary":
-        result = await client(functions.messages.GetDialogsRequest(
-            offset_date=None, offset_id=0, offset_peer=types.InputPeerEmpty(),
-            limit=1, hash=0, exclude_pinned=True, folder_id=1,
-        ))
-        if isinstance(result, types.messages.Dialogs) and result.dialogs == []:
-            log.info("dialog_catalog_pins confirmed_main_only")
-            state["coverage"] = "complete"
-        else:
-            log.warning("dialog_catalog_pins ordinary_unconfirmed")
-        return
-
-    response = await client(functions.messages.GetPinnedDialogsRequest(
-        folder_id=0 if phase == "main" else 1,
-    ))
-    if not isinstance(response, types.messages.PeerDialogs):
-        log.warning("dialog_catalog_pins invalid_response")
-        return
-    if phase == "archive":
-        if response.dialogs == []:
-            state["pin_check"] = "ordinary"
-        else:
-            archive = [r for r in response.dialogs if isinstance(r, types.Dialog)]
-            shared = {utils.get_peer_id(r.peer) for r in archive} & dict(state["main_pins"]).keys()
-            log.warning(
-                "dialog_catalog_pins archive_nonempty rows=%d shared=%d explicit=%d",
-                len(response.dialogs), len(shared), sum(r.folder_id == 1 for r in archive),
-            )
-        return
-
-    pins: dict[int, int] = {}
-    for row in response.dialogs:
-        # The archive shortcut itself is not a conversation.
-        if isinstance(row, types.DialogFolder) and row.folder.id == 1:
-            continue
-        if not isinstance(row, types.Dialog) or not row.pinned or row.folder_id not in (0, None):
-            log.warning("dialog_catalog_pins main_conflict")
-            return
-        peer = utils.get_peer_id(row.peer)
-        if peer in pins:
-            log.warning("dialog_catalog_pins main_duplicate")
-            return
-        pins[peer] = row.top_message
-    if pins and pins == dict(state["main_pins"]):
-        state["pin_check"] = "archive"
-    else:
-        log.warning(
-            "dialog_catalog_pins main_changed before=%d after=%d shared=%d",
-            len(state["main_pins"]), len(pins), len(pins.keys() & dict(state["main_pins"]).keys()),
-        )
-
-
 async def _scan(
     client: Any, state: dict[str, Any], *, owner_id: int, by_id: int | None, bot_id: int | None,
     group_peer_id: int | None, include_channel_names: bool,
@@ -698,7 +640,23 @@ async def _scan(
         state.update(folder="archive", offset=None, folder_count=0)
     else:
         state["exhausted"] = True
-        if check_pins:
+        if (
+            filters["folder"] == "archive" and offset is None
+            and isinstance(response, types.messages.Dialogs)
+            and 0 < len(rows) == len(response.dialogs)
+            and all(r.pinned and r.folder_id is None for r in rows)
+        ):
+            # Do not publish a card or peer reference for a main pin that
+            # Telegram also included in an otherwise empty archive.
+            if state["coverage"] == "more" and len(distinct) == len(rows):
+                state["archive_pins"] = [
+                    [p, r.top_message] for p, r in zip(peer_ids, rows, strict=True)
+                ]
+                state["held_archive"] = state["pending"]
+                state["archive_check"] = "main"
+            state.update(coverage="telegram_changed", pending=[], seen=[])
+            state.pop("unmatched", None)
+        elif check_pins:
             # A previous worker must see a terminal partial result on rollback.
             state["coverage"] = "telegram_changed"
             if not state["pending"]:
@@ -752,7 +710,7 @@ async def read_dialog_catalog(
     calls = 0
     # Drain each bounded Telegram page before fetching more. Newly active
     # dialogs cannot displace already observed entries from this snapshot.
-    if "pin_check" in state:
+    if "pin_check" in state or "archive_check" in state:
         await _check_pins(client, state)
         calls += 1
     elif not state["pending"] and not state["exhausted"]:
@@ -763,7 +721,7 @@ async def read_dialog_catalog(
         calls += 1
     pending = state["pending"][:query.page_size]
     state["pending"] = state["pending"][query.page_size:]
-    verifying = "pin_check" in state
+    verifying = "pin_check" in state or "archive_check" in state
     has_next = verifying or bool(state["pending"]) or not state["exhausted"]
     extended = state["purpose"] == "ru-dialog-page-v2"
     resume = (extended and has_next and not verifying and not state["pending"]
