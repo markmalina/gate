@@ -1079,7 +1079,7 @@
     "owner,agent,foreign": "9e2c6717cd99ef5350fe5f47c43b77d4d7cc413877445d83c76a3e10dfc7a965"
   },
   "tool/gate_story_result": {
-    "owner,agent,foreign": "b9d8f94fdc16a420d45229cd5c6793fb05a0da9c186a29f7e63217135efce257"
+    "owner,agent,foreign": "96cb270a0d64132ed6df85cda15ffbf546882b60971c26ccdfe9da869585fe42"
   },
   "tool/gate_watch_voice_submit": {
     "owner,agent,foreign": "839299a89f1a8c1ea33aa77bd096c1f5b8dccb5c2fd2c6d6efe78a08f4777f0b"
@@ -1087,7 +1087,7 @@
   "tools/list": {
     "disabled": "bc0acf0389e3a9286a1c44eecae9db2351c9e79649a31a147ae2f508c4bd3eb0",
     "legacy": "adf80a5ac044f1e5ceaa06618a7eb6bbe6c3411d17e67a3c614a10f38d95d2df",
-    "owner,agent,foreign": "2566843bba927b8d7cda06843353e4331a6bee526438576086e6327f0d342443",
+    "owner,agent,foreign": "a8117fbeb6c5cb13c8211690dbf5b694fb2bba7f44f95d78df9b9bb06463fde3",
     "read_only": "dc291b524befa83c251228b65914e14f80a005bcecafa9e9bd9e294e38fc4472"
   }
 }

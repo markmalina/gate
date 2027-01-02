@@ -285,3 +285,105 @@ def test_streaming_video_preparation(tmp_path):
     }
     with pytest.raises(ValueError):
         prepare(source, out)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["ack", "network", "rpc", "success"])
+async def test_ru_video_independent_evidence(journal, tmp_path, monkeypatch, failure):
+    from datetime import UTC, datetime, timedelta
+
+    from app.personal_telegram import story_proof
+    from telethon.errors import RPCError
+
+    raw = b"private-test"
+    now = datetime.now(UTC)
+    video = Upload("test.mp4", "video/mp4", hashlib.sha256(raw).hexdigest(), raw)
+    track = types.DocumentAttributeVideo(duration=3.5, w=1080, h=1920)
+    doc = types.Document(1, 1, b"", now, "video/mp4", len(raw), 1, [track])
+    item = types.StoryItem(44, now, now + timedelta(hours=24),
+                           types.MessageMediaDocument(document=doc),
+                           public=True, privacy=[types.PrivacyValueAllowAll()])
+    items = [item]
+
+    async def download(files, hosts, *, limit):
+        return [video]
+
+    monkeypatch.setattr(story_contract, "load_work_files", download)
+    monkeypatch.setattr(story_contract, "inspect_story", lambda *_: dict(
+        width=1080, height=1920, duration=3.5, codec="h264",
+    ))
+
+    class Client(Telegram):
+        body = raw
+        downloads = 0
+
+        async def upload_file(self, data, *, file_name):
+            return types.InputFile(1, 1, file_name, "test")
+
+        async def iter_download(self, file, *, request_size):
+            assert file is doc
+            self.downloads += 1
+            yield self.body
+
+        async def __call__(self, request):
+            assert isinstance(request.peer, types.InputPeerSelf)
+            if isinstance(request, functions.stories.CanSendStoryRequest):
+                return types.stories.CanSendStoryCount(1)
+            if isinstance(request, functions.stories.GetPeerStoriesRequest):
+                return types.stories.PeerStories(
+                    types.PeerStories(types.PeerUser(OWNER), items), [], [])
+            if isinstance(request, functions.stories.GetStoriesArchiveRequest):
+                return types.stories.Stories(len(items), items, [], [])
+            assert isinstance(request, functions.stories.SendStoryRequest)
+            assert bytes(request)
+            self.sent.append(True)
+            if failure == "network":
+                raise OSError("sensitive")
+            if failure == "rpc":
+                raise RPCError(request, "sensitive", 400)
+            ack = types.UpdateStoryID(44, request.random_id + int(failure == "ack"))
+            return SimpleNamespace(update=ack)
+
+    tg = Client()
+    session = Session("RU", OWNER, "test", tokens(), lambda _: b"s" * 32,
+                      tg.run, RuReadAdmission(), ())
+    async with store_for("RU", tmp_path, journal) as store:
+        args = dict(inputs("mtproto"), kind="video", audience="everyone", caption="",
+                    protect_content=False)
+        pre = await session.run("story_prepare", StoryPrepare(**args), store)
+        query = StoryResult(route="mtproto", operation_id=pre["operation_id"])
+
+        async def result():
+            return await session.run("story_result", query, store)
+
+        assert "verification" not in await result()
+        send = StoryExecute(**args, **approval(pre))
+        receipt = await session.run("story_execute", send, store)
+        assert receipt["error"] == {"ack": "story_ack_mismatch", "rpc": "story_rpc_400",
+                                    "network": "story_request_unknown", "success": None}[failure]
+        read = await result()
+        assert read["state"] == ("succeeded" if failure == "success" else "unknown")
+        assert read["verification"]["status"] == "verified"
+        assert read["verification"]["story_id"] == 44
+        assert read["verification"]["source"] == "active"
+        assert "sensitive" not in str(read)
+        assert await session.run("story_execute", send, store) == receipt
+        if failure == "ack":
+            items.append(item)
+            assert (await result())["verification"]["status"] == "ambiguous"
+            items.pop()
+            item.privacy.append(types.PrivacyValueDisallowUsers([99]))
+            assert (await result())["verification"]["status"] == "unconfirmed"
+            item.privacy.pop()
+            track.duration = 8.0
+            assert (await result())["verification"]["status"] == "unconfirmed"
+            track.duration = 3.5
+            assert tg.downloads == 1
+            tg.body = b"x" * len(raw)
+            assert (await result())["verification"]["status"] == "metadata_only"
+            tg.body = raw
+            monkeypatch.setattr(story_proof, "utc_now", lambda: now + timedelta(days=2))
+            assert (await result())["verification"]["source"] == "archive"
+            items.clear()
+            assert (await result())["verification"]["status"] == "unconfirmed"
+        assert tg.sent == [True]
