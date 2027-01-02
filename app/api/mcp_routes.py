@@ -13,7 +13,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.owner_tasks as owner_tasks
-from app.api import acceptance_entry, emoji_tools, mtproto_mcp, owner_bonus
+from app.api import acceptance_entry, emoji_tools, mtproto_mcp, owner_bonus, story_readiness
 from app.api import mcp_agent_specs as agent_specs
 from app.api import mcp_reply_specs as reply_specs
 from app.api import owner_tasks as owner_routes
@@ -231,6 +231,7 @@ async def _status_result(call: ToolCall) -> JsonObject:
     text = format_status_text(snapshot, calls_reasons)
     if call.trial_scope_hint is not None:
         text += f"\n- owner_trial_scope: {call.trial_scope_hint}"
+    text += await story_readiness.owner_sample(call)
     return _tool_result(snapshot, text, call.request_id)
 
 

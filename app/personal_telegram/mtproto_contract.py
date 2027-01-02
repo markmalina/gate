@@ -12,6 +12,7 @@ from app.personal_telegram.ru_history import HistoryQuery, InboxQuery
 from app.personal_telegram.ru_text_contract import TEXT_INPUTS, TextResult
 from app.personal_telegram.rx_contract import MediaSend, RxInput
 from app.personal_telegram.saved_messages_history import SavedGet, SavedList
+from app.personal_telegram.story_contract import STORIES
 
 PATH = "/gate-m/personal/mtproto"
 PREFIX = "gate_mtproto_"
@@ -87,5 +88,5 @@ WRITES: dict[str, type[BaseModel]] = {
     "media_execute": MediaExecute,
     "media_result": MediaResult,
 }
-INPUTS = {**READS, **WRITES}
-TOOLS = {PREFIX + key: key for key in INPUTS}
+INPUTS: dict[str, type[BaseModel]] = {**READS, **WRITES, **STORIES}
+TOOLS = {("gate_" if key in STORIES else PREFIX) + key: key for key in INPUTS}

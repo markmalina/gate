@@ -220,7 +220,8 @@ class BySender:
         async def use_by[T](action: Callable[[TelegramRuText], Awaitable[T]]) -> T:
             seconds = mtproto_large.SESSION_SECONDS if mtproto_large.extended() else 26
             connection = (self.connected(timeout=seconds)
-                          if name in {"media_execute", "media_result"} else self.connected())
+                          if name in {"media_execute", "media_result", "story_execute"}
+                          else self.connected())
             async with connection as client:
                 tg = TelegramRuText(
                     client, owner_id=owner, by_id=self.settings.gate_by_main_ru_user_id,
