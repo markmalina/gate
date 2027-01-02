@@ -71,6 +71,8 @@ from app.personal_telegram.ru_text_journal import RuTextJournal
 from app.personal_telegram.ru_text_telegram import TelegramRuText
 from app.personal_telegram.rx_operations import RxTokens
 from app.personal_telegram.saved_messages_history import SavedGet, SavedList, read_saved_history
+from app.personal_telegram.stories import run_story
+from app.personal_telegram.story_contract import StoryCheck
 
 
 @dataclass(frozen=True)
@@ -172,6 +174,9 @@ class Session:
                 rx_id=self.bot, file_hosts=self.hosts, video=family == "video",
             ).call(query)
         journal = RuTextJournal(store, tickets, random_key, scope)
+        if isinstance(query, StoryCheck):
+            return await run_story(query, self.owner, journal, self.connect,
+                                   self.admission, self.hosts)
         # Expose only opaque references resolvable by this same account and client.
         journal.result_routes = {namespace(route): route + "_result"
                                  for route in ("text", "media", "document", "video")}

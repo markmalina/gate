@@ -34,6 +34,9 @@ def extended() -> bool:
 def publish(receipt: Receipt) -> None:
     signal = _signal.get()
     if signal is not None and not signal.done():
+        if str(receipt.get("operation_id", "")).startswith("story_"):
+            signal.set_result({**receipt, "retry_after": 5, "next": "Poll gate_story_result."})
+            return
         signal.set_result({**receipt, "retry_after": 5,
                            "next": "Poll media_result with reconcile=true. Never resend."})
 
@@ -46,7 +49,7 @@ def _done(task: asyncio.Task[Receipt]) -> None:
 
 
 async def worker_call(name: str, action: Coroutine[Any, Any, Receipt]) -> Receipt:
-    if name not in {"media_execute", "media_result"}:
+    if name not in {"media_execute", "media_result", "story_execute"}:
         return await action
     signal: asyncio.Future[Receipt] = asyncio.get_running_loop().create_future()
     token = _signal.set(signal)

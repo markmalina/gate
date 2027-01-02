@@ -15,8 +15,11 @@ from app.api.personal_sender_mcp import sender_available
 from app.application.telegram_emoji import HINT, NAME
 from app.application.telegram_formatting import FormattingError, compile_text
 from app.core.config import Settings
+from app.core.config_profiles import BusinessSwitches
 from app.core.mcp_oauth import McpOAuthError, authenticate_mcp_oauth
+from app.infrastructure.business_stories import business_story
 from app.models.domain import TELEGRAM_MARK_BY_ACCOUNT_ID, TELEGRAM_MARK_RU_ACCOUNT_ID
+from app.personal_telegram.command_scope import CommandRuntimeError, personal_client_namespace
 from app.personal_telegram.dialog_catalog import DialogCard, DialogPage
 from app.personal_telegram.group_directory import GroupDirectoryPage
 from app.personal_telegram.mtproto_contract import INPUTS, PATH, READS
@@ -28,9 +31,21 @@ from app.personal_telegram.ru_history import HistoryPage, InboxPage
 from app.personal_telegram.rx_contract import valid_work_file_host
 from app.personal_telegram.saved_messages_history import SavedHistoryResult
 from app.personal_telegram.sender_contract import BY_SENDER_HEADER, BY_SENDER_ORIGIN, OWNER_SCOPE
+from app.personal_telegram.story_contract import STORIES, StoryCheck
 from app.services.telegram import TelegramClient
 
 DETAILS = {
+    "story_check": "Check current story permission or quota only. Nothing is uploaded.",
+    "story_prepare": "Prepare one photo or video. Show the original file, exact account, route, "
+                     "caption, protection, hours and audience. Business cannot select viewers. "
+                     "Use MTProto for restricted audiences. Never execute without explicit "
+                     "owner approval of this exact preview.",
+    "story_execute": "PUBLISH a Telegram Story only after the owner has explicitly approved "
+                     "the displayed preview. Repeat its exact fields, file, operation_id and "
+                     "approval with confirm_publication=true. On uncertainty never retry or "
+                     "switch routes. Poll gate_story_result.",
+    "story_result": "Read the original Story receipt by account, route and operation_id. "
+                    "Never publishes. Unknown is not permission to repeat.",
     "saved": "Select your Saved Messages directly. Use peer_ref for reading, search or writing.",
     "saved_list": "List Saved Messages. For lookup_required use saved then attachment "
                   "with peer_ref and telegram_message_id as message_id.",
@@ -85,7 +100,9 @@ def enabled(settings: Settings, op: str) -> bool:
             and settings.gate_personal_ru_history_enabled
             and settings.gate_personal_ru_text_enabled):
         return False
-    if op.startswith("media_") and not settings.gate_personal_owner_media_tools_enabled:
+    if (op.startswith("media_") or op in STORIES) and not (
+        settings.gate_personal_owner_media_tools_enabled
+    ):
         return False
     return not op.endswith("_execute") or settings.gate_send_enabled
 
@@ -99,7 +116,9 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
         schema = INPUTS[op].model_json_schema()
         schema["properties"]["account"] = {"type": "string", "enum": ["RU", "BY"]}
         schema.setdefault("required", []).append("account")
-        if op in READS:
+        if op in STORIES:
+            hint = DETAILS[op]
+        elif op in READS:
             hint = DETAILS[op] + " Report incomplete coverage. Continue with cursor if present."
         elif op == "media_result":
             hint = ("Use reconcile=true for unknown delivery or to recheck a confirmed "
@@ -130,6 +149,11 @@ def tools(settings: Settings) -> list[dict[str, Any]]:
             "annotations": {"readOnlyHint": not execute, "destructiveHint": False,
                             "idempotentHint": True, "openWorldHint": execute},
         }
+        if op in STORIES:
+            tool["description"] = "Telegram Stories. Select RU or BY and route. " + hint
+            tool["annotations"]["destructiveHint"] = execute
+            tool["annotations"]["openWorldHint"] = op != "story_result"
+            tool["annotations"]["readOnlyHint"] = op in {"story_check", "story_result"}
         if "files" in schema["properties"]:
             work_file_tool(tool)
         result.append(tool)
@@ -218,6 +242,15 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
         return fail(exc.code)
     except ValidationError:
         return fail("invalid_arguments")
+    if isinstance(query, StoryCheck):
+        account_id = TELEGRAM_MARK_BY_ACCOUNT_ID if account == "BY" else TELEGRAM_MARK_RU_ACCOUNT_ID
+        if (not is_owner(settings, principal)
+                or account_id not in principal.access_scope.account_ids):
+            return fail("story_scope_denied")
+        switches = BusinessSwitches.from_settings(settings)
+        if execute and (not (switches.by if account == "BY" else switches.ru)
+                        or "gate:messages:send" not in principal.scopes):
+            return fail("story_send_disabled")
     if account == "BY":
         origin, header = BY_SENDER_ORIGIN, BY_SENDER_HEADER
         token = settings.gate_personal_by_sender_bridge_token
@@ -227,7 +260,9 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
     try:
         async with httpx.AsyncClient(timeout=47, follow_redirects=False, trust_env=False) as http:
             headers = {"Authorization": authorization, header: token.get_secret_value()}
-            if account == "BY" and params.get("files"):
+            business = isinstance(query, StoryCheck) and query.route == "business"
+            hosts: Any = []
+            if (account == "BY" or business) and params.get("files"):
                 policy = await http.post(
                     BRIDGE_ORIGIN + PATH,
                     headers={"Authorization": authorization,
@@ -243,6 +278,23 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
                 ):
                     return fail("work_file_policy_unavailable")
                 headers["X-Gate-Work-Hosts"] = ",".join(hosts)
+            if isinstance(query, StoryCheck) and business:
+                if session is None or telegram is None:
+                    return fail("story_service_unavailable")
+                try:
+                    value = await business_story(
+                        session, telegram, account, account_id,
+                        personal_client_namespace(principal),
+                        token.get_secret_value().encode(), query, tuple(hosts),
+                    )
+                except CommandRuntimeError as exc:
+                    code = str(exc)
+                    return fail(code if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code)
+                                else "story_unavailable", execute)
+                except Exception:
+                    return fail("story_unavailable", execute)
+                return tool_result({"account": account, "route": "business", **value},
+                                   f"Telegram {account} · Business · {value['state']}", request_id)
             if op in {"dialogs", "messages", "inbox"}:
                 headers["X-Gate-Search-Window"] = "2"
             response = await http.post(
@@ -260,6 +312,15 @@ async def call(settings: Settings, request_id: Any, tool: str, arguments: Any,
             return fail(code, execute, body.get("retry_after"))
         if body.pop("account", None) != account:
             return fail("mtproto_account_mismatch", execute)
+        if isinstance(query, StoryCheck):
+            state = body.get("state")
+            if (body.get("operation_id") != params.get("operation_id", body.get("operation_id"))
+                    or state not in {"ready", "blocked", "prepared", "expired", "rejected",
+                                     "running", "unknown", "succeeded"}
+                    or (state == "succeeded" and type(body.get("story_id")) is not int)):
+                return fail("story_receipt_invalid", execute)
+            return tool_result({"account": account, "route": "mtproto", **body},
+                               f"Telegram {account} · MTProto · {state}", request_id)
         detail = ""
         if op in READS:
             parsed = OUTPUTS[op].model_validate(body)

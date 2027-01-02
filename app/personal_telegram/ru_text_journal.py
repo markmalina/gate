@@ -254,7 +254,8 @@ class RuTextJournal(RxOperations):
                 return row, limited
             row.state = "running"
             duration = _DISPATCH_TTL
-            if data["receipt"].get("action") == "media" and mtproto_large.large(data["receipt"]):
+            if (data["receipt"].get("action") in {"media", "story"}
+                    and mtproto_large.large(data["receipt"])):
                 duration = timedelta(seconds=mtproto_large.CLAIM_SECONDS)
             row.available_at = now + duration
             if data["receipt"].get("action") == "media":

@@ -67,7 +67,9 @@ def test_parity_and_schema():
         Draft202012Validator.check_schema(schema)
         assert "account" in schema["required"]
         assert schema["properties"]["account"]["enum"] == ["RU", "BY"]
-        assert tool["annotations"]["readOnlyHint"] == (not name.endswith("_execute"))
+        assert tool["annotations"]["readOnlyHint"] == (
+            not name.endswith("_execute") and name != "gate_story_prepare"
+        )
         if "files" in schema["properties"]:
             assert tool["_meta"]["openai/fileParams"] == ["files"]
 

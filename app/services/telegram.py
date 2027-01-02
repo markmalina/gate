@@ -503,6 +503,28 @@ class TelegramClient:
             payload={"name": name},
         )
 
+    async def post_story(
+        self, *, connection: str, kind: str, data: bytes, media: dict[str, object],
+        caption: str, hours: int, protect: bool,
+    ) -> dict[str, object]:
+        if not self._credential or kind not in {"photo", "video"}:
+            raise RuntimeError("story_configuration_invalid")
+        content: dict[str, object] = {"type": kind, kind: "attach://story_file"}
+        ext = "jpg" if media["codec"] == "JPEG" else "png"
+        mime = "image/jpeg" if ext == "jpg" else "image/png"
+        if kind == "video":
+            ext, mime = "mp4", "video/mp4"
+            content["duration"] = media["duration"]
+        response = await self._http_client.post(
+            f"{self._api_base_url}/bot{self._credential}/postStory",
+            data={"business_connection_id": connection, "content": json.dumps(content),
+                  "active_period": str(hours * 3600), "caption": caption,
+                  "post_to_chat_page": "false", "protect_content": json.dumps(protect)},
+            files={"story_file": ("story." + ext, data, mime)},
+            timeout=httpx.Timeout(30, connect=5, pool=2), follow_redirects=False,
+        )
+        return self._parse_telegram_response(response)
+
     async def get_business_connection(
         self,
         *,

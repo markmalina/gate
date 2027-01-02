@@ -14,6 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WRITE_METHODS = frozenset(
     {
+        "post_story",
+        "SendStoryRequest",
         "send_message",
         "send_text",
         "send_plain_message",
@@ -74,7 +76,8 @@ def inventory(root: Path = ROOT) -> dict[str, object]:
                 ]
                 if any(value.endswith("/bot") for value in fragments) and fragments:
                     match = re.fullmatch(
-                        r"/((?:send|edit|delete|forward|copy|answer)[A-Z][A-Za-z]+)", fragments[-1]
+                        r"/((?:post|send|edit|delete|forward|copy|answer)[A-Z][A-Za-z]+)",
+                        fragments[-1],
                     )
                     if match:
                         bot_endpoints.append(
